@@ -1,23 +1,28 @@
-//! Fuzzy Matcher — case-insensitive subsequence search with basename weighting.
+//! Fuzzy Matcher — case-insensitive subsequence search, ranked by the fzf algorithm.
 //!
 //! Provides [`match_and_rank`] to filter a list of root-relative path strings and return
-//! the indices of those that match a query, ordered by a basename-preferring score (AC-3,
-//! AC-4, AC-6, AC-N3). Pure function; no I/O; std only.
+//! the indices of those that match a query, ordered best-first (AC-3, AC-4, AC-6, AC-N3).
+//! Scoring delegates to `nucleo-matcher` (fzf's algorithm: bonuses for consecutive letters
+//! and for word starts). Pure function; no I/O.
+
+use std::cmp::Reverse;
+use std::collections::BTreeMap;
+
+use nucleo_matcher::chars::to_lower_case;
+use nucleo_matcher::{Config, Matcher, Utf32Str};
 
 /// Returns the indices of `candidates` for which `query` is a case-insensitive subsequence
-/// of the candidate's full path, ordered best-first (basename hits before directory-only
-/// hits, then by shorter path as a tie-breaker). Case folding is ASCII-only.
+/// of the candidate's full path, ordered best-first. Case folding is Unicode simple case
+/// folding (`É` matches `é`).
 ///
 /// An empty `query` returns an empty `Vec` immediately (AC-2 backing).
 ///
 /// # Scoring (AC-4)
 ///
 /// A match whose query chars all land inside the basename (the part after the last `/`)
-/// earns a big bonus that always outranks a match that needs directory characters.  Ties
-/// are broken by shorter total path length, then by original slice position.
-///
-/// Matching scans candidates without allocating folded copies of their paths. Ranking
-/// groups indices by score, preserving input order inside each group.
+/// always outranks a match that needs directory characters. Inside each of those two tiers
+/// the fzf score decides: letters typed in a row and letters at a word start rank higher.
+/// Equal scores fall back to the shorter path, then to the original slice position.
 pub fn match_and_rank(query: &str, candidates: &[String]) -> Vec<usize> {
     match_and_rank_cancellable(query, candidates, || false).unwrap_or_default()
 }
@@ -33,22 +38,17 @@ pub(crate) fn match_and_rank_cancellable(
         return Some(Vec::new());
     }
 
-    let query_chars: Vec<char> = query.chars().map(|c| c.to_ascii_lowercase()).collect();
-    let ascii_query = query
-        .is_ascii()
-        .then(|| query.to_ascii_lowercase().into_bytes());
-
-    // Scores depend only on basename membership and path length. Group by score
-    // instead of comparison-sorting millions of (index, score) pairs. Appending in
-    // traversal order preserves stable ties, and every phase remains cancellable.
-    let mut groups: std::collections::BTreeMap<i64, Vec<usize>> = std::collections::BTreeMap::new();
+    let mut scorer = Scorer::new(query);
+    // Group by rank key instead of comparison-sorting millions of (index, key) pairs.
+    // Appending in traversal order preserves stable ties, and every phase stays cancellable.
+    let mut groups: BTreeMap<RankKey, Vec<usize>> = BTreeMap::new();
     let mut total = 0;
     for (idx, path) in candidates.iter().enumerate() {
         if idx % 64 == 0 && cancelled() {
             return None;
         }
-        if let Some(s) = score(&query_chars, ascii_query.as_deref(), path) {
-            groups.entry(s).or_default().push(idx);
+        if let Some(key) = scorer.rank_key(path) {
+            groups.entry(key).or_default().push(idx);
             total += 1;
         }
     }
@@ -68,50 +68,50 @@ pub(crate) fn match_and_rank_cancellable(
     Some(ranked)
 }
 
-/// Returns `Some(score)` when `query_chars` is a case-insensitive subsequence of `path`,
-/// or `None` otherwise.  Lower score = better rank.
-fn score(query_chars: &[char], ascii_query: Option<&[u8]>, path: &str) -> Option<i64> {
-    // Basename weighting: does the query also match as a subsequence of the basename alone?
-    let basename = path.rfind('/').map(|i| &path[i + 1..]).unwrap_or(path);
+/// Sort key, smallest first: directory-only tier, then higher fzf score, then shorter path.
+type RankKey = (bool, Reverse<u16>, usize);
 
-    let matches = |text: &str| match ascii_query {
-        Some(query) => is_ascii_subsequence(query, text.as_bytes()),
-        None => is_subsequence(query_chars, text),
-    };
-    // A basename match is already a full-path match. Avoid scanning the directory
-    // prefix and then scoring the same basename a second time on this common path.
-    let basename_bonus: i64 = if matches(basename) {
-        0 // bonus: sort first
-    } else if matches(path) {
-        1_000_000 // penalty: directory-only hit sorts after basename hits
-    } else {
-        return None;
-    };
-
-    // Tie-break by path length (shorter first).
-    let length_score = path.len() as i64;
-
-    Some(basename_bonus + length_score)
+/// One query's matcher state, reused across every candidate of that query.
+struct Scorer {
+    matcher: Matcher,
+    /// The query case-folded, as nucleo expects a pre-folded needle.
+    needle: String,
+    needle_buf: Vec<char>,
+    haystack_buf: Vec<char>,
 }
 
-/// ASCII bytes cannot occur inside a non-ASCII UTF-8 codepoint, so this fast path
-/// preserves character-based subsequence matching even for Unicode filenames.
-fn is_ascii_subsequence(needle: &[u8], haystack: &[u8]) -> bool {
-    let mut bytes = haystack.iter();
-    needle
-        .iter()
-        .all(|&ch| bytes.any(|b| b.to_ascii_lowercase() == ch))
-}
-
-/// Returns `true` when every char in `needle` appears in `haystack` in order.
-fn is_subsequence(needle: &[char], haystack: &str) -> bool {
-    let mut chars = haystack.chars();
-    for &ch in needle {
-        if !chars.any(|c| c.to_ascii_lowercase() == ch) {
-            return false;
+impl Scorer {
+    fn new(query: &str) -> Self {
+        // Path bonuses: a `/` starts a word. Normalization stays off, so `a` never matches `ä`.
+        let mut config = Config::DEFAULT.match_paths();
+        config.ignore_case = true;
+        config.normalize = false;
+        Self {
+            matcher: Matcher::new(config),
+            needle: query.chars().map(to_lower_case).collect(),
+            needle_buf: Vec::new(),
+            haystack_buf: Vec::new(),
         }
     }
-    true
+
+    /// `Some(key)` when the query is a case-insensitive subsequence of `path`.
+    fn rank_key(&mut self, path: &str) -> Option<RankKey> {
+        let basename = path.rfind('/').map_or(path, |i| &path[i + 1..]);
+        // A basename match is already a full-path match, so it never scans the directories.
+        let (directory_only, score) = match self.score(basename) {
+            Some(score) => (false, score),
+            None => (true, self.score(path)?),
+        };
+        Some((directory_only, Reverse(score), path.len()))
+    }
+
+    fn score(&mut self, text: &str) -> Option<u16> {
+        // An ASCII haystack only matches an ASCII needle, so the needle takes the same encoding.
+        let needle = Utf32Str::new(&self.needle, &mut self.needle_buf);
+        // nucleo folds the haystack itself and keeps camelCase word-start bonuses.
+        let haystack = Utf32Str::new(text, &mut self.haystack_buf);
+        self.matcher.fuzzy_match(haystack, needle)
+    }
 }
 
 #[cfg(test)]
@@ -132,10 +132,11 @@ mod tests {
     }
 
     #[test]
-    fn optimized_ranking_preserves_the_original_character_matcher_and_stable_ties() {
-        // Deliberately separate oracle: the original allocating, char-based algorithm.
+    fn fzf_ranking_keeps_the_character_matcher_tiers_and_stable_ties() {
+        // Deliberately separate oracle for WHICH paths match and which tier they land in:
+        // an allocating, char-based subsequence test over lowercased chars.
         fn subsequence(query: &[char], path: &str) -> bool {
-            let folded: Vec<char> = path.chars().map(|c| c.to_ascii_lowercase()).collect();
+            let folded: Vec<char> = path.chars().map(to_lower_case).collect();
             let mut at = 0;
             for c in query {
                 while at < folded.len() && folded[at] != *c {
@@ -166,29 +167,37 @@ mod tests {
         for query in [
             "", "m", "M", "sr", "modrs", "ó", "日", "🦀", "e\u{301}", "missing", "a_b", "R",
         ] {
-            let folded: Vec<char> = query.chars().map(|c| c.to_ascii_lowercase()).collect();
-            let mut expected: Vec<_> = paths
-                .iter()
-                .enumerate()
-                .filter_map(|(i, path)| {
-                    if query.is_empty() || !subsequence(&folded, path) {
-                        return None;
-                    }
-                    let basename = path.rsplit('/').next().unwrap();
-                    let bonus = if subsequence(&folded, basename) {
-                        0
-                    } else {
-                        1_000_000
-                    };
-                    Some((i, bonus + path.len()))
-                })
+            let folded: Vec<char> = query.chars().map(to_lower_case).collect();
+            let tier = |path: &str| {
+                let basename = path.rsplit('/').next().unwrap();
+                !subsequence(&folded, basename)
+            };
+            let ranked = match_and_rank(query, &paths);
+
+            let mut expected: Vec<usize> = (0..paths.len())
+                .filter(|&i| !query.is_empty() && subsequence(&folded, &paths[i]))
                 .collect();
-            expected.sort_by_key(|&(_, score)| score);
-            assert_eq!(
-                match_and_rank(query, &paths),
-                expected.into_iter().map(|(i, _)| i).collect::<Vec<_>>(),
-                "{query:?}"
-            );
+            let mut got = ranked.clone();
+            got.sort_unstable();
+            expected.sort_unstable();
+            assert_eq!(got, expected, "{query:?}: matched set");
+
+            // AC-4: every basename hit comes before every directory-only hit.
+            let tiers: Vec<bool> = ranked.iter().map(|&i| tier(&paths[i])).collect();
+            assert!(tiers.is_sorted(), "{query:?}: tiers {tiers:?}");
+
+            // Identical paths score identically, so they keep their input order.
+            let mut dupes = paths.clone();
+            dupes.extend(paths.iter().cloned());
+            let order = match_and_rank(query, &dupes);
+            for i in 0..paths.len() {
+                let first = order.iter().position(|&x| x == i);
+                let second = order.iter().position(|&x| x == i + paths.len());
+                assert_eq!(first.is_some(), second.is_some());
+                if let (Some(a), Some(b)) = (first, second) {
+                    assert!(a < b, "{query:?}: duplicate of {i} ranked first");
+                }
+            }
         }
     }
 }

@@ -7,6 +7,9 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+### Changed
+- The `f` finder ranks with fzf's algorithm (via `nucleo-matcher`): letters typed in a row and letters at a word start rank higher, so `set` puts `settings.rs` above `sweet.rs`. A file-name match still ranks above a match that needs folder names, and case folding now covers non-ASCII letters. → [usage](docs/usage.md#finding-a-file-fast)
+
 ### Fixed
 - A repository can no longer run a program through a submodule `diff.external` (or, on older git, a submodule textconv) while a diff is shown. Nested submodule diffs stay a one-line gitlink summary. → [security](SECURITY.md)
 - The `?` Keybindings list and the remappable-actions table now describe `L` as tree-scroll or line-select, and `Tab` as cycling tree, active preview, and pinned preview. → [keys](docs/keys.md) · [configuration](docs/configuration.md#keybindings)

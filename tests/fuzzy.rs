@@ -90,3 +90,40 @@ fn result_is_deterministic() {
     let b = match_and_rank("app", &candidates);
     assert_eq!(a, b, "result must be deterministic");
 }
+
+// fzf scoring: letters typed in a row outrank a shorter path whose letters are scattered.
+// The previous scorer ranked by path length inside a tier and put "sweet.rs" first.
+#[test]
+fn consecutive_letters_outrank_a_shorter_scattered_match() {
+    let candidates = vec!["sweet.rs".to_string(), "settings.rs".to_string()];
+    let result = match_and_rank("set", &candidates);
+    assert_eq!(result, vec![1, 0], "settings.rs must rank above sweet.rs");
+}
+
+// fzf scoring: a word-start hit outranks a mid-word hit of the same length.
+#[test]
+fn word_start_letters_outrank_mid_word_letters() {
+    let candidates = vec!["oxfvx.rs".to_string(), "file_view.rs".to_string()];
+    let result = match_and_rank("fv", &candidates);
+    assert_eq!(result, vec![1, 0], "file_view.rs must rank above oxfvx.rs");
+}
+
+// Case folding covers non-ASCII letters too.
+#[test]
+fn non_ascii_letters_match_case_insensitively() {
+    let candidates = vec!["docs/ÉTÉ.md".to_string()];
+    assert_eq!(match_and_rank("été", &candidates), vec![0]);
+}
+
+// "settings" must put settings.json above a script whose path only scatters those letters.
+#[test]
+fn settings_query_ranks_settings_json_above_git_init_gate_script() {
+    let candidates = vec![
+        "hooks/tests/test_git_init_gate.sh".to_string(),
+        "settings.json".to_string(),
+        "hooks/settings.json".to_string(),
+    ];
+    let result = match_and_rank("settings", &candidates);
+    assert_eq!(result.len(), 3, "all three paths contain the subsequence");
+    assert_eq!(result[2], 0, "the gate script must rank last");
+}
