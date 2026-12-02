@@ -156,12 +156,9 @@ impl Controller {
     /// fetched off-thread (AC-23).
     pub(super) fn refresh_git_state(&mut self) {
         // Before the repo guard: this is the viewer's "the world may have moved" moment, and a
-        // directory without a repo still gains and loses files. Under `compact_dirs` the tree
-        // caches which directories fold (a compacted row has to look inside a COLLAPSED directory,
-        // which is too much to redo per frame), so these deliberate, infrequent occasions are where
-        // it re-reads. Not a walk storm to schedule around: a fold probe stops after two entries,
-        // and the listings themselves were never cached. A no-op with compaction off.
-        self.tree.invalidate_compaction();
+        // directory without a repo still gains and loses files. The tree caches its directory
+        // listings and fold shapes, so these deliberate, infrequent occasions are where it re-reads.
+        self.tree.invalidate_disk_cache();
         if !self.is_git_repo {
             return;
         }
