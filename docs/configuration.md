@@ -153,10 +153,8 @@ one directory" reading of the tree. Turn it on if your paths are deeper than you
 
 One small behavior difference: deciding whether a row folds means peeking inside directories the
 tree has not opened, so a compacted tree remembers which directories fold instead of re-checking
-every frame. Listings themselves are still read live, so a new file appears as immediately as it
-always did. The *span* of a folded row can lag. If a file created outside the viewer is what ends a
-chain, the row keeps its old span until the viewer re-checks, which it does on launch, `r`,
-returning from the editor, switching baseline, and regaining focus.
+every frame. Like every directory listing, this is re-checked on launch, `r`, returning from the
+editor, switching baseline, and regaining focus.
 
 `expand_changed` opens the folders above every file with **uncommitted changes** (the working-tree
 status that `d` shows, not the `b` baseline), so new work is on screen without expanding anything by

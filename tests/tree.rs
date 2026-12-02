@@ -343,6 +343,7 @@ fn a_file_created_above_the_selection_keeps_it_selected() {
     assert_eq!(selected_name(&model), "c.txt");
 
     fs::write(dir.path().join("a.txt"), "a").unwrap(); // sorts above both
+    model.invalidate_disk_cache();
     assert_eq!(
         selected_name(&model),
         "c.txt",
@@ -362,6 +363,7 @@ fn a_deleted_selection_falls_back_to_the_row_it_was_on() {
     assert_eq!(selected_name(&model), "b.txt");
 
     fs::remove_file(dir.path().join("b.txt")).unwrap();
+    model.invalidate_disk_cache();
     assert_eq!(selected_name(&model), "c.txt", "row 1 is now c.txt");
 }
 
@@ -374,10 +376,12 @@ fn a_deleted_last_row_clamps_and_the_neighbor_becomes_the_selection() {
     let mut model = TreeModel::new(dir.path());
     model.move_cursor(2);
     fs::remove_file(dir.path().join("c.txt")).unwrap();
+    model.invalidate_disk_cache();
     assert_eq!(selected_name(&model), "b.txt", "clamped to the last row");
 
     // The neighbour is now the selection by path, so a file appearing above keeps it.
     fs::write(dir.path().join("aa.txt"), "aa").unwrap();
+    model.invalidate_disk_cache();
     assert_eq!(selected_name(&model), "b.txt");
 }
 
@@ -385,11 +389,13 @@ fn a_deleted_last_row_clamps_and_the_neighbor_becomes_the_selection() {
 fn an_emptied_tree_has_no_selection_and_recovers() {
     let dir = TempDir::new();
     fs::write(dir.path().join("a.txt"), "a").unwrap();
-    let model = TreeModel::new(dir.path());
+    let mut model = TreeModel::new(dir.path());
     assert_eq!(selected_name(&model), "a.txt");
     fs::remove_file(dir.path().join("a.txt")).unwrap();
+    model.invalidate_disk_cache();
     assert!(model.selected().is_none());
     fs::write(dir.path().join("z.txt"), "z").unwrap();
+    model.invalidate_disk_cache();
     assert_eq!(selected_name(&model), "z.txt");
 }
 
@@ -461,4 +467,37 @@ fn collapse_all_selects_a_compacted_top_level_row() {
 
     assert_eq!(model.visible_nodes().len(), 1);
     assert_eq!(model.selected().unwrap().path, dir.path().join("a/b/c"));
+}
+
+#[test]
+fn moving_the_cursor_in_an_expanded_directory_reads_no_directory() {
+    let dir = TempDir::new();
+    fs::create_dir_all(dir.path().join("big")).unwrap();
+    for i in 0..50 {
+        fs::write(dir.path().join(format!("big/f{i:02}.txt")), "x").unwrap();
+    }
+    let mut model = TreeModel::new(dir.path());
+    model.expand(&dir.path().join("big"));
+    let _ = model.visible_nodes();
+    let (listings_before, _) = model.walk_counts();
+
+    for _ in 0..20 {
+        model.move_cursor(1);
+        let _ = model.visible_nodes();
+    }
+
+    assert_eq!(model.walk_counts().0, listings_before);
+}
+
+#[test]
+fn a_file_created_on_disk_shows_after_an_invalidation() {
+    let dir = TempDir::new();
+    fs::write(dir.path().join("a.txt"), "a").unwrap();
+    let mut model = TreeModel::new(dir.path());
+    assert_eq!(names(&model), vec!["a.txt"]);
+
+    fs::write(dir.path().join("b.txt"), "b").unwrap();
+    model.invalidate_disk_cache();
+
+    assert_eq!(names(&model), vec!["a.txt", "b.txt"]);
 }

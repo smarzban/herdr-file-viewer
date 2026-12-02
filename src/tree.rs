@@ -11,6 +11,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 /// Whether a tree node is a directory or a file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,6 +119,8 @@ fn anchor_of(rows: &[Node], idx: usize) -> Option<(PathBuf, NodeKind)> {
 /// which ends a chain. This, not the directory's contents, is all compaction needs to know.
 type Fold = Option<PathBuf>;
 
+type Listing = Rc<[(PathBuf, NodeKind)]>;
+
 /// Order tree entries: directories first, then files; alphabetical within each group.
 fn sort_entries(entries: &mut [(PathBuf, NodeKind)]) {
     entries.sort_by(|a, b| {
@@ -176,11 +179,9 @@ pub struct TreeModel {
     /// Compaction has to look inside a directory to know whether its row folds, including a
     /// **collapsed** one the uncompacted tree never opens. Re-probing per frame would be more
     /// filesystem work than the uncompacted tree does, so the answers are kept until something
-    /// re-reads the world ([`invalidate_compaction`](Self::invalidate_compaction)). The listings
-    /// themselves are NOT cached: the tree still walks the root and each expanded directory live on
-    /// every frame, exactly as it always has, so a compacted tree's contents are never stale and
-    /// only its fold shape can lag a change on disk.
+    /// re-reads the world ([`invalidate_disk_cache`](Self::invalidate_disk_cache)).
     folds: RefCell<HashMap<PathBuf, Fold>>,
+    listings: RefCell<HashMap<PathBuf, Listing>>,
     /// Walk meters — every filesystem read this tree has made, split by kind: full child listings
     /// ([`entries`](Self::entries)) and two-entry foldability probes
     /// ([`probe_fold`](Self::probe_fold)). Read together via
@@ -209,6 +210,7 @@ impl TreeModel {
             changed_only: false,
             compact_dirs: false,
             folds: RefCell::new(HashMap::new()),
+            listings: RefCell::new(HashMap::new()),
             full_reads: Cell::new(0),
             probe_reads: Cell::new(0),
             markers: BTreeMap::new(),
@@ -220,12 +222,12 @@ impl TreeModel {
     /// A startup setting, not a runtime toggle: it changes the tree's shape, not what it shows.
     pub fn set_compact_dirs(&mut self, on: bool) {
         self.compact_dirs = on;
-        self.invalidate_compaction();
+        self.invalidate_disk_cache();
         self.clamp_cursor();
     }
 
-    /// Drop the memoized fold shapes so the next build re-probes the filesystem — the tree's "the
-    /// world may have moved" hook, and a no-op with `compact_dirs` off (nothing is cached).
+    /// Drop the memoized directory listings and fold shapes so the next build re-reads the
+    /// filesystem — the tree's "the world may have moved" hook.
     ///
     /// Called from every point that changes what a probe would see: the display filters below,
     /// [`reveal`](Self::reveal) (which relaxes them directly, and re-probes so it never decides
@@ -233,10 +235,11 @@ impl TreeModel {
     /// editor return, baseline toggle, and focus-gain, **repo or not**.
     ///
     /// Re-probing is cheap enough to do on all of those: a probe stops after two entries, so an
-    /// invalidation costs a two-entry read per visible collapsed directory plus the full listings
-    /// the tree was going to take anyway. There is no walk storm to schedule around.
-    pub fn invalidate_compaction(&mut self) {
+    /// invalidation costs a two-entry read per visible collapsed directory plus one full listing of
+    /// the root and of each expanded directory. There is no walk storm to schedule around.
+    pub fn invalidate_disk_cache(&mut self) {
         self.folds.get_mut().clear();
+        self.listings.get_mut().clear();
     }
 
     /// Every filesystem read this tree has made, as `(full listings, foldability probes)`.
@@ -252,7 +255,7 @@ impl TreeModel {
     /// Reveal gitignored/all files (AC-5).
     pub fn set_show_ignored(&mut self, on: bool) {
         self.show_ignored = on;
-        self.invalidate_compaction();
+        self.invalidate_disk_cache();
         self.clamp_cursor();
     }
 
@@ -261,7 +264,7 @@ impl TreeModel {
     /// them (e.g. when opening a `$HOME` flooded with dotfiles).
     pub fn set_hide_hidden(&mut self, on: bool) {
         self.hide_hidden = on;
-        self.invalidate_compaction();
+        self.invalidate_disk_cache();
         self.clamp_cursor();
     }
 
@@ -271,7 +274,7 @@ impl TreeModel {
     /// resolved launch context (and again on every re-root); a session never toggles it live.
     pub fn set_is_git_repo(&mut self, on: bool) {
         self.is_git_repo = on;
-        self.invalidate_compaction();
+        self.invalidate_disk_cache();
         self.clamp_cursor();
     }
 
@@ -347,7 +350,7 @@ impl TreeModel {
     }
 
     fn collect(&self, dir: &Path, depth: usize, out: &mut Vec<Node>) {
-        for (path, kind) in self.entries(dir) {
+        for (path, kind) in self.entries(dir).iter().cloned() {
             // Under `compact_dirs`, a directory that only ever contains one subdirectory is folded
             // into that chain: one row, `path` the DEEPEST directory, so expand/collapse, status,
             // and the child walk below all act on the directory the row actually leads into. The
@@ -549,10 +552,12 @@ impl TreeModel {
     /// Immediate children of `dir` in row order: directories before files, each group alphabetical.
     ///
     /// The **full** read — walk, classify, collect, sort — and so taken only for a directory the
-    /// tree actually descends into: the root and each expanded directory, which is exactly the set
-    /// the uncompacted tree lists on every frame. Never memoized, so the contents a compacted tree
-    /// draws are as live as they have always been.
-    fn entries(&self, dir: &Path) -> Vec<(PathBuf, NodeKind)> {
+    /// tree actually descends into: the root and each expanded directory. Memoized in
+    /// [`listings`](Self::listings) until [`invalidate_disk_cache`](Self::invalidate_disk_cache).
+    fn entries(&self, dir: &Path) -> Listing {
+        if let Some(hit) = self.listings.borrow().get(dir) {
+            return Rc::clone(hit);
+        }
         self.full_reads.set(self.full_reads.get() + 1);
         let mut entries: Vec<(PathBuf, NodeKind)> = self
             .walk_children(dir)
@@ -567,6 +572,10 @@ impl TreeModel {
             .collect();
 
         sort_entries(&mut entries);
+        let entries: Listing = entries.into();
+        self.listings
+            .borrow_mut()
+            .insert(dir.to_path_buf(), Rc::clone(&entries));
         entries
     }
 
@@ -723,7 +732,7 @@ impl TreeModel {
         // that would silently and irreversibly flip a filter the user never touched. So re-probe
         // first: `reveal` is a rare, explicitly-requested path (a finder confirm, `--open`), and
         // correctness of a one-way switch is worth a two-entry read per collapsed row.
-        self.invalidate_compaction();
+        self.invalidate_disk_cache();
         self.expand_ancestors(path);
         // Relax a filter only if it still hides the target after expansion.
         if self.changed_only && !self.visible_nodes().iter().any(|n| n.path == path) {
@@ -733,12 +742,12 @@ impl TreeModel {
             self.hide_hidden = false;
             // Set directly rather than through `set_hide_hidden`, so the fold shapes probed under
             // the flag just dropped have to be dropped here too.
-            self.invalidate_compaction();
+            self.invalidate_disk_cache();
         }
         // Explicit path intent beats the default gitignore hide (launch open target / known path).
         if !self.show_ignored && !self.visible_nodes().iter().any(|n| n.path == path) {
             self.show_ignored = true;
-            self.invalidate_compaction();
+            self.invalidate_disk_cache();
         }
         // Move the cursor to the target's visible row.
         let rows = self.visible_nodes();

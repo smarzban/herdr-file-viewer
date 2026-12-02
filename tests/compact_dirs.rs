@@ -379,17 +379,15 @@ fn a_collapsed_row_costs_a_two_entry_probe_not_a_full_listing() {
     assert_eq!(rows(&model), vec!["alpha/one", "beta", "gamma", "top.txt"]);
     assert_eq!(
         model.walk_counts(),
-        (2, 4),
-        "the second build lists the root again — live, as always — and re-probes nothing"
+        (1, 4),
+        "the second build reads nothing: the root listing and every probe are cached"
     );
 }
 
 #[test]
 fn a_rebuild_re_probes_nothing_and_lists_only_what_the_uncompacted_tree_lists() {
     // The per-frame invariant: drawing a compacted frame does no more filesystem work than drawing
-    // an uncompacted one. The fold shapes are cached, so a rebuild re-probes nothing; the listings
-    // are not, so a rebuild reads the same directories an uncompacted rebuild would — and the
-    // contents a compacted tree draws are never stale.
+    // an uncompacted one.
     let dir = deep_repo();
     let mut model = TreeModel::new(dir.path());
     model.set_compact_dirs(true);
@@ -407,9 +405,9 @@ fn a_rebuild_re_probes_nothing_and_lists_only_what_the_uncompacted_tree_lists() 
         "five more frames, not one re-probe"
     );
     assert_eq!(
-        (full_after - full) / 5,
-        2,
-        "each frame lists the root and the expanded chain end, and nothing else"
+        full_after - full,
+        0,
+        "five more frames, not one listing: the root and the chain end are cached"
     );
 
     // The same five frames on the same tree with compaction off — the bound the invariant is
@@ -437,7 +435,7 @@ fn re_probing_after_an_invalidation_picks_up_a_changed_fold_shape() {
     // What the cache can lag, and what clears it. Only the fold SHAPE is cached, so a file added
     // inside a folded chain does not shorten the chain until something re-probes — which the
     // controller does wherever it re-reads git (launch, `r`, editor return, baseline toggle,
-    // focus-gain). The row's contents were never cached, so nothing else is stale.
+    // focus-gain).
     let dir = deep_repo();
     let mut model = TreeModel::new(dir.path());
     model.set_compact_dirs(true);
@@ -450,7 +448,7 @@ fn re_probing_after_an_invalidation_picks_up_a_changed_fold_shape() {
         "the cached shape still folds past the new file"
     );
 
-    model.invalidate_compaction();
+    model.invalidate_disk_cache();
     assert_eq!(
         rows(&model),
         vec!["src/main", "README.md"],
@@ -459,9 +457,7 @@ fn re_probing_after_an_invalidation_picks_up_a_changed_fold_shape() {
 }
 
 #[test]
-fn a_new_root_entry_shows_without_any_invalidation_even_under_compaction() {
-    // Contents are read live under compaction too — only the fold shape is cached. A directory
-    // added beside the chain appears on the very next frame, no refresh needed.
+fn a_new_root_entry_shows_after_an_invalidation_under_compaction() {
     let dir = deep_repo();
     let mut model = TreeModel::new(dir.path());
     model.set_compact_dirs(true);
@@ -470,23 +466,30 @@ fn a_new_root_entry_shows_without_any_invalidation_even_under_compaction() {
     fs::create_dir_all(dir.path().join("vendor")).unwrap();
     assert_eq!(
         rows(&model),
+        vec!["src/main/java", "README.md"],
+        "the cached root listing predates the new directory"
+    );
+
+    model.invalidate_disk_cache();
+    assert_eq!(
+        rows(&model),
         vec!["src/main/java", "vendor", "README.md"],
-        "the root is listed live on every build"
+        "re-read: the new directory shows"
     );
 }
 
 #[test]
-fn with_compaction_off_nothing_is_probed_or_cached() {
-    // The cache is the price of compaction and is charged to nobody else.
+fn with_compaction_off_nothing_is_probed() {
     let dir = deep_repo();
-    let model = TreeModel::new(dir.path());
+    let mut model = TreeModel::new(dir.path());
     assert_eq!(rows(&model), vec!["src", "README.md"], "precondition");
 
     fs::create_dir_all(dir.path().join("vendor")).unwrap();
+    model.invalidate_disk_cache();
     assert_eq!(
         rows(&model),
         vec!["src", "vendor", "README.md"],
-        "the new directory appears with no invalidation"
+        "the new directory appears after an invalidation"
     );
     assert_eq!(model.walk_counts().1, 0, "and not one probe was taken");
 }
