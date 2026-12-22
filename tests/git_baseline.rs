@@ -10,7 +10,6 @@ use herdr_file_viewer::git::{
 use herdr_file_viewer::root::Resolved;
 use std::fs;
 use std::path::{Path, PathBuf};
-#[cfg(unix)]
 use std::process::Command;
 
 fn make_repo() -> TempDir {
