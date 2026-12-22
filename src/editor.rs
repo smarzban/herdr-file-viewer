@@ -36,10 +36,9 @@ pub trait Spawner {
 
     /// Run a local command with a single pre-formatted raw argument string (used on Windows for
     /// `explorer.exe`, whose `/select,"<path>"` syntax is broken by Rust's standard CRT quoting).
-    /// Defaults to [`Self::spawn`] with `[program, raw_arg]`.
-    fn spawn_raw_arg(&mut self, program: &OsStr, raw_arg: &OsStr) -> Result<(), SpawnError> {
-        self.spawn(&[program.to_os_string(), raw_arg.to_os_string()])
-    }
+    /// Intentionally has no default fallback to [`Self::spawn`] so an opener spawner cannot
+    /// silently regress to CRT quoting.
+    fn spawn_raw_arg(&mut self, program: &OsStr, raw_arg: &OsStr) -> Result<(), SpawnError>;
 }
 
 /// Hands a file off to an external editor, holding the configured editor command.

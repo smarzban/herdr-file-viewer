@@ -812,6 +812,13 @@ impl Spawner for ProcessSpawner {
             Err(SpawnError::NonZeroExit(format!("{status}")))
         }
     }
+
+    fn spawn_raw_arg(&mut self, _program: &OsStr, _raw_arg: &OsStr) -> Result<(), SpawnError> {
+        Err(SpawnError::NotLaunched(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "raw-arg spawn is only supported by the OS opener",
+        )))
+    }
 }
 
 /// Spawns the OS opener **fire-and-forget**: the child is launched with stdio redirected to null
@@ -848,6 +855,14 @@ fn spawn_opener_command(cmd: &mut Command) -> Result<(), SpawnError> {
     Ok(())
 }
 
+#[cfg(windows)]
+fn opener_raw_command(program: &OsStr, raw_arg: &OsStr) -> Command {
+    use std::os::windows::process::CommandExt;
+    let mut cmd = Command::new(program);
+    cmd.raw_arg(raw_arg);
+    cmd
+}
+
 struct OpenerSpawner;
 impl Spawner for OpenerSpawner {
     fn spawn(&mut self, argv: &[OsString]) -> Result<(), SpawnError> {
@@ -859,12 +874,20 @@ impl Spawner for OpenerSpawner {
         spawn_opener_command(&mut cmd)
     }
 
-    #[cfg(windows)]
     fn spawn_raw_arg(&mut self, program: &OsStr, raw_arg: &OsStr) -> Result<(), SpawnError> {
-        use std::os::windows::process::CommandExt;
-        let mut cmd = Command::new(program);
-        cmd.raw_arg(raw_arg);
-        spawn_opener_command(&mut cmd)
+        #[cfg(windows)]
+        {
+            let mut cmd = opener_raw_command(program, raw_arg);
+            spawn_opener_command(&mut cmd)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (program, raw_arg);
+            Err(SpawnError::NotLaunched(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Windows raw-arg spawn is only supported on Windows",
+            )))
+        }
     }
 }
 
@@ -1760,5 +1783,55 @@ mod tests {
             "the compact diff does NOT add line numbers: {:?}",
             r.diff
         );
+    }
+
+    /// Exercises the real Windows `OpenerSpawner::spawn_raw_arg` hand-off end to end: if
+    /// `raw_arg` were replaced with `.arg()`, Rust would CRT-quote the entire command line,
+    /// PowerShell would not execute `-Command`, and `/select,"<path>"` would not arrive unescaped.
+    #[cfg(windows)]
+    #[test]
+    fn opener_spawner_raw_arg_preserves_explorer_select_quoting_on_windows() {
+        let dir = tmp("win-raw-arg");
+        let part = dir.join("cmdline.part");
+        let out = dir.join("cmdline.txt");
+        let probe_path = Path::new(r"C:/Users/me/My Repo\docs\a,b=c.pdf");
+        let explorer_arg =
+            crate::opener::windows_explorer_raw_arg(crate::opener::OpenAction::Reveal, probe_path)
+                .unwrap();
+        let explorer_text = explorer_arg.to_str().unwrap();
+        assert_eq!(
+            explorer_text,
+            r#"/select,"C:\Users\me\My Repo\docs\a,b=c.pdf""#
+        );
+
+        let raw = OsString::from(format!(
+            "-NoProfile -NonInteractive -Command [IO.File]::WriteAllText('{}',[Environment]::CommandLine);Move-Item -LiteralPath '{}' -Destination '{}' # {}",
+            part.display(),
+            part.display(),
+            out.display(),
+            explorer_text,
+        ));
+        OpenerSpawner
+            .spawn_raw_arg(OsStr::new("powershell.exe"), &raw)
+            .expect("spawn powershell via OpenerSpawner::spawn_raw_arg");
+
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !out.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "powershell via OpenerSpawner::spawn_raw_arg did not write {out:?}"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let cmdline = std::fs::read_to_string(&out).unwrap();
+        assert!(
+            cmdline.contains(explorer_text),
+            "expected verbatim {explorer_text:?} in Win32 command line, got: {cmdline:?}"
+        );
+        assert!(
+            !cmdline.contains(r#""/select,"#),
+            "CRT outer quoting must not wrap /select,: {cmdline:?}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

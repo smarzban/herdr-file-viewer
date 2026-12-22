@@ -118,61 +118,63 @@ fn windows_explorer_program(system_root: Option<&Path>) -> OsString {
 ///
 /// `git rev-parse --show-toplevel` prints forward slashes on Windows (`C:/Users/me/My Repo`),
 /// and joining tree entries yields mixed separators (`C:/Users/me/My Repo\docs\example.pdf`),
-/// which `explorer.exe` rejects by falling back to Documents. Checking [`is_windows_absolute`]
-/// keeps Unix-style fixtures in cross-platform unit tests untouched.
+/// which `explorer.exe` rejects by falling back to Documents. Both platforms run the same
+/// UTF-16 code-unit core ([`normalize_windows_backslashes_units`]) so required Unix CI tests
+/// the exact normalization logic that ships on Windows.
 fn windows_backslashes(path: &Path) -> OsString {
     #[cfg(windows)]
     {
         use std::os::windows::ffi::{OsStrExt, OsStringExt};
         let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
-        if !is_windows_absolute_wide(&wide) {
-            return path.as_os_str().to_owned();
+        match normalize_windows_backslashes_units(&wide) {
+            Some(normalized) => OsString::from_wide(&normalized),
+            None => path.as_os_str().to_owned(),
         }
-        let normalized: Vec<u16> = wide
-            .into_iter()
-            .map(|unit| {
-                if unit == b'/' as u16 {
-                    b'\\' as u16
-                } else {
-                    unit
-                }
-            })
-            .collect();
-        OsString::from_wide(&normalized)
     }
     #[cfg(not(windows))]
     {
         let Some(text) = path.to_str() else {
             return path.as_os_str().to_owned();
         };
-        if !is_windows_absolute(text) {
-            return path.as_os_str().to_owned();
+        let units: Vec<u16> = text.encode_utf16().collect();
+        match normalize_windows_backslashes_units(&units) {
+            Some(normalized) => OsString::from(
+                String::from_utf16(&normalized)
+                    .expect("replacing ASCII '/' with '\\' preserves valid UTF-16"),
+            ),
+            None => path.as_os_str().to_owned(),
         }
-        OsString::from(text.replace('/', "\\"))
     }
 }
 
-#[cfg(windows)]
-fn is_windows_absolute_wide(wide: &[u16]) -> bool {
-    let drive = wide.len() >= 3
-        && wide[0] <= 0x7f
-        && (wide[0] as u8).is_ascii_alphabetic()
-        && wide[1] == b':' as u16
-        && (wide[2] == b'/' as u16 || wide[2] == b'\\' as u16);
-    let unc = wide.len() >= 2
-        && ((wide[0] == b'\\' as u16 && wide[1] == b'\\' as u16)
-            || (wide[0] == b'/' as u16 && wide[1] == b'/' as u16));
+fn is_windows_absolute_units(units: &[u16]) -> bool {
+    let drive = units.len() >= 3
+        && units[0] <= 0x7f
+        && (units[0] as u8).is_ascii_alphabetic()
+        && units[1] == b':' as u16
+        && (units[2] == b'/' as u16 || units[2] == b'\\' as u16);
+    let unc = units.len() >= 2
+        && ((units[0] == b'\\' as u16 && units[1] == b'\\' as u16)
+            || (units[0] == b'/' as u16 && units[1] == b'/' as u16));
     drive || unc
 }
 
-#[cfg(not(windows))]
-fn is_windows_absolute(path: &str) -> bool {
-    let bytes = path.as_bytes();
-    let drive = bytes.len() >= 3
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && (bytes[2] == b'/' || bytes[2] == b'\\');
-    drive || path.starts_with(r"\\") || path.starts_with("//")
+fn normalize_windows_backslashes_units(units: &[u16]) -> Option<Vec<u16>> {
+    if !is_windows_absolute_units(units) {
+        return None;
+    }
+    Some(
+        units
+            .iter()
+            .map(|&unit| {
+                if unit == b'/' as u16 {
+                    b'\\' as u16
+                } else {
+                    unit
+                }
+            })
+            .collect(),
+    )
 }
 
 /// Format the single raw Windows command-line argument passed to `explorer.exe` via
@@ -227,56 +229,45 @@ fn strip_non_root_trailing_backslashes(path: &OsStr) -> OsString {
     #[cfg(windows)]
     {
         use std::os::windows::ffi::{OsStrExt, OsStringExt};
-        let mut wide: Vec<u16> = path.encode_wide().collect();
-        while wide.ends_with(&[b'\\' as u16]) && !is_windows_root_wide(&wide) {
-            wide.pop();
-        }
-        OsString::from_wide(&wide)
+        let mut units: Vec<u16> = path.encode_wide().collect();
+        strip_non_root_trailing_backslashes_units(&mut units);
+        OsString::from_wide(&units)
     }
     #[cfg(not(windows))]
     {
         let Some(text) = path.to_str() else {
             return path.to_os_string();
         };
-        let mut trimmed = text;
-        while trimmed.ends_with('\\') && !is_windows_root_str(trimmed) {
-            trimmed = &trimmed[..trimmed.len() - 1];
-        }
-        OsString::from(trimmed)
+        let mut units: Vec<u16> = text.encode_utf16().collect();
+        strip_non_root_trailing_backslashes_units(&mut units);
+        OsString::from(
+            String::from_utf16(&units).expect("trimming ASCII '\\' preserves valid UTF-16"),
+        )
     }
 }
 
-#[cfg(windows)]
-fn is_windows_root_wide(wide: &[u16]) -> bool {
-    let drive_root = wide.len() == 3
-        && wide[0] <= 0x7f
-        && (wide[0] as u8).is_ascii_alphabetic()
-        && wide[1] == b':' as u16
-        && wide[2] == b'\\' as u16;
-    let ext_drive_root = wide.len() == 7
-        && wide[0] == b'\\' as u16
-        && wide[1] == b'\\' as u16
-        && wide[2] == b'?' as u16
-        && wide[3] == b'\\' as u16
-        && wide[4] <= 0x7f
-        && (wide[4] as u8).is_ascii_alphabetic()
-        && wide[5] == b':' as u16
-        && wide[6] == b'\\' as u16;
-    let unc_prefix = wide.len() == 2 && wide[0] == b'\\' as u16 && wide[1] == b'\\' as u16;
-    drive_root || ext_drive_root || unc_prefix
+fn strip_non_root_trailing_backslashes_units(units: &mut Vec<u16>) {
+    while units.ends_with(&[b'\\' as u16]) && !is_windows_root_units(units) {
+        units.pop();
+    }
 }
 
-#[cfg(not(windows))]
-fn is_windows_root_str(path: &str) -> bool {
-    let bytes = path.as_bytes();
-    let drive_root =
-        bytes.len() == 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\';
-    let ext_drive_root = bytes.len() == 7
-        && bytes.starts_with(br"\\?\")
-        && bytes[4].is_ascii_alphabetic()
-        && bytes[5] == b':'
-        && bytes[6] == b'\\';
-    let unc_prefix = path == r"\\";
+fn is_windows_root_units(units: &[u16]) -> bool {
+    let drive_root = units.len() == 3
+        && units[0] <= 0x7f
+        && (units[0] as u8).is_ascii_alphabetic()
+        && units[1] == b':' as u16
+        && units[2] == b'\\' as u16;
+    let ext_drive_root = units.len() == 7
+        && units[0] == b'\\' as u16
+        && units[1] == b'\\' as u16
+        && units[2] == b'?' as u16
+        && units[3] == b'\\' as u16
+        && units[4] <= 0x7f
+        && (units[4] as u8).is_ascii_alphabetic()
+        && units[5] == b':' as u16
+        && units[6] == b'\\' as u16;
+    let unc_prefix = units.len() == 2 && units[0] == b'\\' as u16 && units[1] == b'\\' as u16;
     drive_root || ext_drive_root || unc_prefix
 }
 
@@ -687,53 +678,6 @@ mod tests {
     }
 
     #[test]
-    fn windows_open_and_reveal_rewrite_a_git_toplevel_mixed_separator_path() {
-        let toplevel = "C:/Users/me/My Repo";
-        let mixed = windows_path_push(&windows_path_push(toplevel, "docs"), "example.pdf");
-        assert_eq!(
-            mixed, r"C:/Users/me/My Repo\docs\example.pdf",
-            "fixture must be the mixed path a Windows join produces"
-        );
-        let path = Path::new(&mixed);
-        let native = r"C:\Users\me\My Repo\docs\example.pdf";
-        let open = opener_argv(OsKind::Windows, OpenAction::Open, path);
-        assert_eq!(open.len(), 2);
-        assert_eq!(open[1], OsString::from(native));
-        let reveal = opener_argv(OsKind::Windows, OpenAction::Reveal, path);
-        assert_eq!(reveal.len(), 2);
-        assert_eq!(reveal[1], OsString::from(format!("/select,{native}")));
-    }
-
-    #[test]
-    fn windows_open_and_reveal_rewrite_a_network_share_path() {
-        let native = r"\\server\share\repo\docs\example.pdf";
-        for toplevel in ["//server/share/repo", r"\\server\share/repo"] {
-            let mixed = windows_path_push(&windows_path_push(toplevel, "docs"), "example.pdf");
-            let path = Path::new(&mixed);
-            let open = opener_argv(OsKind::Windows, OpenAction::Open, path);
-            assert_eq!(open[1], OsString::from(native), "open of {mixed}");
-            let reveal = opener_argv(OsKind::Windows, OpenAction::Reveal, path);
-            assert_eq!(
-                reveal[1],
-                OsString::from(format!("/select,{native}")),
-                "reveal of {mixed}"
-            );
-        }
-    }
-
-    #[test]
-    fn windows_open_and_reveal_keep_an_already_native_backslash_path() {
-        let toplevel = r"C:\Users\me\My Repo";
-        let native = windows_path_push(&windows_path_push(toplevel, "docs"), "example.pdf");
-        assert_eq!(native, r"C:\Users\me\My Repo\docs\example.pdf");
-        let path = Path::new(&native);
-        let open = opener_argv(OsKind::Windows, OpenAction::Open, path);
-        assert_eq!(open[1], OsString::from(&native));
-        let reveal = opener_argv(OsKind::Windows, OpenAction::Reveal, path);
-        assert_eq!(reveal[1], OsString::from(format!("/select,{native}")));
-    }
-
-    #[test]
     fn windows_custom_open_receives_native_separators() {
         let mixed = Path::new(r"C:/Users/me/My Repo\docs\example.pdf");
         let (recorder, calls, raw_calls) = RecordingSpawner::new_with_raw(SpawnResult::Ok);
@@ -756,13 +700,34 @@ mod tests {
     }
 
     #[test]
-    fn windows_default_explorer_uses_raw_arg_with_quoted_path_for_spaces_commas_and_equals() {
+    fn windows_default_explorer_normalizes_mixed_unc_native_and_delimiter_paths_via_raw_arg() {
         let prog = windows_explorer_program(system_root().as_deref());
+        let mixed_git = windows_path_push(
+            &windows_path_push("C:/Users/me/My Repo", "docs"),
+            "example.pdf",
+        );
+        assert_eq!(mixed_git, r"C:/Users/me/My Repo\docs\example.pdf");
+        let native_git = windows_path_push(
+            &windows_path_push(r"C:\Users\me\My Repo", "docs"),
+            "example.pdf",
+        );
+        let unc_forward = windows_path_push(
+            &windows_path_push("//server/share/repo", "docs"),
+            "example.pdf",
+        );
+        let unc_mixed = windows_path_push(
+            &windows_path_push(r"\\server\share/repo", "docs"),
+            "example.pdf",
+        );
+
         for (input, expected_native) in [
+            (mixed_git.as_str(), r"C:\Users\me\My Repo\docs\example.pdf"),
+            (native_git.as_str(), r"C:\Users\me\My Repo\docs\example.pdf"),
             (
-                r"C:/Users/me/My Repo\docs\example.pdf",
-                r"C:\Users\me\My Repo\docs\example.pdf",
+                unc_forward.as_str(),
+                r"\\server\share\repo\docs\example.pdf",
             ),
+            (unc_mixed.as_str(), r"\\server\share\repo\docs\example.pdf"),
             (
                 r"C:/Users/me/repo\docs\report,final.pdf",
                 r"C:\Users\me\repo\docs\report,final.pdf",
@@ -817,6 +782,10 @@ mod tests {
             OsString::from(r"/select,C:\")
         );
         assert_eq!(
+            windows_explorer_raw_arg(OpenAction::Open, Path::new(r"\\?\C:\")).unwrap(),
+            OsString::from(r"\\?\C:\")
+        );
+        assert_eq!(
             windows_explorer_raw_arg(OpenAction::Open, Path::new(r"C:/Users/me/My Repo\")).unwrap(),
             OsString::from(r#""C:\Users\me\My Repo""#)
         );
@@ -842,6 +811,21 @@ mod tests {
             );
             assert!(calls.borrow().is_empty() && raw_calls.borrow().is_empty());
         }
+    }
+
+    #[test]
+    fn windows_backslashes_units_normalizes_and_preserves_unpaired_utf16_surrogates() {
+        let mut units: Vec<u16> = "C:/Users/me/My Repo\\docs\\".encode_utf16().collect();
+        units.push(0xD800); // unpaired UTF-16 surrogate
+        units.extend(".txt".encode_utf16());
+        let got = normalize_windows_backslashes_units(&units).expect("drive path normalizes");
+        let mut expected: Vec<u16> = r"C:\Users\me\My Repo\docs\".encode_utf16().collect();
+        expected.push(0xD800);
+        expected.extend(".txt".encode_utf16());
+        assert_eq!(got, expected);
+
+        let unix: Vec<u16> = "/tmp/a/b".encode_utf16().collect();
+        assert_eq!(normalize_windows_backslashes_units(&unix), None);
     }
 
     #[cfg(windows)]
