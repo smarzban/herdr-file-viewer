@@ -852,9 +852,9 @@ impl TreeModel {
     /// each candidate is first looked up among the visible rows and, failing that, has its
     /// ancestors expanded ([`expand_ancestors`](Self::expand_ancestors)) and is looked up again.
     ///
-    /// A candidate that still has no row is **skipped** — a deleted file has none on disk outside
-    /// changed-only mode, and neither does one hidden by `hide_hidden`, `show_ignored`, or
-    /// `changed_only`. Unlike [`reveal`](Self::reveal), the jump never relaxes a display filter to
+    /// A candidate that still has no row is **skipped** — a deleted file has none outside
+    /// changed-only mode (a cached one left over from before the deletion does not count), and
+    /// neither does one hidden by `hide_hidden`, `show_ignored`, or `changed_only`. Unlike [`reveal`](Self::reveal), the jump never relaxes a display filter to
     /// force a target into view: `]` is navigation, not an explicit request for one path, so it
     /// stays inside the tree the user has filtered to and keeps its promise below. A skipped
     /// candidate leaves no trace — any expansion done while probing it is rolled back.

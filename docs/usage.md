@@ -51,11 +51,11 @@ column cap are all [configurable](configuration.md).
 
 The tree reads each open folder **once** and remembers it, so moving through a folder with thousands
 of files stays fast. A file created or deleted outside the viewer therefore shows at the next refresh
-point, not on the next keypress. In a git repository or not, the whole tree is re-read:
+point, not on the next keypress. The whole tree is re-read, in a git repository or not:
 
 - when you press `r`, or the pane regains focus;
 - when you return from the editor;
-- when you switch the baseline (`b`), the worktree (`W`), or a file filter (`.` or `i`);
+- when you switch a file filter (`.` or `i`) or, in a repository, the baseline (`b`) or worktree (`W`);
 - when a file is opened by path, such as from the `f` finder or a content search.
 
 Closing and reopening one folder re-reads just that folder. If the selected file or folder itself is

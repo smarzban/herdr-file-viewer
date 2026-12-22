@@ -336,7 +336,7 @@ impl Controller {
                 let focus_changed = self.focus != Focus::Tree;
                 self.focus = Focus::Tree;
                 // At an edge the selection stays put, but may still be owed a deferred render.
-                let moved = self.tree.move_cursor_changed(delta.signum()) || self.render_deferred;
+                let moved = self.tree.move_cursor_changed(delta.signum()) || self.render_owed();
                 if moved {
                     self.dispatch_render();
                 }
@@ -507,7 +507,7 @@ impl Controller {
         // A drag fires many events on the same row; only re-select (and re-render the content, an
         // expensive job) when the target actually changes, so a held scrub doesn't re-render the
         // same file every tick.
-        if idx == self.tree.cursor_in(&rows) && !self.render_deferred {
+        if idx == self.tree.cursor_in(&rows) && !self.render_owed() {
             return Effects::redraw();
         }
         self.tree.set_cursor(idx);

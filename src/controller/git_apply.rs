@@ -33,7 +33,7 @@ impl Controller {
             self.render_deferred |= moved;
             return Effects::redraw();
         }
-        if moved || self.render_deferred {
+        if moved || self.render_owed() {
             self.dispatch_render();
         } else if let Some(node) = selected.filter(|n| n.kind == NodeKind::File) {
             match self.preview_refresh(&node.path) {
@@ -59,6 +59,12 @@ impl Controller {
             || self
                 .annotation_editor()
                 .is_some_and(AnnotationEditorState::holds_line_selection)
+    }
+
+    /// Whether the pane still shows the file before the selection moved under a held preview, and
+    /// nothing holds it any longer, so the next chance to render the selection should take it.
+    pub(super) fn render_owed(&self) -> bool {
+        self.render_deferred && !self.preview_held()
     }
 
     /// How the settled preview of `path` must re-render, if at all: it is stale when the file's

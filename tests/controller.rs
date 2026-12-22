@@ -5290,6 +5290,19 @@ fn a_tree_wheel_at_the_edge_catches_up_a_render_deferred_under_a_line_selection(
 }
 
 #[test]
+fn enter_on_the_fallback_row_opens_that_file_not_the_deleted_one() {
+    let dir = TempDir::new();
+    let (mut ctrl, _) =
+        file_content_controller(&dir, &[("a.txt", "alpha one\n"), ("b.txt", "bravo\n")]);
+    delete_a_txt_under_line_select(&dir, &mut ctrl);
+    ctrl.handle_line_select_key(key(KeyCode::Esc));
+
+    ctrl.handle(Intent::Activate);
+    assert!(ctrl.zoomed());
+    await_marker(&mut ctrl, "bravo");
+}
+
+#[test]
 fn a_resize_under_a_line_selection_does_not_swap_in_the_fallback_file() {
     // The tree fell back to a markdown file, which reflows on a width change. The pane shows
     // `a.txt` under an open marker, so the resize must not render the markdown into it.

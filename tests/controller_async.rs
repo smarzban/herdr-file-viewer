@@ -6,16 +6,17 @@
 mod common;
 
 use common::TempDir;
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 use herdr_file_viewer::controller::{
     Components, ContentProvider, Controller, DiffRenderMode, EditorHandoff, EditorOutcome,
     GitService, RenderResult, RootProviders,
 };
 use herdr_file_viewer::git::{Baseline, Status};
 use herdr_file_viewer::intent::Intent;
-use herdr_file_viewer::presenter::Focus;
+use herdr_file_viewer::presenter::{Focus, PaneGeometry};
 use herdr_file_viewer::preview::BranchState;
 use herdr_file_viewer::view_policy::ViewMode;
+use ratatui::layout::Rect;
 use ratatui::text::Text;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -1887,6 +1888,23 @@ fn focus_gained_after_a_deletion_keeps_a_queued_go_to_line_or_line_select() {
         ctrl.handle_focus_gained();
         assert!(ctrl.tree().selected().unwrap().path.ends_with("b.md"));
         assert_eq!(ctrl.render_seq(), seq, "line_select={line_select}");
+
+        // No modal is open while the entry is queued, so the tree still takes the wheel. A notch
+        // that cannot move must not render either, though the pane is owed one.
+        ctrl.set_pane_geometry(PaneGeometry {
+            area_width: 100,
+            tree_inner: Some(Rect::new(1, 1, 38, 20)),
+            content_inner: Some(Rect::new(41, 1, 58, 20)),
+            ..Default::default()
+        });
+        ctrl.handle_mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 5,
+            row: 2,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(ctrl.focus(), Focus::Tree, "the wheel reached the tree");
+        assert_eq!(ctrl.render_seq(), seq, "the wheel kept the queued entry");
 
         land(&mut ctrl);
         if line_select {

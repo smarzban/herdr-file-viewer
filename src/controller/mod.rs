@@ -1007,7 +1007,8 @@ pub struct Controller {
     preview_stamp: Option<PreviewStamp>,
     /// A focus-gain moved the selection while the displayed document was held
     /// ([`preview_held`](Self::preview_held)), so the pane still shows the previous file. The next
-    /// focus-gain, tree move or reflow renders the selection; [`dispatch_render`] clears it.
+    /// focus-gain, tree move, `Enter` or reflow renders the selection; [`dispatch_render`] clears
+    /// it.
     ///
     /// [`dispatch_render`]: Controller::dispatch_render
     render_deferred: bool,
@@ -1540,7 +1541,7 @@ impl Controller {
     /// Compute the new root's working-tree status + changed-set OFF the input thread (AC-17),
     /// to be applied by [`poll`]. A non-repo has no git state — apply the (empty) changed-only
     /// filter synchronously and clear any pending fetch. Unlike `refresh_git_state` (which runs
-    /// synchronously on launch / editor-return / baseline-toggle / refresh / focus-gain), this is
+    /// synchronously on launch / editor-return / refresh / focus-gain), this is
     /// the re-root path, where the heavier status/changed-set work must not block input.
     fn dispatch_status_refresh(&mut self) {
         if !self.is_git_repo {
@@ -3051,7 +3052,8 @@ impl Controller {
     /// a file opens in **zoom mode** — the content pane fills the frame (focused), so the file
     /// is read full-screen. Read-only: opening in an external editor stays on `e`
     /// ([`Intent::OpenInEditor`]). The content was already rendered when the file was selected,
-    /// so this only flips the layout/focus — no re-render is dispatched.
+    /// so this only flips the layout/focus — no re-render is dispatched, unless the pane is still
+    /// owed one ([`render_owed`](Self::render_owed)).
     fn activate(&mut self) -> Effects {
         let Some(node) = self.tree.selected() else {
             return Effects::noop();
@@ -3066,6 +3068,9 @@ impl Controller {
                 Effects::redraw()
             }
             NodeKind::File => {
+                if self.render_owed() {
+                    self.dispatch_render();
+                }
                 self.zoomed = true;
                 self.focus = Focus::Content;
                 Effects::redraw()
@@ -3906,7 +3911,7 @@ impl Controller {
         if self.preview_held() {
             return;
         }
-        if self.render_deferred {
+        if self.render_owed() {
             return self.dispatch_render();
         }
         self.latest_seq += 1;
