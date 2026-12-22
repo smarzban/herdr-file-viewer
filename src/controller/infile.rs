@@ -226,8 +226,22 @@ impl Controller {
                         // when we must actually switch the view mode (AC-7); `poll` applies the queued
                         // jump once the matching render lands.
                         if !source_mapped {
-                            self.overrides.insert(path, ViewMode::SyntaxContent);
+                            if self.tree.drop_vanished_selection() {
+                                self.dispatch_render();
+                                return Effects::redraw();
+                            }
+                            self.overrides.insert(path.clone(), ViewMode::SyntaxContent);
                             self.dispatch_render();
+                            if !self.active_display.is_loading()
+                                || self.tree.selected().as_ref().map(|n| n.path.as_path())
+                                    != Some(path.as_path())
+                            {
+                                return Effects::redraw();
+                            }
+                        } else if !(self.active_display.is_loading()
+                            || self.reflow_seq == Some(self.latest_seq))
+                        {
+                            return Effects::redraw();
                         }
                         self.pending_goto = Some((self.latest_seq, n));
                     }

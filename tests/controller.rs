@@ -3497,6 +3497,12 @@ fn wheel_burst_at_the_bottom_of_wrapped_prose_does_not_redraw() {
 fn external_file_replacement_keeps_wrap_and_scroll_extent_consistent() {
     // Replacing the selected file on disk without refreshing must not let the displayed wrap
     // state and the cached vertical scroll extent disagree (either .md → .rs or .rs → .md).
+    //
+    // The tree caches its listing, so on its own the replacement no longer moves the selection and
+    // cannot tell the document's wrap from the selection's. An open `L` can: focus-gain moves the
+    // tree to the replacement while the old document stays up. `L` shows source, which does not
+    // wrap, so that step needs the markdown replacement; the wrapped-document direction is
+    // `controller::tests::a_wrapped_document_keeps_its_extent_when_the_tree_moves_to_code`.
     for (initial, replacement, initial_wrap, after_refresh_wrap) in
         [("a.md", "b.rs", true, false), ("a.rs", "b.md", false, true)]
     {
@@ -3547,6 +3553,33 @@ fn external_file_replacement_keeps_wrap_and_scroll_extent_consistent() {
                 .redraw
         );
         assert_eq!(ctrl.content_scroll(), initial_bottom);
+
+        if !initial_wrap {
+            ctrl.enter_line_select_at_top();
+            assert!(ctrl.line_select_active(), "opens on the settled source");
+            ctrl.handle_focus_gained();
+            assert!(
+                ctrl.tree().selected().unwrap().path.ends_with(replacement),
+                "precondition: the tree is on the replacement"
+            );
+            assert_eq!(
+                ctrl.view_state().active.wrap,
+                initial_wrap,
+                "wrap follows the held document, not the selected file"
+            );
+            for _ in 0..20 {
+                ctrl.handle_line_select_key(key(KeyCode::Down));
+            }
+            assert_eq!(
+                ctrl.content_scroll(),
+                initial_bottom,
+                "and so does the scroll extent"
+            );
+
+            ctrl.handle_line_select_key(key(KeyCode::Esc));
+            await_marker(&mut ctrl, "wwww");
+            assert_eq!(ctrl.view_state().active.wrap, after_refresh_wrap);
+        }
 
         // Once refreshed, the replacement document loads with its own wrap mode and scroll max.
         ctrl.handle(Intent::Refresh);
@@ -5150,6 +5183,557 @@ fn focus_gained_defers_the_reload_while_a_line_selection_is_open() {
         "the deferred reload happens next focus"
     );
     await_marker(&mut ctrl, "new0");
+}
+
+/// A non-git viewer over `files`, showing the first one's real bytes, with a recorded clipboard.
+fn file_content_controller(
+    dir: &TempDir,
+    files: &[(&str, &str)],
+) -> (Controller, Recorder<String>) {
+    let (ctrl, copied, _) = file_content_controller_with_editor(dir, files);
+    (ctrl, copied)
+}
+
+/// [`file_content_controller`], also returning the files handed to the editor.
+fn file_content_controller_with_editor(
+    dir: &TempDir,
+    files: &[(&str, &str)],
+) -> (Controller, Recorder<String>, Recorder<PathBuf>) {
+    for (name, body) in files {
+        std::fs::write(dir.path().join(name), body).unwrap();
+    }
+    let clipboard = common::RecordingClipboard::default();
+    let copied = clipboard.copied.clone();
+    let editor = StubEditor::default();
+    let opened = editor.opened.clone();
+    let components = Components {
+        providers: Box::new(|_resolved| RootProviders {
+            git: Arc::new(StubGit::default()),
+            content: Box::new(FileContent),
+        }),
+        editor: Box::new(editor),
+        clipboard: Box::new(clipboard),
+        renderers: None,
+    };
+    let ctrl = Controller::new(
+        common::resolved(dir.path().to_path_buf(), false),
+        Baseline::Head,
+        components,
+    );
+    (ctrl, copied, opened)
+}
+
+/// Open `L` on `a.txt`, then delete it elsewhere and regain focus. The document under the marker
+/// must stay, though the tree has moved on.
+fn delete_a_txt_under_line_select(dir: &TempDir, ctrl: &mut Controller) {
+    await_marker(ctrl, "alpha");
+    ctrl.enter_line_select_at_top();
+    assert!(ctrl.line_select_active(), "precondition: `L` is open");
+    std::fs::remove_file(dir.path().join("a.txt")).unwrap();
+    let seq = ctrl.render_seq();
+    ctrl.handle_focus_gained();
+    assert_eq!(ctrl.render_seq(), seq, "nothing renders under the marker");
+    assert!(flatten(ctrl.content()).contains("alpha"));
+    assert!(ctrl.line_select_active(), "the selection is not cancelled");
+}
+
+#[test]
+fn deleting_the_file_under_a_line_selection_keeps_what_y_and_enter_copy() {
+    // The confirm keys act on the lines on screen, not on the row the tree fell back to.
+    for (confirm, expected) in [('y', "alpha one"), ('\n', "a.txt:1")] {
+        let dir = TempDir::new();
+        let (mut ctrl, copied) = file_content_controller(
+            &dir,
+            &[("a.txt", "alpha one\nalpha two\n"), ("b.txt", "bravo\n")],
+        );
+        delete_a_txt_under_line_select(&dir, &mut ctrl);
+        assert_eq!(
+            ctrl.tree().selected().unwrap().path,
+            dir.path().join("b.txt"),
+            "the tree shows the deletion"
+        );
+
+        ctrl.handle_line_select_key(key(match confirm {
+            '\n' => KeyCode::Enter,
+            c => KeyCode::Char(c),
+        }));
+        assert_eq!(*copied.lock().unwrap(), [expected]);
+
+        await_marker(&mut ctrl, "bravo");
+        let seq = ctrl.render_seq();
+        ctrl.handle_focus_gained();
+        assert_eq!(ctrl.render_seq(), seq, "caught up once, not on every focus");
+    }
+}
+
+#[test]
+fn deleting_the_only_file_under_a_line_selection_keeps_its_lines() {
+    // The fallback is an empty tree, whose "No files" guidance must not replace the document.
+    let dir = TempDir::new();
+    let (mut ctrl, copied) = file_content_controller(&dir, &[("a.txt", "alpha one\n")]);
+    delete_a_txt_under_line_select(&dir, &mut ctrl);
+    assert!(ctrl.tree().selected().is_none());
+
+    ctrl.handle_line_select_key(key(KeyCode::Char('y')));
+    assert_eq!(*copied.lock().unwrap(), ["alpha one"]);
+    assert_eq!(flatten(ctrl.content()), "No files");
+}
+
+#[test]
+fn deleting_the_file_under_an_annotation_editor_annotates_the_file_that_was_selected() {
+    // Both orders: the editor already open when focus returns, and opened from `L` afterwards.
+    for editor_first in [true, false] {
+        let dir = TempDir::new();
+        let (mut ctrl, _) =
+            file_content_controller(&dir, &[("a.txt", "alpha one\n"), ("b.txt", "bravo\n")]);
+        if editor_first {
+            await_marker(&mut ctrl, "alpha");
+            ctrl.enter_line_select_at_top();
+            ctrl.handle_line_select_key(key(KeyCode::Char('a')));
+            std::fs::remove_file(dir.path().join("a.txt")).unwrap();
+            let seq = ctrl.render_seq();
+            ctrl.handle_focus_gained();
+            assert_eq!(ctrl.render_seq(), seq, "nothing renders under the editor");
+        } else {
+            delete_a_txt_under_line_select(&dir, &mut ctrl);
+            ctrl.handle_line_select_key(key(KeyCode::Char('a')));
+        }
+        assert!(ctrl.annotation_editor().is_some());
+        assert!(flatten(ctrl.content()).contains("alpha"));
+
+        ctrl.handle_annotation_editor_key(key(KeyCode::Char('n')));
+        ctrl.handle_annotation_editor_key(key(KeyCode::Enter));
+        let notes = ctrl.annotations().ordered();
+        assert_eq!(notes.len(), 1, "editor_first={editor_first}");
+        assert_eq!(notes[0].target().path(), Path::new("a.txt"));
+        await_marker(&mut ctrl, "bravo");
+    }
+}
+
+#[test]
+fn closing_a_line_selection_or_its_editor_renders_the_file_the_tree_moved_to() {
+    // The pane must not stay on the deleted file once nothing holds it: `e`, `y` and `a` act on the
+    // tree's file, so the two have to agree as soon as the selection closes, by any way out.
+    type Close = fn(&mut Controller);
+    let ways_out: [(&str, Close); 5] = [
+        ("Esc", |c| {
+            c.handle_line_select_key(key(KeyCode::Esc));
+        }),
+        ("y", |c| {
+            c.handle_line_select_key(key(KeyCode::Char('y')));
+        }),
+        ("Enter", |c| {
+            c.handle_line_select_key(key(KeyCode::Enter));
+        }),
+        ("saving a note", |c| {
+            c.handle_line_select_key(key(KeyCode::Char('a')));
+            c.handle_annotation_editor_key(key(KeyCode::Char('n')));
+            c.handle_annotation_editor_key(key(KeyCode::Enter));
+        }),
+        ("cancelling a note", |c| {
+            let seq = c.render_seq();
+            c.handle_line_select_key(key(KeyCode::Char('a')));
+            c.handle_annotation_editor_key(key(KeyCode::Esc));
+            assert!(c.line_select_active(), "Esc returns to the selection");
+            assert_eq!(c.render_seq(), seq, "which still holds the preview");
+            c.handle_line_select_key(key(KeyCode::Esc));
+        }),
+    ];
+    for (name, close) in ways_out {
+        let dir = TempDir::new();
+        let (mut ctrl, copied, opened) = file_content_controller_with_editor(
+            &dir,
+            &[("a.txt", "alpha one\n"), ("b.txt", "bravo\n")],
+        );
+        delete_a_txt_under_line_select(&dir, &mut ctrl);
+
+        let seq = ctrl.render_seq();
+        close(&mut ctrl);
+        assert_eq!(ctrl.render_seq(), seq + 1, "{name}: rendered at once");
+        await_marker(&mut ctrl, "bravo");
+        ctrl.handle_focus_gained();
+        assert_eq!(ctrl.render_seq(), seq + 1, "{name}: and only once");
+
+        ctrl.handle(Intent::CopyRepoPath);
+        assert_eq!(copied.lock().unwrap().last().unwrap(), "b.txt", "{name}");
+        ctrl.handle(Intent::OpenInEditor);
+        assert_eq!(*opened.lock().unwrap(), [dir.path().join("b.txt")]);
+        ctrl.handle(Intent::AddAnnotation);
+        let target = ctrl.annotation_editor().unwrap().target().path();
+        assert_eq!(target, Path::new("b.txt"), "{name}");
+    }
+}
+
+#[test]
+fn closing_a_line_selection_while_zoomed_follows_a_changed_only_refilter() {
+    // Zoomed, the tree is hidden, so nothing else on screen would say the selection had moved.
+    let dir = TempDir::new();
+    for f in ["a.rs", "b.rs"] {
+        std::fs::write(dir.path().join(f), "x").unwrap();
+    }
+    let (a, b) = (PathBuf::from("a.rs"), PathBuf::from("b.rs"));
+    let git = EvolvingGit {
+        status: BTreeMap::new(),
+        first: BTreeMap::from([(a, Status::Modified)]),
+        rest: BTreeMap::from([(b, Status::Modified)]), // a.rs was committed
+        calls: Arc::new(Mutex::new(0)),
+    };
+    let mut ctrl =
+        controller_with_content(dir.path(), true, Arc::new(git), || Box::new(PathContent));
+    ctrl.handle(Intent::ToggleChangedOnly);
+    ctrl.handle(Intent::Activate);
+    ctrl.enter_line_select_at_top();
+    await_line_select(&mut ctrl);
+    let seq = ctrl.render_seq();
+    ctrl.handle_focus_gained();
+    assert_eq!(ctrl.render_seq(), seq);
+    assert!(flatten(ctrl.content()).contains("a.rs"), "held");
+
+    ctrl.handle_line_select_key(key(KeyCode::Esc));
+    assert!(ctrl.zoomed());
+    await_marker(&mut ctrl, "b.rs");
+}
+
+/// Poll until the `L` queued against an in-flight render opens.
+fn await_line_select(ctrl: &mut Controller) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !ctrl.line_select_active() {
+        ctrl.poll();
+        assert!(Instant::now() < deadline, "`L` never opened");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// A Content Renderer that names the pane width it was laid out for.
+struct PaneWidthContent;
+impl ContentProvider for PaneWidthContent {
+    fn render(&self, _p: &Path, _m: ViewMode, _d: Option<&str>) -> RenderResult {
+        unreachable!("the worker renders at a width")
+    }
+    fn render_at_width(
+        &self,
+        _path: &Path,
+        _mode: ViewMode,
+        _raw_diff: Option<&str>,
+        _width: Option<u16>,
+        pane_width: Option<u16>,
+        _diff_render_mode: herdr_file_viewer::controller::DiffRenderMode,
+    ) -> RenderResult {
+        RenderResult {
+            content: Text::raw(format!("width={}", pane_width.unwrap_or(0))),
+            notices: Vec::new(),
+            source: None,
+        }
+    }
+}
+
+#[test]
+fn a_resize_under_a_line_selection_on_a_diff_reflows_once_it_closes() {
+    // `d` always shows a diff, which delta lays out to the pane width. The reflow cannot happen
+    // under the marker, and nothing else would notice later that the width is wrong.
+    let dir = TempDir::new();
+    std::fs::write(dir.path().join("a.rs"), "x").unwrap();
+    let changed = BTreeMap::from([(PathBuf::from("a.rs"), Status::Modified)]);
+    let git = StubGit {
+        status: changed.clone(),
+        changed,
+        ..Default::default()
+    };
+    let mut ctrl = controller_with_content(dir.path(), true, Arc::new(git), || {
+        Box::new(PaneWidthContent)
+    });
+    ctrl.set_content_viewport(40, 10);
+    ctrl.handle(Intent::ToggleStatusMode);
+    ctrl.enter_line_select_at_top();
+    await_line_select(&mut ctrl);
+    assert_eq!(flatten(ctrl.content()), "width=40");
+
+    let seq = ctrl.render_seq();
+    ctrl.set_content_viewport(90, 10);
+    assert_eq!(ctrl.render_seq(), seq, "held under the marker");
+    ctrl.handle_line_select_key(key(KeyCode::Esc));
+    assert_eq!(ctrl.render_seq(), seq + 1);
+    await_marker(&mut ctrl, "width=90");
+}
+
+#[test]
+fn focus_gained_shows_folder_guidance_when_a_folder_replaced_the_previewed_file() {
+    // The path is the same, so only the row's kind says that the selection changed.
+    let dir = TempDir::new();
+    let (mut ctrl, _) = file_content_controller(&dir, &[("x", "file text\n")]);
+    await_marker(&mut ctrl, "file text");
+    std::fs::remove_file(dir.path().join("x")).unwrap();
+    std::fs::create_dir(dir.path().join("x")).unwrap();
+
+    ctrl.handle_focus_gained();
+    assert_eq!(
+        ctrl.tree().selected().unwrap().path,
+        dir.path().join("x"),
+        "precondition: the same path is still selected"
+    );
+    assert_eq!(flatten(ctrl.content()), "Directory: select a file to view");
+}
+
+#[test]
+fn pressing_line_select_or_goto_after_deleting_the_only_markdown_file_does_not_wedge_refocus() {
+    // Regression guard: deleting the only rendered Markdown file before pressing `L` (or `:N`)
+    // clears the pane to "No files" with no render job in flight. It must not arm a phantom
+    // pending entry that keeps `preview_held()` true forever and blocks later focus-gains.
+    for use_goto in [false, true] {
+        let dir = TempDir::new();
+        let (mut ctrl, _) = file_content_controller(&dir, &[("a.md", "alpha\n")]);
+        await_marker(&mut ctrl, "alpha");
+        std::fs::remove_file(dir.path().join("a.md")).unwrap();
+
+        if use_goto {
+            ctrl.handle(Intent::OpenGoToLine);
+            ctrl.handle_prompt_key(key(KeyCode::Char('1')));
+            ctrl.handle_prompt_key(key(KeyCode::Enter));
+            assert!(ctrl.pending_goto_line().is_none());
+        } else {
+            ctrl.enter_line_select_at_top();
+            assert!(!ctrl.line_select_pending());
+        }
+        assert_eq!(flatten(ctrl.content()), "No files");
+
+        std::fs::write(dir.path().join("b.md"), "bravo\n").unwrap();
+        ctrl.handle_focus_gained();
+        await_marker(&mut ctrl, "bravo");
+    }
+}
+
+#[test]
+fn pressing_line_select_after_deleting_a_markdown_file_renders_fallback_without_opening_l() {
+    // When another file remains, pressing `L` on a deleted rendered Markdown file must drop the
+    // vanished row and render the fallback normally rather than opening `L` on the fallback.
+    let dir = TempDir::new();
+    let (mut ctrl, _) = file_content_controller(&dir, &[("a.md", "alpha\n"), ("b.md", "bravo\n")]);
+    await_marker(&mut ctrl, "alpha");
+    std::fs::remove_file(dir.path().join("a.md")).unwrap();
+
+    ctrl.enter_line_select_at_top();
+    assert!(!ctrl.line_select_pending());
+    assert!(!ctrl.line_select_active());
+    await_marker(&mut ctrl, "bravo");
+    assert!(!ctrl.line_select_active(), "must not open L on fallback");
+}
+
+/// `sub/config` selected in a folder that is then swapped for a symlink to a folder outside the
+/// root, holding its own `config`. Nothing has refreshed, so the cached row is still there.
+#[cfg(unix)]
+struct SwappedFolder {
+    dir: TempDir,
+    _outside: TempDir,
+    ctrl: Controller,
+    opened: Recorder<PathBuf>,
+    opener: Rc<RefCell<OpenerLog>>,
+}
+
+#[cfg(unix)]
+fn swapped_folder(select: &str) -> SwappedFolder {
+    let dir = TempDir::new();
+    let outside = TempDir::new();
+    std::fs::create_dir(dir.path().join("sub")).unwrap();
+    std::fs::write(outside.path().join("config"), "SECRET\n").unwrap();
+    let (mut ctrl, _, opened) = file_content_controller_with_editor(
+        &dir,
+        &[("sub/config", "inside\n"), ("z.txt", "zulu\n")],
+    );
+    let (opener, log) = FakeOpener::new(OutcomeKind::Launched);
+    ctrl.set_opener(Box::new(opener));
+    ctrl.handle(Intent::Expand);
+    for _ in 0..2 {
+        ctrl.handle(Intent::NavDown);
+    }
+    while ctrl.tree().selected().unwrap().path != dir.path().join(select) {
+        ctrl.handle(Intent::NavUp);
+    }
+    std::fs::remove_dir_all(dir.path().join("sub")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), dir.path().join("sub")).unwrap();
+    SwappedFolder {
+        dir,
+        _outside: outside,
+        ctrl,
+        opened,
+        opener: log,
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_row_whose_folder_became_a_symlink_is_never_handed_off() {
+    // AC-N5: the cached path resolves, but to a file outside the root.
+    for intent in [
+        Intent::OpenInEditor,
+        Intent::OpenWithApp,
+        Intent::RevealInFileManager,
+    ] {
+        let mut s = swapped_folder("sub/config");
+        s.ctrl.handle(intent);
+        assert!(s.opened.lock().unwrap().is_empty(), "{intent:?}");
+        assert!(s.opener.borrow().opened.is_empty(), "{intent:?}");
+        assert!(s.opener.borrow().revealed.is_empty(), "{intent:?}");
+        assert_eq!(
+            s.ctrl.action_notice(),
+            Some("sub/config is no longer in the tree"),
+            "{intent:?}: it says why, and does not open the row it fell back to instead"
+        );
+        assert_eq!(visible_names(&s.ctrl), ["sub", "z.txt"], "{intent:?}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn moving_onto_a_row_whose_folder_became_a_symlink_does_not_preview_it() {
+    let mut s = swapped_folder("z.txt");
+    s.ctrl.handle(Intent::NavUp); // onto the stale `sub/config`
+    assert_eq!(
+        s.ctrl.tree().selected().unwrap().path,
+        s.dir.path().join("z.txt")
+    );
+    await_marker(&mut s.ctrl, "zulu");
+}
+
+#[cfg(unix)]
+#[test]
+fn expanding_a_row_that_became_a_symlink_lists_nothing_outside() {
+    for intent in [Intent::Expand, Intent::Activate] {
+        let mut s = swapped_folder("sub");
+        s.ctrl.handle(Intent::Collapse);
+        s.ctrl.handle(intent);
+        assert_eq!(visible_names(&s.ctrl), ["sub", "z.txt"], "{intent:?}");
+        assert_eq!(
+            s.ctrl.tree().visible_nodes()[0].kind,
+            herdr_file_viewer::tree::NodeKind::File,
+            "{intent:?}: the link is a file row"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_changed_only_row_behind_a_symlink_is_never_handed_off() {
+    // Changed-only rows come from the changed-set, so git's deleted `sub/config` keeps its row
+    // after a refresh, while the path resolves through the link.
+    let dir = TempDir::new();
+    let outside = TempDir::new();
+    std::fs::write(outside.path().join("config"), "SECRET\n").unwrap();
+    std::os::unix::fs::symlink(outside.path(), dir.path().join("sub")).unwrap();
+    let git = StubGit {
+        changed: BTreeMap::from([(PathBuf::from("sub/config"), Status::Deleted)]),
+        ..Default::default()
+    };
+    let (mut ctrl, _, opened) = controller(dir.path(), true, git, false);
+    let (opener, log) = FakeOpener::new(OutcomeKind::Launched);
+    ctrl.set_opener(Box::new(opener));
+    ctrl.handle(Intent::ToggleChangedOnly);
+    ctrl.handle(Intent::NavDown);
+    assert_eq!(
+        ctrl.tree().selected().unwrap().path,
+        dir.path().join("sub/config")
+    );
+    for intent in [
+        Intent::OpenInEditor,
+        Intent::OpenWithApp,
+        Intent::RevealInFileManager,
+    ] {
+        ctrl.handle(intent);
+        assert!(ctrl.action_notice().is_some(), "{intent:?}");
+    }
+    assert!(opened.lock().unwrap().is_empty());
+    assert!(log.borrow().opened.is_empty() && log.borrow().revealed.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlink_row_itself_is_still_handed_off() {
+    // The link is an entry of the tree. Only what lies behind a linked folder is outside it.
+    let dir = TempDir::new();
+    let outside = TempDir::new();
+    std::fs::write(outside.path().join("config"), "x\n").unwrap();
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(outside.path().join("config"), &link).unwrap();
+    let (mut ctrl, _, opened) = controller(dir.path(), false, StubGit::default(), false);
+    let (opener, log) = FakeOpener::new(OutcomeKind::Launched);
+    ctrl.set_opener(Box::new(opener));
+    ctrl.handle(Intent::OpenInEditor);
+    ctrl.handle(Intent::OpenWithApp);
+    ctrl.handle(Intent::RevealInFileManager);
+    assert_eq!(*opened.lock().unwrap(), std::slice::from_ref(&link));
+    assert_eq!(log.borrow().opened, std::slice::from_ref(&link));
+    assert_eq!(log.borrow().revealed, std::slice::from_ref(&link));
+}
+
+#[test]
+fn a_resize_under_a_line_selection_does_not_swap_in_the_fallback_file() {
+    // The tree fell back to a markdown file, which reflows on a width change. The pane shows
+    // `a.txt` under an open marker, so the resize must not render the markdown into it.
+    let dir = TempDir::new();
+    let (mut ctrl, copied) =
+        file_content_controller(&dir, &[("a.txt", "alpha one\n"), ("b.md", "bravo\n")]);
+    ctrl.set_content_viewport(40, 10);
+    delete_a_txt_under_line_select(&dir, &mut ctrl);
+
+    let seq = ctrl.render_seq();
+    ctrl.set_content_viewport(60, 10);
+    assert_eq!(ctrl.render_seq(), seq, "no reflow under the marker");
+    ctrl.handle_line_select_key(key(KeyCode::Char('y')));
+    assert_eq!(*copied.lock().unwrap(), ["alpha one"]);
+    await_marker(&mut ctrl, "bravo");
+}
+
+#[test]
+fn baseline_toggle_then_jump_reaches_a_file_created_since() {
+    // `b` recomputes the changed-set, which can name a file the cached listing predates. It has to
+    // re-read the tree too, or `]` finds no row for it. At the root, so no folder opens (which
+    // would re-read by itself).
+    let dir = TempDir::new();
+    std::fs::write(dir.path().join("a.rs"), "x\n").unwrap();
+    let git = StubGit {
+        changed: BTreeMap::from([(PathBuf::from("new.rs"), Status::Untracked)]),
+        ..Default::default()
+    };
+    let (mut ctrl, _, _) = controller(dir.path(), true, git, false);
+    assert_eq!(visible_names(&ctrl), ["a.rs"], "the listing is cached");
+    std::fs::write(dir.path().join("new.rs"), "x\n").unwrap();
+    assert_eq!(visible_names(&ctrl), ["a.rs"], "precondition: still cached");
+
+    ctrl.handle(Intent::ToggleBaseline);
+    ctrl.handle(Intent::NextChanged);
+    assert_eq!(
+        ctrl.tree().selected().unwrap().path,
+        dir.path().join("new.rs")
+    );
+}
+
+#[test]
+fn a_plain_directory_outside_a_repo_re_reads_on_each_refresh_point() {
+    type Refresh = fn(&mut Controller);
+    let points: [(&str, Refresh); 3] = [
+        ("r", |c| {
+            c.handle(Intent::Refresh);
+        }),
+        ("focus-gain", |c| {
+            c.handle_focus_gained();
+        }),
+        ("editor return", |c| {
+            c.handle(Intent::OpenInEditor);
+        }),
+    ];
+    for (name, refresh) in points {
+        let dir = TempDir::new();
+        std::fs::write(dir.path().join("a.txt"), "x").unwrap();
+        std::fs::write(dir.path().join("z.txt"), "x").unwrap();
+        let (mut ctrl, changed_calls, _) = controller(dir.path(), false, StubGit::default(), false);
+        assert_eq!(visible_names(&ctrl), ["a.txt", "z.txt"]);
+
+        std::fs::write(dir.path().join("new.txt"), "x").unwrap();
+        std::fs::remove_file(dir.path().join("z.txt")).unwrap();
+        assert_eq!(visible_names(&ctrl), ["a.txt", "z.txt"], "{name}: cached");
+        refresh(&mut ctrl);
+        assert_eq!(visible_names(&ctrl), ["a.txt", "new.txt"], "{name}");
+        assert!(changed_calls.lock().unwrap().is_empty(), "{name}: no git");
+    }
 }
 
 #[test]

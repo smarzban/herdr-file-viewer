@@ -10,7 +10,9 @@ use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 /// Whether a tree node is a directory or a file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,6 +120,21 @@ fn anchor_of(rows: &[Node], idx: usize) -> Option<(PathBuf, NodeKind)> {
 /// which ends a chain. This, not the directory's contents, is all compaction needs to know.
 type Fold = Option<PathBuf>;
 
+/// One directory's children in row order, shared so a cache hit copies no paths.
+type Listing = Rc<[(PathBuf, NodeKind)]>;
+
+/// Whether the row `path` was listed as is no longer there: missing, or now the other kind.
+///
+/// `symlink_metadata`, not `metadata`, because the walk classifies without following links: a
+/// symlink (dangling, or to a directory) is a file row, and must not read as gone. Any other stat
+/// error leaves the row alone.
+fn is_gone(path: &Path, kind: NodeKind) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta.is_dir() != (kind == NodeKind::Dir),
+        Err(e) => matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory),
+    }
+}
+
 /// Order tree entries: directories first, then files; alphabetical within each group.
 fn sort_entries(entries: &mut [(PathBuf, NodeKind)]) {
     entries.sort_by(|a, b| {
@@ -176,11 +193,13 @@ pub struct TreeModel {
     /// Compaction has to look inside a directory to know whether its row folds, including a
     /// **collapsed** one the uncompacted tree never opens. Re-probing per frame would be more
     /// filesystem work than the uncompacted tree does, so the answers are kept until something
-    /// re-reads the world ([`invalidate_compaction`](Self::invalidate_compaction)). The listings
-    /// themselves are NOT cached: the tree still walks the root and each expanded directory live on
-    /// every frame, exactly as it always has, so a compacted tree's contents are never stale and
-    /// only its fold shape can lag a change on disk.
+    /// re-reads the world ([`invalidate_disk_cache`](Self::invalidate_disk_cache)).
     folds: RefCell<HashMap<PathBuf, Fold>>,
+    /// Memoized [`entries`](Self::entries) results, one per directory the tree descended into, so
+    /// moving the cursor or drawing a frame reads no directory. Dropped with `folds` by
+    /// [`invalidate_disk_cache`](Self::invalidate_disk_cache), and per subtree when a folder closes
+    /// or reopens ([`forget_subtree`](Self::forget_subtree)).
+    listings: RefCell<HashMap<PathBuf, Listing>>,
     /// Walk meters — every filesystem read this tree has made, split by kind: full child listings
     /// ([`entries`](Self::entries)) and two-entry foldability probes
     /// ([`probe_fold`](Self::probe_fold)). Read together via
@@ -209,6 +228,7 @@ impl TreeModel {
             changed_only: false,
             compact_dirs: false,
             folds: RefCell::new(HashMap::new()),
+            listings: RefCell::new(HashMap::new()),
             full_reads: Cell::new(0),
             probe_reads: Cell::new(0),
             markers: BTreeMap::new(),
@@ -220,23 +240,110 @@ impl TreeModel {
     /// A startup setting, not a runtime toggle: it changes the tree's shape, not what it shows.
     pub fn set_compact_dirs(&mut self, on: bool) {
         self.compact_dirs = on;
-        self.invalidate_compaction();
+        self.invalidate_disk_cache();
         self.clamp_cursor();
     }
 
-    /// Drop the memoized fold shapes so the next build re-probes the filesystem — the tree's "the
-    /// world may have moved" hook, and a no-op with `compact_dirs` off (nothing is cached).
+    /// Drop the memoized directory listings and fold shapes so the next build re-reads the
+    /// filesystem — the tree's "the world may have moved" hook.
     ///
     /// Called from every point that changes what a probe would see: the display filters below,
     /// [`reveal`](Self::reveal) (which relaxes them directly, and re-probes so it never decides
-    /// against a stale shape), and the controller's `refresh_git_state` — launch, the `r` key,
-    /// editor return, baseline toggle, and focus-gain, **repo or not**.
+    /// against a stale shape), and the controller: `refresh_git_state` (launch, the `r` key, editor
+    /// return, and focus-gain, **repo or not**) and `set_changed` (every new changed-set, so the
+    /// baseline toggle and a worktree switch's off-thread status too).
     ///
     /// Re-probing is cheap enough to do on all of those: a probe stops after two entries, so an
-    /// invalidation costs a two-entry read per visible collapsed directory plus the full listings
-    /// the tree was going to take anyway. There is no walk storm to schedule around.
-    pub fn invalidate_compaction(&mut self) {
+    /// invalidation costs a two-entry read per visible collapsed directory plus one full listing of
+    /// the root and of each expanded directory. There is no walk storm to schedule around.
+    pub fn invalidate_disk_cache(&mut self) {
         self.folds.get_mut().clear();
+        self.listings.get_mut().clear();
+    }
+
+    /// Drop what is cached at and below `dir`, so opening it reads it afresh.
+    ///
+    /// `dir`'s own fold answer stays: it decides which path `dir`'s row stands for, and re-probing
+    /// it here could move the row to a deeper directory in the middle of opening or closing it.
+    fn forget_subtree(&mut self, dir: &Path) {
+        self.listings.get_mut().retain(|d, _| !d.starts_with(dir));
+        self.folds
+            .get_mut()
+            .retain(|d, _| d == dir || !d.starts_with(dir));
+    }
+
+    /// The directories strictly between the root and `path`, nearest first.
+    fn folders_above<'a>(&'a self, path: &'a Path) -> impl Iterator<Item = &'a Path> {
+        path.ancestors()
+            .skip(1)
+            .take_while(|d| *d != self.root && d.starts_with(&self.root))
+    }
+
+    /// Whether a row listed as `path` no longer belongs to the tree: it is gone itself, or a folder
+    /// above it is. Every folder is checked, not just `path`, because the system follows a link in
+    /// the middle of a path: once `sub` is replaced by a symlink, `sub/config` still stats fine,
+    /// but as a file outside the root (AC-N5). The root itself may be a symlink.
+    fn row_is_gone(&self, path: &Path, kind: NodeKind) -> bool {
+        path != self.root
+            && (is_gone(path, kind) || self.folders_above(path).any(|d| is_gone(d, NodeKind::Dir)))
+    }
+
+    /// Whether `path` is reached through a symlinked folder, so opening it would leave the root.
+    /// For changed-only rows, which come from the changed-set and so need not exist on disk.
+    pub(crate) fn is_behind_symlink(&self, path: &Path) -> bool {
+        self.folders_above(path)
+            .any(|d| std::fs::symlink_metadata(d).is_ok_and(|m| m.is_symlink()))
+    }
+
+    /// If the row `path` is gone, drop the cached reads that still show it and return `true`. A few
+    /// `stat`s, and no directory read, while it is still there.
+    ///
+    /// Climbs to the nearest folder that is still in the tree: deleting a whole folder leaves the
+    /// folder's own row stale in its parent, not just the row below it.
+    fn forget_if_gone(&mut self, path: &Path, kind: NodeKind) -> bool {
+        if !self.row_is_gone(path, kind) {
+            return false;
+        }
+        self.forget_subtree(path);
+        for dir in path.ancestors().skip(1) {
+            if !dir.starts_with(&self.root) {
+                break;
+            }
+            let gone = self.row_is_gone(dir, NodeKind::Dir);
+            if gone {
+                self.forget_subtree(dir);
+            }
+            self.listings.get_mut().remove(dir);
+            self.folds.get_mut().remove(dir);
+            if !gone {
+                break;
+            }
+        }
+        true
+    }
+
+    /// [`forget_if_gone`](Self::forget_if_gone) for the selected row.
+    fn forget_vanished_selection(&mut self) -> bool {
+        let Some((path, kind)) = self.anchor.get_mut().clone() else {
+            return false;
+        };
+        self.forget_if_gone(&path, kind)
+    }
+
+    /// Make sure the selected full-tree row is really there, falling back to one that is. Returns
+    /// whether it had to. Changed-only rows come from the changed-set, where a deleted file
+    /// belongs, so they are left alone.
+    pub(crate) fn drop_vanished_selection(&mut self) -> bool {
+        if self.changed_only || !self.forget_vanished_selection() {
+            return false;
+        }
+        self.clamp_cursor();
+        // The fallback can be a stale row of another folder. Read everything afresh then.
+        if self.forget_vanished_selection() {
+            self.invalidate_disk_cache();
+            self.clamp_cursor();
+        }
+        true
     }
 
     /// Every filesystem read this tree has made, as `(full listings, foldability probes)`.
@@ -252,7 +359,7 @@ impl TreeModel {
     /// Reveal gitignored/all files (AC-5).
     pub fn set_show_ignored(&mut self, on: bool) {
         self.show_ignored = on;
-        self.invalidate_compaction();
+        self.invalidate_disk_cache();
         self.clamp_cursor();
     }
 
@@ -261,7 +368,7 @@ impl TreeModel {
     /// them (e.g. when opening a `$HOME` flooded with dotfiles).
     pub fn set_hide_hidden(&mut self, on: bool) {
         self.hide_hidden = on;
-        self.invalidate_compaction();
+        self.invalidate_disk_cache();
         self.clamp_cursor();
     }
 
@@ -271,7 +378,7 @@ impl TreeModel {
     /// resolved launch context (and again on every re-root); a session never toggles it live.
     pub fn set_is_git_repo(&mut self, on: bool) {
         self.is_git_repo = on;
-        self.invalidate_compaction();
+        self.invalidate_disk_cache();
         self.clamp_cursor();
     }
 
@@ -347,7 +454,7 @@ impl TreeModel {
     }
 
     fn collect(&self, dir: &Path, depth: usize, out: &mut Vec<Node>) {
-        for (path, kind) in self.entries(dir) {
+        for (path, kind) in self.entries(dir).iter().cloned() {
             // Under `compact_dirs`, a directory that only ever contains one subdirectory is folded
             // into that chain: one row, `path` the DEEPEST directory, so expand/collapse, status,
             // and the child walk below all act on the directory the row actually leads into. The
@@ -549,10 +656,12 @@ impl TreeModel {
     /// Immediate children of `dir` in row order: directories before files, each group alphabetical.
     ///
     /// The **full** read — walk, classify, collect, sort — and so taken only for a directory the
-    /// tree actually descends into: the root and each expanded directory, which is exactly the set
-    /// the uncompacted tree lists on every frame. Never memoized, so the contents a compacted tree
-    /// draws are as live as they have always been.
-    fn entries(&self, dir: &Path) -> Vec<(PathBuf, NodeKind)> {
+    /// tree actually descends into: the root and each expanded directory. Memoized in
+    /// [`listings`](Self::listings) until [`invalidate_disk_cache`](Self::invalidate_disk_cache).
+    fn entries(&self, dir: &Path) -> Listing {
+        if let Some(hit) = self.listings.borrow().get(dir) {
+            return Rc::clone(hit);
+        }
         self.full_reads.set(self.full_reads.get() + 1);
         let mut entries: Vec<(PathBuf, NodeKind)> = self
             .walk_children(dir)
@@ -567,6 +676,10 @@ impl TreeModel {
             .collect();
 
         sort_entries(&mut entries);
+        let entries: Listing = entries.into();
+        self.listings
+            .borrow_mut()
+            .insert(dir.to_path_buf(), Rc::clone(&entries));
         entries
     }
 
@@ -600,16 +713,20 @@ impl TreeModel {
         fold
     }
 
-    /// Expand a directory (no-op for a path outside the root — AC-N5).
+    /// Expand a directory (no-op for a path outside the root — AC-N5). Opening a closed one reads
+    /// it afresh, unless it has gone: a stale folder row that is now a symlink must not list what
+    /// the link points at.
     pub fn expand(&mut self, path: &Path) {
-        if path.starts_with(&self.root) {
-            self.expanded.insert(path.to_path_buf());
+        if path.starts_with(&self.root) && self.expanded.insert(path.to_path_buf()) {
+            self.forget_subtree(path);
+            self.forget_if_gone(path, NodeKind::Dir);
         }
     }
 
-    /// Collapse a directory.
+    /// Collapse a directory, and drop what was cached under it.
     pub fn collapse(&mut self, path: &Path) {
         self.expanded.remove(path);
+        self.forget_subtree(path);
         self.clamp_cursor();
     }
 
@@ -618,6 +735,10 @@ impl TreeModel {
     pub fn collapse_all(&mut self) {
         let selected = self.selected().map(|n| n.path);
         self.expanded.clear();
+        // Only the root is still listed. The folds stay: the top-level rows need theirs, and
+        // `expand` drops the ones below a folder when it reopens.
+        let root = &self.root;
+        self.listings.get_mut().retain(|d, _| d == root);
         let rows = self.visible_nodes();
         match selected.and_then(|s| rows.iter().position(|n| s.starts_with(&n.path))) {
             Some(idx) => self.place(&rows, idx),
@@ -646,6 +767,10 @@ impl TreeModel {
         // from disk, `cursor_in` rewrites `self.anchor` to the fallback row, and snapping after
         // would hide that selection change from callers that skip re-rendering on `false`.
         let before = self.anchor.borrow().clone();
+        if !self.changed_only {
+            // Changed-only rows come from the changed-set, where a deleted file belongs.
+            self.forget_vanished_selection();
+        }
         let rows = self.visible_nodes();
         if rows.is_empty() {
             self.place(&rows, 0);
@@ -737,7 +862,7 @@ impl TreeModel {
         // that would silently and irreversibly flip a filter the user never touched. So re-probe
         // first: `reveal` is a rare, explicitly-requested path (a finder confirm, `--open`), and
         // correctness of a one-way switch is worth a two-entry read per collapsed row.
-        self.invalidate_compaction();
+        self.invalidate_disk_cache();
         self.expand_ancestors(path);
         // Relax a filter only if it still hides the target after expansion.
         if self.changed_only && !self.visible_nodes().iter().any(|n| n.path == path) {
@@ -747,12 +872,12 @@ impl TreeModel {
             self.hide_hidden = false;
             // Set directly rather than through `set_hide_hidden`, so the fold shapes probed under
             // the flag just dropped have to be dropped here too.
-            self.invalidate_compaction();
+            self.invalidate_disk_cache();
         }
         // Explicit path intent beats the default gitignore hide (launch open target / known path).
         if !self.show_ignored && !self.visible_nodes().iter().any(|n| n.path == path) {
             self.show_ignored = true;
-            self.invalidate_compaction();
+            self.invalidate_disk_cache();
         }
         // Move the cursor to the target's visible row.
         let rows = self.visible_nodes();
@@ -778,9 +903,9 @@ impl TreeModel {
     /// each candidate is first looked up among the visible rows and, failing that, has its
     /// ancestors expanded ([`expand_ancestors`](Self::expand_ancestors)) and is looked up again.
     ///
-    /// A candidate that still has no row is **skipped** — a deleted file has none on disk outside
-    /// changed-only mode, and neither does one hidden by `hide_hidden`, `show_ignored`, or
-    /// `changed_only`. Unlike [`reveal`](Self::reveal), the jump never relaxes a display filter to
+    /// A candidate that still has no row is **skipped** — a deleted file has none outside
+    /// changed-only mode (a cached one left over from before the deletion does not count), and
+    /// neither does one hidden by `hide_hidden`, `show_ignored`, or `changed_only`. Unlike [`reveal`](Self::reveal), the jump never relaxes a display filter to
     /// force a target into view: `]` is navigation, not an explicit request for one path, so it
     /// stays inside the tree the user has filtered to and keeps its promise below. A skipped
     /// candidate leaves no trace — any expansion done while probing it is rolled back.
@@ -804,10 +929,9 @@ impl TreeModel {
         // point, so the jump goes to the next / previous changed file either way. The cursor's own
         // kind is passed through, so a directory row compares as the parent of its children rather
         // than as a file sharing their name.
-        // The visible rows, walked ONCE for the whole jump: in the full tree this is a filesystem
-        // enumeration, so calling it per candidate turned a jump over a run of deleted files into a
-        // run of full walks on the input thread. Every branch below either returns or rolls its
-        // mutation back, so this snapshot stays accurate for the entire loop.
+        // The visible rows, built ONCE for the whole jump rather than per candidate. Every branch
+        // below either returns or rolls its mutation back, so this snapshot stays accurate for the
+        // entire loop.
         let rows = self.visible_nodes();
         let current = rows.get(self.cursor_in(&rows)).and_then(|n| {
             n.path
@@ -853,13 +977,19 @@ impl TreeModel {
             let abs = self.root.join(candidates[idx]);
             // Already on screen: no mutation, and no second walk.
             if let Some(pos) = file_row(&rows, &abs) {
+                // A cached full-tree row can outlive its file; skip it like any other deletion. In
+                // changed-only mode a deleted file's row is synthesized on purpose.
+                if !self.changed_only && self.row_is_gone(&abs, NodeKind::File) {
+                    continue;
+                }
                 self.place(&rows, pos);
                 return Some(wrapped);
             }
             // No file on disk (a deletion, or a path now taken by a directory) can gain a row
-            // outside changed-only mode, which the lookup above already covers. Skipping on a
-            // cheap `stat` keeps a run of deleted candidates off the walk path entirely.
-            if !abs.is_file() {
+            // outside changed-only mode, which the lookup above already covers; nor can one that
+            // is only reachable through a symlinked folder. Skipping on a cheap `stat` keeps a run
+            // of deleted candidates off the walk path entirely.
+            if !abs.is_file() || self.row_is_gone(&abs, NodeKind::File) {
                 continue;
             }
             // Buried under collapsed directories: expanding is the one mutation the jump is
@@ -883,6 +1013,7 @@ impl TreeModel {
             // probe expanded. Not `collapse`, which re-clamps the cursor and costs another walk.
             for d in &newly_expanded {
                 self.expanded.remove(d);
+                self.forget_subtree(d);
             }
         }
         None

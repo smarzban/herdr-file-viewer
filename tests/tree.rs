@@ -7,7 +7,7 @@ mod common;
 
 use common::TempDir;
 use herdr_file_viewer::git::Status;
-use herdr_file_viewer::tree::TreeModel;
+use herdr_file_viewer::tree::{NodeKind, TreeModel};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
@@ -343,6 +343,7 @@ fn a_file_created_above_the_selection_keeps_it_selected() {
     assert_eq!(selected_name(&model), "c.txt");
 
     fs::write(dir.path().join("a.txt"), "a").unwrap(); // sorts above both
+    model.invalidate_disk_cache();
     assert_eq!(
         selected_name(&model),
         "c.txt",
@@ -362,6 +363,7 @@ fn a_deleted_selection_falls_back_to_the_row_it_was_on() {
     assert_eq!(selected_name(&model), "b.txt");
 
     fs::remove_file(dir.path().join("b.txt")).unwrap();
+    model.invalidate_disk_cache();
     assert_eq!(selected_name(&model), "c.txt", "row 1 is now c.txt");
 }
 
@@ -374,10 +376,12 @@ fn a_deleted_last_row_clamps_and_the_neighbor_becomes_the_selection() {
     let mut model = TreeModel::new(dir.path());
     model.move_cursor(2);
     fs::remove_file(dir.path().join("c.txt")).unwrap();
+    model.invalidate_disk_cache();
     assert_eq!(selected_name(&model), "b.txt", "clamped to the last row");
 
     // The neighbour is now the selection by path, so a file appearing above keeps it.
     fs::write(dir.path().join("aa.txt"), "aa").unwrap();
+    model.invalidate_disk_cache();
     assert_eq!(selected_name(&model), "b.txt");
 }
 
@@ -385,11 +389,13 @@ fn a_deleted_last_row_clamps_and_the_neighbor_becomes_the_selection() {
 fn an_emptied_tree_has_no_selection_and_recovers() {
     let dir = TempDir::new();
     fs::write(dir.path().join("a.txt"), "a").unwrap();
-    let model = TreeModel::new(dir.path());
+    let mut model = TreeModel::new(dir.path());
     assert_eq!(selected_name(&model), "a.txt");
     fs::remove_file(dir.path().join("a.txt")).unwrap();
+    model.invalidate_disk_cache();
     assert!(model.selected().is_none());
     fs::write(dir.path().join("z.txt"), "z").unwrap();
+    model.invalidate_disk_cache();
     assert_eq!(selected_name(&model), "z.txt");
 }
 
@@ -461,4 +467,197 @@ fn collapse_all_selects_a_compacted_top_level_row() {
 
     assert_eq!(model.visible_nodes().len(), 1);
     assert_eq!(model.selected().unwrap().path, dir.path().join("a/b/c"));
+}
+
+#[test]
+fn moving_the_cursor_in_an_expanded_directory_reads_no_directory() {
+    let dir = TempDir::new();
+    fs::create_dir_all(dir.path().join("big")).unwrap();
+    for i in 0..50 {
+        fs::write(dir.path().join(format!("big/f{i:02}.txt")), "x").unwrap();
+    }
+    let mut model = TreeModel::new(dir.path());
+    model.expand(&dir.path().join("big"));
+    let _ = model.visible_nodes();
+    let (listings_before, _) = model.walk_counts();
+
+    for _ in 0..20 {
+        model.move_cursor(1);
+        let _ = model.visible_nodes();
+    }
+
+    assert_eq!(model.walk_counts().0, listings_before);
+}
+
+#[test]
+fn a_file_created_on_disk_shows_after_an_invalidation() {
+    let dir = TempDir::new();
+    fs::write(dir.path().join("a.txt"), "a").unwrap();
+    let mut model = TreeModel::new(dir.path());
+    assert_eq!(names(&model), vec!["a.txt"]);
+
+    fs::write(dir.path().join("b.txt"), "b").unwrap();
+    model.invalidate_disk_cache();
+
+    assert_eq!(names(&model), vec!["a.txt", "b.txt"]);
+}
+
+// ── what re-reads a cached listing ──────────────────────────────────────
+
+#[test]
+fn reopening_a_collapsed_folder_shows_a_file_created_since() {
+    let dir = TempDir::new();
+    let (p, sub) = (dir.path().join("p"), dir.path().join("p/sub"));
+    fs::create_dir_all(&sub).unwrap();
+    fs::write(p.join("a.txt"), "a").unwrap();
+    let mut model = TreeModel::new(dir.path());
+    model.expand(&p);
+    model.expand(&sub);
+    assert_eq!(names(&model), ["p", "sub", "a.txt"], "listings are warm");
+
+    // `sub` stays marked open under the closed `p`, so its listing has to go with `p`'s.
+    fs::write(p.join("new.txt"), "n").unwrap();
+    fs::write(sub.join("deep.txt"), "d").unwrap();
+    assert_eq!(names(&model), ["p", "sub", "a.txt"], "still cached");
+
+    let (before, _) = model.walk_counts();
+    model.collapse(&p);
+    assert_eq!(names(&model), ["p"]);
+    assert_eq!(model.walk_counts().0, before, "closing reads no directory");
+
+    model.expand(&p);
+    assert_eq!(names(&model), ["p", "sub", "deep.txt", "a.txt", "new.txt"]);
+    assert_eq!(
+        model.walk_counts().0 - before,
+        2,
+        "only the reopened folder and the open one inside it are read"
+    );
+}
+
+#[test]
+fn reopening_a_folder_after_collapse_all_shows_a_file_created_since() {
+    let dir = TempDir::new();
+    let p = dir.path().join("p");
+    fs::create_dir_all(&p).unwrap();
+    fs::write(p.join("a.txt"), "a").unwrap();
+    let mut model = TreeModel::new(dir.path());
+    model.expand(&p);
+    assert_eq!(names(&model), ["p", "a.txt"]);
+
+    fs::write(p.join("new.txt"), "n").unwrap();
+    let (before, _) = model.walk_counts();
+    model.collapse_all();
+    assert_eq!(
+        model.walk_counts().0,
+        before,
+        "the root listing stays cached"
+    );
+    model.expand(&p);
+    assert_eq!(names(&model), ["p", "a.txt", "new.txt"]);
+}
+
+#[test]
+fn moving_off_a_deleted_folder_drops_the_folder_too() {
+    // The selected file's parent went with it, so re-reading only that parent would leave its own
+    // row standing in the listing above.
+    let dir = TempDir::new();
+    let d = dir.path().join("a/b");
+    fs::create_dir_all(&d).unwrap();
+    fs::write(d.join("f.txt"), "f").unwrap();
+    fs::write(dir.path().join("z.txt"), "z").unwrap();
+    let mut model = TreeModel::new(dir.path());
+    assert!(model.reveal(&d.join("f.txt")));
+    assert_eq!(names(&model), ["a", "b", "f.txt", "z.txt"]);
+
+    fs::remove_dir_all(dir.path().join("a")).unwrap();
+    model.move_cursor(1);
+    assert_eq!(names(&model), ["z.txt"]);
+    assert_eq!(selected_name(&model), "z.txt");
+}
+
+#[test]
+fn moving_off_a_file_replaced_by_a_folder_shows_the_folder() {
+    let dir = TempDir::new();
+    fs::write(dir.path().join("a.txt"), "a").unwrap();
+    fs::write(dir.path().join("x"), "x").unwrap();
+    let mut model = TreeModel::new(dir.path());
+    assert!(model.reveal(&dir.path().join("x")));
+
+    fs::remove_file(dir.path().join("x")).unwrap();
+    fs::create_dir(dir.path().join("x")).unwrap();
+    model.move_cursor(1);
+    let kinds: Vec<NodeKind> = model.visible_nodes().iter().map(|n| n.kind).collect();
+    assert_eq!(names(&model), ["x", "a.txt"], "folders sort first");
+    assert_eq!(kinds, [NodeKind::Dir, NodeKind::File]);
+}
+
+#[cfg(unix)]
+#[test]
+fn moving_over_symlinks_reads_no_directory() {
+    // The walk lists a symlink as a file row whatever it points at. The still-there check must
+    // agree, or every step off one would re-read its directory.
+    let dir = TempDir::new();
+    fs::create_dir(dir.path().join("real")).unwrap();
+    std::os::unix::fs::symlink(dir.path().join("real"), dir.path().join("to_dir")).unwrap();
+    std::os::unix::fs::symlink(dir.path().join("nowhere"), dir.path().join("dangling")).unwrap();
+    let mut model = TreeModel::new(dir.path());
+    assert_eq!(names(&model), ["real", "dangling", "to_dir"]);
+
+    let (before, _) = model.walk_counts();
+    for delta in [1, 1, 1, -1, -1, -1] {
+        model.move_cursor(delta);
+    }
+    assert_eq!(model.walk_counts().0, before);
+}
+
+// ── a folder swapped for a symlink ──────────────────────────────────────
+
+/// Replace the folder `dir/sub` with a symlink to a folder outside the root that holds the same
+/// names, so every path below `sub` still resolves, but to a file the tree must never reach.
+#[cfg(unix)]
+fn swap_sub_for_an_outside_symlink(dir: &TempDir) -> TempDir {
+    let outside = TempDir::new();
+    fs::create_dir_all(outside.path().join("deep")).unwrap();
+    fs::write(outside.path().join("config"), "outside").unwrap();
+    fs::write(outside.path().join("deep/config"), "outside").unwrap();
+    fs::remove_dir_all(dir.path().join("sub")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), dir.path().join("sub")).unwrap();
+    outside
+}
+
+#[cfg(unix)]
+#[test]
+fn moving_off_a_row_whose_folder_became_a_symlink_drops_it() {
+    // AC-N5. `sub/deep/config` still stats fine through the link, and so does `sub/deep`, so only
+    // a check of every folder down from the root sees that the row left it.
+    for selected in ["sub/config", "sub/deep/config"] {
+        let dir = TempDir::new();
+        fs::create_dir_all(dir.path().join("sub/deep")).unwrap();
+        fs::write(dir.path().join("sub/config"), "in").unwrap();
+        fs::write(dir.path().join("sub/deep/config"), "in").unwrap();
+        fs::write(dir.path().join("z.txt"), "z").unwrap();
+        let mut model = TreeModel::new(dir.path());
+        assert!(model.reveal(&dir.path().join("sub/deep/config")));
+        assert!(model.reveal(&dir.path().join(selected)));
+
+        let _outside = swap_sub_for_an_outside_symlink(&dir);
+        model.move_cursor(1);
+        assert_eq!(names(&model), ["sub", "z.txt"], "{selected}");
+        assert_eq!(model.visible_nodes()[0].kind, NodeKind::File, "{selected}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn expanding_a_folder_that_became_a_symlink_lists_nothing_outside() {
+    let dir = TempDir::new();
+    fs::create_dir_all(dir.path().join("sub")).unwrap();
+    fs::write(dir.path().join("sub/config"), "in").unwrap();
+    let mut model = TreeModel::new(dir.path());
+    assert_eq!(names(&model), ["sub"], "the closed folder is cached");
+
+    let _outside = swap_sub_for_an_outside_symlink(&dir);
+    model.expand(&dir.path().join("sub"));
+    assert_eq!(names(&model), ["sub"]);
+    assert_eq!(model.visible_nodes()[0].kind, NodeKind::File);
 }

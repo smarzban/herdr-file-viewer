@@ -49,6 +49,20 @@ The tree scrolls to keep the selection in view and sideways for long or deeply n
 the tree column with `<` / `>`, or drag the divider; the starting split, the tree's side, and a
 column cap are all [configurable](configuration.md).
 
+The tree reads each open folder **once** and remembers it, so moving through a folder with thousands
+of files stays fast. A file created or deleted outside the viewer therefore shows at the next refresh
+point, not on the next keypress. The whole tree is re-read, in a git repository or not:
+
+- when you press `r`, or the pane regains focus;
+- when you return from the editor;
+- when you switch a file filter (`.` or `i`) or, in a repository, the baseline (`b`) or worktree (`W`);
+- when a file is opened by path, such as from the `f` finder or a content search.
+
+Closing and reopening one folder re-reads just that folder. The selected row is also checked on its
+own: if its file or folder is gone, moving the cursor onto or off it drops the row, and `e`, `O` and
+`R` say so instead of opening anything. The same goes for a row whose folder was replaced by a
+symlink, since its path would then lead outside the tree.
+
 On a **deeply nested** layout, the per-segment tree spends most of a narrow column on indentation
 and truncates the file names. Set [`compact_dirs = true`](configuration.md) to draw a chain of
 single-child directories as one row: `src/main/java/br/com` instead of six rows, each indented two
@@ -319,9 +333,11 @@ The tree includes git status:
   too when it was edited, its git status changed, or, for a diff, HEAD moved (a partial commit, an
   amend), keeping your scroll position and search. If its view changes (a committed file goes from
   diff to content) it starts from the top. An unchanged file is not re-rendered, and the reload
-  waits while an `L` line selection (or the note being added to it) is open. There is no
-  background watcher: focus is the refresh point. `r` forces a full refresh on demand, which also
-  returns the preview to the top.
+  waits for the next refresh while an `L` line selection (or the note being added to it) is open. If
+  the file was deleted or left the filter meanwhile, the lines you are selecting stay on screen, and
+  the pane moves on to the tree's new selection as soon as the selection or note closes. There is no
+  background watcher: focus is the refresh point (see [The tree](#the-tree) for what else re-reads
+  folders). `r` forces a full refresh on demand, which also returns the preview to the top.
 - **Submodules**: in a superproject, git status and diffs report changes to submodule commits and
   skip modified or untracked files inside submodule worktrees (this command-line policy also takes
   precedence over per-submodule `submodule.<name>.ignore` settings). Open a submodule directly as
