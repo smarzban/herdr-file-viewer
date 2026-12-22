@@ -827,30 +827,43 @@ impl Spawner for ProcessSpawner {
 /// without waiting leaves the exited launcher as a **zombie** until the viewer itself exits, so a
 /// long session with many `O`/`R` presses would accumulate defunct processes (constitution §5,
 /// good plugin citizen). `wait()` runs off the input thread, so this stays non-blocking.
+fn spawn_opener_command(cmd: &mut Command) -> Result<(), SpawnError> {
+    // `spawn` (not `status`): launch and return immediately, never blocking the event loop.
+    let mut child = crate::proc::in_launch_dir(cmd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(SpawnError::NotLaunched)?;
+    // Reap the short-lived launcher off the input thread so it doesn't linger as a zombie.
+    // The thread ends as soon as the child exits (~immediately); its status is discarded
+    // (fire-and-forget). A failed reaper thread-spawn is non-fatal — worst case is the same
+    // zombie we accept today, never a blocked or crashed viewer.
+    let _ = std::thread::Builder::new()
+        .name("opener-reaper".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    Ok(())
+}
+
 struct OpenerSpawner;
 impl Spawner for OpenerSpawner {
     fn spawn(&mut self, argv: &[OsString]) -> Result<(), SpawnError> {
         let (prog, args) = argv
             .split_first()
             .ok_or_else(|| SpawnError::NotLaunched(io::Error::other("empty opener command")))?;
-        // `spawn` (not `status`): launch and return immediately, never blocking the event loop.
-        let mut child = crate::proc::in_launch_dir(&mut Command::new(prog))
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(SpawnError::NotLaunched)?;
-        // Reap the short-lived launcher off the input thread so it doesn't linger as a zombie.
-        // The thread ends as soon as the child exits (~immediately); its status is discarded
-        // (fire-and-forget). A failed reaper thread-spawn is non-fatal — worst case is the same
-        // zombie we accept today, never a blocked or crashed viewer.
-        let _ = std::thread::Builder::new()
-            .name("opener-reaper".into())
-            .spawn(move || {
-                let _ = child.wait();
-            });
-        Ok(())
+        let mut cmd = Command::new(prog);
+        cmd.args(args);
+        spawn_opener_command(&mut cmd)
+    }
+
+    #[cfg(windows)]
+    fn spawn_raw_arg(&mut self, program: &OsStr, raw_arg: &OsStr) -> Result<(), SpawnError> {
+        use std::os::windows::process::CommandExt;
+        let mut cmd = Command::new(program);
+        cmd.raw_arg(raw_arg);
+        spawn_opener_command(&mut cmd)
     }
 }
 
