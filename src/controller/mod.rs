@@ -622,8 +622,8 @@ type StatusResult = (BTreeMap<PathBuf, Status>, BTreeMap<PathBuf, Status>);
 ///   scope and owns raw query/navigation keys until confirm/cancel/re-root.
 /// - `Prompt`: the in-file-nav bottom prompt (go-to-line / search). While open the run loop routes
 ///   raw keys to `handle_prompt_key` and the mouse is inert, so the selection can't change beneath it.
-/// - `Help`: the help overlay (AC-1, AC-6), opened by `?`; dismissed by Esc/`q`. While open,
-///   `handle()` returns [`Effects::noop()`]; `handle_mouse` routes to `handle_help_mouse`
+/// - `Help`: the help overlay (AC-1, AC-6), opened by `?`; dismissed by Esc/`q`/`?`. While open,
+///   global intents are ignored; `handle_mouse` routes to `handle_help_mouse`
 ///   (wheel scroll and tab click).
 /// - `LineSelect`: the copy-line-reference selection (a content-pane marker, not a popup). While
 ///   active `handle()` returns early and the run loop routes keys to its own handler. A re-root
@@ -1966,7 +1966,7 @@ impl Controller {
     ///
     /// Also re-clamps the finder's stored horizontal scroll to the maximum the Presenter just
     /// measured (`finder_max_hscroll`) — mirroring how [`set_content_viewport`](Self::set_content_viewport)
-    /// re-clamps `active_interaction.horizontal_scroll` (`max_content_hscroll` is the helper).
+    /// re-clamps `active_interaction.horizontal_scroll` (via `clamp_active_interaction`).
     /// `scroll_right` is monotonic, so over-scrolling right would otherwise leave the offset parked
     /// past the widest row, making the first few left presses appear to do nothing until the
     /// overshoot burned down.

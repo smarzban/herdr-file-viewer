@@ -3893,8 +3893,9 @@ fn empty_state_no_files_snapshot() {
 fn loading_state_snapshot_while_a_render_is_in_flight() {
     // while an off-thread render for a newly-selected file is in flight, the content
     // pane shows a loading placeholder body and a neutral "Content" title (NOT the still-loading
-    // selection's name). The controller's `dispatch_render` sets `active.rendering = true` and
-    // `active.title = None` (no content has landed yet — launch / re-root), so the Presenter
+    // selection's name). The controller's `dispatch_render` installs `ActiveDisplay::Loading`
+    // (projected by `view_state()` as `active.rendering = true` and `active.title = None` when no
+    // content has landed yet — launch / re-root), so the Presenter
     // falls back to "Content" instead of picking up the new selection's name. This snapshot locks
     // that visual: the body is the placeholder and the border title is "Content".
     let mut state = sample_state();

@@ -2,7 +2,7 @@
 //!
 //! Proves the search subsystem end-to-end through the controller:
 //!
-//! - **AC-13** — search finds text as displayed in every view mode (RenderedMarkdown, Diff,
+//! - **AC-13** — search finds text as displayed across three view modes (RenderedMarkdown, Diff,
 //!   SyntaxContent). Because the search reads displayed lines via `plain_lines`, it is
 //!   view-agnostic — we prove it across modes by steering the view-policy with the right file
 //!   extension and git-status metadata.
@@ -134,7 +134,7 @@ impl ContentProvider for SearchContent {
 }
 
 /// A content provider that mimics the size-cap truncation: it returns only the
-/// first `visible_lines` lines of content plus a truncation notice, simulating
+/// first `visible` lines of content plus a truncation notice, simulating
 /// what the real Content Renderer does for large files.  The text that would
 /// appear "beyond" the truncation is never present in the displayed lines.
 ///

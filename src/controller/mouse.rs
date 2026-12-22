@@ -1,5 +1,5 @@
 //! Column/tree pointer handling — wheel scroll, press/drag on the divider and scrollbars
-//! (click-to-scroll), click vs double-click, and the scrollbar track\u2192offset math.
+//! (click-to-scroll), click vs double-click, and the scrollbar track→offset math.
 //! `handle_mouse` lives here: it gates open modals, then routes the non-modal case to the
 //! column handler below. Part of the Session Controller.
 

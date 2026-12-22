@@ -2066,7 +2066,7 @@ fn content_pad_left_is_on_for_the_transformed_views_and_off_for_syntax() {
     );
     assert!(
         !ctrl_md.view_state().active.pad_left,
-        "no gap until the body lands — the flag follows the applied display, which is empty pre-render"
+        "no gap until the first rendered presentation lands — the flag follows the applied display"
     );
     await_marker(&mut ctrl_md, "stub-content");
     assert!(
