@@ -625,8 +625,9 @@ type StatusResult = (BTreeMap<PathBuf, Status>, BTreeMap<PathBuf, Status>);
 ///   scope and owns raw query/navigation keys until confirm/cancel/re-root.
 /// - `Prompt`: the in-file-nav bottom prompt (go-to-line / search). While open the run loop routes
 ///   raw keys to `handle_prompt_key` and the mouse is inert, so the selection can't change beneath it.
-/// - `Help`: the help overlay (AC-1, AC-6), opened by `?`; dismissed by Esc/`q`. While open,
-///   `handle()`/`handle_mouse()` return early (AC-N4).
+/// - `Help`: the help overlay (AC-1, AC-6), opened by `?`; dismissed by Esc/`q`/`?`. While open,
+///   global intents are ignored; `handle_mouse` routes to `handle_help_mouse`
+///   (wheel scroll and tab click).
 /// - `LineSelect`: the copy-line-reference selection (a content-pane marker, not a popup). While
 ///   active `handle()` returns early and the run loop routes keys to its own handler. A re-root
 ///   or exit resets it to `Modal::None` (no clipboard touch here).
@@ -1903,8 +1904,8 @@ impl Controller {
         self.resync_filter_mirrors();
         // Defer zoom until the first real layout measurement (see `set_content_viewport`).
         self.pending_open_zoom = true;
-        // Success notice (option 2): echo the open target as a line reference. Cleared on the
-        // next intent, same as other action notices.
+        // Success notice: echo the open target as a line reference. Cleared on the next intent,
+        // same as other action notices.
         self.action_notice = Some(format!("Opened {}", target.display_ref()));
 
         if let Some(line) = target.goto_line() {
@@ -1924,7 +1925,7 @@ impl Controller {
         } else {
             self.dispatch_render();
         }
-        // Option 3: after dispatch (which clears prior flash), arm a passive range highlight for
+        // After dispatch (which clears prior flash), arm a passive range highlight for
         // `path:start-end` only — display-only, auto-expires, no line-select modal.
         if let (Some(a), Some(b)) = (target.line, target.end_line) {
             let (start, end) = if a <= b { (a, b) } else { (b, a) };
@@ -2061,9 +2062,10 @@ impl Controller {
     ///
     /// Also re-clamps the finder's stored horizontal scroll to the maximum the Presenter just
     /// measured (`finder_max_hscroll`) — mirroring how [`set_content_viewport`](Self::set_content_viewport)
-    /// re-clamps `content_hscroll`. `scroll_right` is monotonic, so over-scrolling right would
-    /// otherwise leave the offset parked past the widest row, making the first few left presses
-    /// appear to do nothing until the overshoot burned down.
+    /// re-clamps `active_interaction.horizontal_scroll` (via `clamp_active_interaction`).
+    /// `scroll_right` is monotonic, so over-scrolling right would otherwise leave the offset parked
+    /// past the widest row, making the first few left presses appear to do nothing until the
+    /// overshoot burned down.
     pub fn set_pane_geometry(&mut self, geom: PaneGeometry) {
         // Read the measured maxima before `geom` is moved into `self.geom`, then clamp each modal's
         // stored hscroll to it — both Expand (finder/picker scroll_right) are monotonic, so without
@@ -2119,12 +2121,6 @@ impl Controller {
     /// count rather than a stopwatch. Monotonic.
     pub fn extent_recomputes(&self) -> usize {
         self.extent_recomputes
-    }
-
-    /// Read-only mirror of [`crate::tree::TreeModel::walk_counts`] so controller scroll tests can
-    /// prove a preview wheel burst performs zero filesystem tree walks.
-    pub fn tree_walk_counts(&self) -> (usize, usize) {
-        self.tree.walk_counts()
     }
 
     /// The most recently dispatched render's sequence number.
@@ -2369,7 +2365,7 @@ impl Controller {
     /// falls back to the selected node's mode.
     pub(super) fn active_wrap(&self) -> bool {
         match &self.active_display {
-            ActiveDisplay::Document(doc) => doc.presentation().wrap(),
+            ActiveDisplay::Document(doc) => self.wrap_override.unwrap_or(doc.presentation().wrap()),
             ActiveDisplay::Directory { presentation, .. } => {
                 self.wrap_override.unwrap_or(presentation.wrap())
             }
@@ -2379,7 +2375,7 @@ impl Controller {
 
     fn active_wrap_with(&self, node: Option<&Node>) -> bool {
         match &self.active_display {
-            ActiveDisplay::Document(doc) => doc.presentation().wrap(),
+            ActiveDisplay::Document(doc) => self.wrap_override.unwrap_or(doc.presentation().wrap()),
             ActiveDisplay::Directory { presentation, .. } => {
                 self.wrap_override.unwrap_or(presentation.wrap())
             }
@@ -4066,11 +4062,18 @@ impl Controller {
                 // reflow (its seq won't match a stale value anyway, but keep the flag tight).
                 let is_reflow = self.reflow_seq == Some(seq);
                 self.reflow_seq = None;
+                // Re-apply the live session wrap override if the user pressed `w` while this
+                // render (e.g. a code/diff load or diff resize reflow) was still in flight.
+                let presentation = PreviewPresentation::new(
+                    job.presentation.view_mode(),
+                    self.wrap_override.unwrap_or(job.presentation.wrap()),
+                    job.presentation.pad_left(),
+                );
                 let display = if job.directory_diff {
                     ActiveDisplay::Directory {
                         content: Arc::new(result.content),
                         notices: result.notices,
-                        presentation: job.presentation,
+                        presentation,
                     }
                 } else {
                     let root_relative_path = job.rel.clone().unwrap_or_else(|| {
@@ -4083,7 +4086,7 @@ impl Controller {
                         result.content,
                         result.notices,
                         result.source,
-                        job.presentation,
+                        presentation,
                         PreviewOrigin::new(job.root, job.branch, job.path, root_relative_path),
                     ))
                 };
@@ -4117,7 +4120,7 @@ impl Controller {
                 // correct even if the `w` wrap override is on. A render that landed EMPTY (a zero-line
                 // body) opens nothing: the marker would otherwise fabricate a `path:1` reference to a
                 // line that does not exist — the same guard the synchronous `L` entry has (its
-                // `content.lines.is_empty()` inert branch). The pending entry is cleared either way.
+                // `active_lines().is_empty()` inert branch). The pending entry is cleared either way.
                 if let Some(pseq) = self.pending_line_select
                     && pseq == seq
                 {

@@ -5,7 +5,7 @@
 //! spawn goes through the injected [`Spawner`] so tests stay hermetic (nothing is really
 //! launched).
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::Path;
 
@@ -33,6 +33,12 @@ pub trait Spawner {
     /// that exited non-zero ([`SpawnError::NonZeroExit`]) so the caller can report each case
     /// accurately.
     fn spawn(&mut self, argv: &[OsString]) -> Result<(), SpawnError>;
+
+    /// Run a local command with a single pre-formatted raw argument string (used on Windows for
+    /// `explorer.exe`, whose `/select,"<path>"` syntax is broken by Rust's standard CRT quoting).
+    /// Intentionally has no default fallback to [`Self::spawn`] so an opener spawner cannot
+    /// silently regress to CRT quoting.
+    fn spawn_raw_arg(&mut self, program: &OsStr, raw_arg: &OsStr) -> Result<(), SpawnError>;
 }
 
 /// Hands a file off to an external editor, holding the configured editor command.

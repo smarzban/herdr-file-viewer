@@ -1451,6 +1451,21 @@ fn pinned_horizontal_scroll_at_a_column_edge_does_not_redraw() {
             .redraw,
         "wheel-right at the right edge is a noop"
     );
+    let recomputes_r = ctrl.extent_recomputes();
+    let walks_r = ctrl.tree().walk_counts();
+    for _ in 0..50 {
+        assert!(
+            !ctrl
+                .handle_mouse(pinned_mouse(MouseEventKind::ScrollRight))
+                .redraw
+        );
+    }
+    assert_eq!(
+        ctrl.extent_recomputes(),
+        recomputes_r,
+        "warmed pinned horizontal right-edge burst reuses cached width"
+    );
+    assert_eq!(ctrl.tree().walk_counts(), walks_r);
     assert_eq!(pinned_scroll(&ctrl).1, right);
     assert!(
         ctrl.handle(Intent::Collapse).redraw,
@@ -1476,7 +1491,7 @@ fn pinned_burst_reuses_extent_memo_and_growing_viewport_requests_redraw() {
     assert_eq!(pinned_scroll(&ctrl).0, 16);
 
     let recomputes_before = ctrl.extent_recomputes();
-    let walks_before = ctrl.tree_walk_counts();
+    let walks_before = ctrl.tree().walk_counts();
     for _ in 0..100 {
         assert!(
             !ctrl
@@ -1490,7 +1505,7 @@ fn pinned_burst_reuses_extent_memo_and_growing_viewport_requests_redraw() {
         "warmed pinned wheel burst must not recompute extent"
     );
     assert_eq!(
-        ctrl.tree_walk_counts(),
+        ctrl.tree().walk_counts(),
         walks_before,
         "pinned wheel burst must not walk the filesystem tree"
     );
@@ -1511,6 +1526,46 @@ fn pinned_burst_reuses_extent_memo_and_growing_viewport_requests_redraw() {
             pinned: Some((8, 8)),
         }),
         "unchanged pinned viewport does not loop redraws"
+    );
+
+    // Warm the memo at height 8 (bottom = 12), then shrink back to height 4: the resized viewport
+    // must invalidate the memo so scrolling down reaches the new bottom (16).
+    assert!(
+        !ctrl
+            .handle_mouse(pinned_mouse(MouseEventKind::ScrollDown))
+            .redraw
+    );
+    ctrl.set_preview_viewports(PreviewViewports {
+        active: (8, 4),
+        pinned: Some((8, 4)),
+    });
+    for _ in 0..10 {
+        if !ctrl.handle(Intent::NavDown).redraw {
+            break;
+        }
+    }
+    assert_eq!(
+        pinned_scroll(&ctrl).0,
+        16,
+        "shrinking pinned viewport invalidates extent memo so the last lines stay reachable"
+    );
+
+    // Hiding a focused pin shifts focus back to active preview and must request a repaint.
+    assert_eq!(ctrl.focus(), Focus::Pinned);
+    assert!(
+        ctrl.set_preview_viewports(PreviewViewports {
+            active: (8, 4),
+            pinned: None,
+        }),
+        "hiding a focused pinned preview must request a repaint for the moved focus"
+    );
+    assert_eq!(ctrl.focus(), Focus::Content);
+    assert!(
+        !ctrl.set_preview_viewports(PreviewViewports {
+            active: (8, 4),
+            pinned: None,
+        }),
+        "subsequent unchanged hidden-pin feedback does not loop redraws"
     );
 }
 
