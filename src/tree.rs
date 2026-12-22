@@ -10,6 +10,7 @@ use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -119,7 +120,20 @@ fn anchor_of(rows: &[Node], idx: usize) -> Option<(PathBuf, NodeKind)> {
 /// which ends a chain. This, not the directory's contents, is all compaction needs to know.
 type Fold = Option<PathBuf>;
 
+/// One directory's children in row order, shared so a cache hit copies no paths.
 type Listing = Rc<[(PathBuf, NodeKind)]>;
+
+/// Whether the row `path` was listed as is no longer there: missing, or now the other kind.
+///
+/// `symlink_metadata`, not `metadata`, because the walk classifies without following links: a
+/// symlink (dangling, or to a directory) is a file row, and must not read as gone. Any other stat
+/// error leaves the row alone.
+fn is_gone(path: &Path, kind: NodeKind) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta.is_dir() != (kind == NodeKind::Dir),
+        Err(e) => matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory),
+    }
+}
 
 /// Order tree entries: directories first, then files; alphabetical within each group.
 fn sort_entries(entries: &mut [(PathBuf, NodeKind)]) {
@@ -181,6 +195,10 @@ pub struct TreeModel {
     /// filesystem work than the uncompacted tree does, so the answers are kept until something
     /// re-reads the world ([`invalidate_disk_cache`](Self::invalidate_disk_cache)).
     folds: RefCell<HashMap<PathBuf, Fold>>,
+    /// Memoized [`entries`](Self::entries) results, one per directory the tree descended into, so
+    /// moving the cursor or drawing a frame reads no directory. Dropped with `folds` by
+    /// [`invalidate_disk_cache`](Self::invalidate_disk_cache), and per subtree when a folder closes
+    /// or reopens ([`forget_subtree`](Self::forget_subtree)).
     listings: RefCell<HashMap<PathBuf, Listing>>,
     /// Walk meters — every filesystem read this tree has made, split by kind: full child listings
     /// ([`entries`](Self::entries)) and two-entry foldability probes
@@ -231,8 +249,9 @@ impl TreeModel {
     ///
     /// Called from every point that changes what a probe would see: the display filters below,
     /// [`reveal`](Self::reveal) (which relaxes them directly, and re-probes so it never decides
-    /// against a stale shape), and the controller's `refresh_git_state` — launch, the `r` key,
-    /// editor return, baseline toggle, and focus-gain, **repo or not**.
+    /// against a stale shape), and the controller: `refresh_git_state` (launch, the `r` key, editor
+    /// return, and focus-gain, **repo or not**) and `set_changed` (every new changed-set, so the
+    /// baseline toggle and a worktree switch's off-thread status too).
     ///
     /// Re-probing is cheap enough to do on all of those: a probe stops after two entries, so an
     /// invalidation costs a two-entry read per visible collapsed directory plus one full listing of
@@ -240,6 +259,42 @@ impl TreeModel {
     pub fn invalidate_disk_cache(&mut self) {
         self.folds.get_mut().clear();
         self.listings.get_mut().clear();
+    }
+
+    /// Drop what is cached at and below `dir`, so opening it reads it afresh.
+    ///
+    /// `dir`'s own fold answer stays: it decides which path `dir`'s row stands for, and re-probing
+    /// it here could move the row to a deeper directory in the middle of opening or closing it.
+    fn forget_subtree(&mut self, dir: &Path) {
+        self.listings.get_mut().retain(|d, _| !d.starts_with(dir));
+        self.folds
+            .get_mut()
+            .retain(|d, _| d == dir || !d.starts_with(dir));
+    }
+
+    /// If the selected row is gone from disk, drop the cached reads that still show it, so the next
+    /// listing falls back to a real row. One `stat`, and no directory read, while it is still there.
+    ///
+    /// Climbs to the nearest directory that still exists: deleting a whole folder leaves the
+    /// folder's own row stale in its parent, not just the selected child's.
+    fn forget_vanished_selection(&mut self) {
+        let Some((path, kind)) = self.anchor.get_mut().clone() else {
+            return;
+        };
+        if !is_gone(&path, kind) {
+            return;
+        }
+        self.forget_subtree(&path);
+        for dir in path.ancestors().skip(1) {
+            if !dir.starts_with(&self.root) {
+                break;
+            }
+            self.listings.get_mut().remove(dir);
+            self.folds.get_mut().remove(dir);
+            if !is_gone(dir, NodeKind::Dir) {
+                break;
+            }
+        }
     }
 
     /// Every filesystem read this tree has made, as `(full listings, foldability probes)`.
@@ -609,16 +664,18 @@ impl TreeModel {
         fold
     }
 
-    /// Expand a directory (no-op for a path outside the root — AC-N5).
+    /// Expand a directory (no-op for a path outside the root — AC-N5). Opening a closed one reads
+    /// it afresh.
     pub fn expand(&mut self, path: &Path) {
-        if path.starts_with(&self.root) {
-            self.expanded.insert(path.to_path_buf());
+        if path.starts_with(&self.root) && self.expanded.insert(path.to_path_buf()) {
+            self.forget_subtree(path);
         }
     }
 
-    /// Collapse a directory.
+    /// Collapse a directory, and drop what was cached under it.
     pub fn collapse(&mut self, path: &Path) {
         self.expanded.remove(path);
+        self.forget_subtree(path);
         self.clamp_cursor();
     }
 
@@ -627,6 +684,10 @@ impl TreeModel {
     pub fn collapse_all(&mut self) {
         let selected = self.selected().map(|n| n.path);
         self.expanded.clear();
+        // Only the root is still listed. The folds stay: the top-level rows need theirs, and
+        // `expand` drops the ones below a folder when it reopens.
+        let root = &self.root;
+        self.listings.get_mut().retain(|d, _| d == root);
         let rows = self.visible_nodes();
         match selected.and_then(|s| rows.iter().position(|n| s.starts_with(&n.path))) {
             Some(idx) => self.place(&rows, idx),
@@ -655,6 +716,10 @@ impl TreeModel {
         // from disk, `cursor_in` rewrites `self.anchor` to the fallback row, and snapping after
         // would hide that selection change from callers that skip re-rendering on `false`.
         let before = self.anchor.borrow().clone();
+        if !self.changed_only {
+            // Changed-only rows come from the changed-set, where a deleted file belongs.
+            self.forget_vanished_selection();
+        }
         let rows = self.visible_nodes();
         if rows.is_empty() {
             self.place(&rows, 0);
@@ -813,10 +878,9 @@ impl TreeModel {
         // point, so the jump goes to the next / previous changed file either way. The cursor's own
         // kind is passed through, so a directory row compares as the parent of its children rather
         // than as a file sharing their name.
-        // The visible rows, walked ONCE for the whole jump: in the full tree this is a filesystem
-        // enumeration, so calling it per candidate turned a jump over a run of deleted files into a
-        // run of full walks on the input thread. Every branch below either returns or rolls its
-        // mutation back, so this snapshot stays accurate for the entire loop.
+        // The visible rows, built ONCE for the whole jump rather than per candidate. Every branch
+        // below either returns or rolls its mutation back, so this snapshot stays accurate for the
+        // entire loop.
         let rows = self.visible_nodes();
         let current = rows.get(self.cursor_in(&rows)).and_then(|n| {
             n.path
@@ -862,6 +926,11 @@ impl TreeModel {
             let abs = self.root.join(candidates[idx]);
             // Already on screen: no mutation, and no second walk.
             if let Some(pos) = file_row(&rows, &abs) {
+                // A cached full-tree row can outlive its file; skip it like any other deletion. In
+                // changed-only mode a deleted file's row is synthesized on purpose.
+                if !self.changed_only && is_gone(&abs, NodeKind::File) {
+                    continue;
+                }
                 self.place(&rows, pos);
                 return Some(wrapped);
             }
@@ -892,6 +961,7 @@ impl TreeModel {
             // probe expanded. Not `collapse`, which re-clamps the cursor and costs another walk.
             for d in &newly_expanded {
                 self.expanded.remove(d);
+                self.forget_subtree(d);
             }
         }
         None

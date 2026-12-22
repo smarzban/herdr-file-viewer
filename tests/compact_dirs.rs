@@ -357,7 +357,7 @@ fn a_collapsed_row_costs_a_two_entry_probe_not_a_full_listing() {
     // row, including COLLAPSED ones the uncompacted tree never opens — but the answer needs at most
     // two entries, so a collapsed row must never materialize its children. Only the directories the
     // tree actually descends into get a full listing, which is exactly the set the uncompacted tree
-    // reads on every frame.
+    // reads.
     let dir = TempDir::new();
     fs::create_dir_all(dir.path().join("alpha/one")).unwrap(); // folds: a lone subdirectory
     fs::create_dir_all(dir.path().join("beta")).unwrap(); // empty — no fold
@@ -432,9 +432,9 @@ fn a_rebuild_re_probes_nothing_and_lists_only_what_the_uncompacted_tree_lists() 
 
 #[test]
 fn re_probing_after_an_invalidation_picks_up_a_changed_fold_shape() {
-    // What the cache can lag, and what clears it. Only the fold SHAPE is cached, so a file added
-    // inside a folded chain does not shorten the chain until something re-probes — which the
-    // controller does wherever it re-reads git (launch, `r`, editor return, baseline toggle,
+    // What the cache can lag, and what clears it. Fold shapes are cached like listings, so a file
+    // added inside a folded chain does not shorten the chain until something re-probes — which the
+    // controller does wherever it re-reads the world (launch, `r`, editor return, baseline toggle,
     // focus-gain).
     let dir = deep_repo();
     let mut model = TreeModel::new(dir.path());
@@ -549,4 +549,40 @@ fn changed_only_chain_stops_at_a_directory_holding_a_changed_file() {
         vec!["src/main", "java", "App.java", "Local.java"],
         "the chain ends where a changed file lives"
     );
+}
+
+#[test]
+fn reopening_a_folder_re_probes_the_chains_inside_it() {
+    // Reopening re-reads the folder's listing; a chain row inside it must be re-probed too, or it
+    // would keep folding past a file created while the folder was closed.
+    let dir = TempDir::new();
+    let p = dir.path().join("p");
+    fs::create_dir_all(p.join("x/y")).unwrap();
+    fs::write(p.join("x/y/f.txt"), "f").unwrap();
+    fs::write(p.join("a.txt"), "a").unwrap();
+    let mut model = TreeModel::new(dir.path());
+    model.set_compact_dirs(true);
+    model.expand(&p);
+    assert_eq!(rows(&model), vec!["p", "x/y", "a.txt"]);
+
+    model.collapse(&p);
+    fs::write(p.join("x/new.txt"), "n").unwrap();
+    model.expand(&p);
+    assert_eq!(rows(&model), vec!["p", "x", "a.txt"]);
+}
+
+#[test]
+fn moving_off_a_deleted_chain_end_shortens_the_chain() {
+    let dir = deep_repo();
+    let mut model = TreeModel::new(dir.path());
+    model.set_compact_dirs(true);
+    assert_eq!(rows(&model), vec!["src/main/java", "README.md"]);
+    assert_eq!(
+        model.selected().unwrap().path,
+        dir.path().join("src/main/java")
+    );
+
+    fs::remove_dir_all(dir.path().join("src/main/java")).unwrap();
+    model.move_cursor(1);
+    assert_eq!(rows(&model), vec!["src/main", "README.md"]);
 }
