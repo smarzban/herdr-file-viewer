@@ -3465,21 +3465,219 @@ fn wheel_burst_at_the_bottom_of_wrapped_prose_does_not_redraw() {
     let bottom = ctrl.content_scroll();
     assert!(bottom > 0, "the prose is taller than the viewport");
 
+    // Warm up the extent memo with the first landing notch above; the subsequent 300 stuck
+    // notches must perform zero extent recomputations, zero filesystem tree walks, and zero
+    // render dispatches.
     let recomputes_before = ctrl.extent_recomputes();
+    let walks_before = ctrl.tree_walk_counts();
+    let render_seq_before = ctrl.render_seq();
     for _ in 0..300 {
         let fx = ctrl.handle_mouse(mouse(MouseEventKind::ScrollDown, 50, 5));
         assert!(!fx.redraw, "a notch past the bottom does not redraw");
         assert_eq!(ctrl.content_scroll(), bottom);
     }
-    let recomputes = ctrl.extent_recomputes() - recomputes_before;
-    assert!(
-        recomputes <= 1,
-        "300 wheel-downs already at the bottom re-walked the wrapped rows {recomputes} times"
+    assert_eq!(
+        ctrl.extent_recomputes() - recomputes_before,
+        0,
+        "300 warmed wheel-downs already at the bottom must not re-walk wrapped rows"
     );
+    assert_eq!(
+        ctrl.tree_walk_counts(),
+        walks_before,
+        "preview scrolling must not walk the filesystem tree"
+    );
+    assert_eq!(ctrl.render_seq(), render_seq_before);
 
     let up = ctrl.handle_mouse(mouse(MouseEventKind::ScrollUp, 50, 5));
     assert!(up.redraw, "the opposite wheel still scrolls");
     assert!(ctrl.content_scroll() < bottom);
+}
+
+#[test]
+fn external_file_replacement_keeps_wrap_and_scroll_extent_consistent() {
+    // Replacing the selected file on disk without refreshing must not let the displayed wrap
+    // state and the cached vertical scroll extent disagree (either .md → .rs or .rs → .md).
+    for (initial, replacement, initial_wrap, after_refresh_wrap) in
+        [("a.md", "b.rs", true, false), ("a.rs", "b.md", false, true)]
+    {
+        let dir = TempDir::new();
+        std::fs::write(dir.path().join(initial), "body\n").unwrap();
+        let components = Components {
+            providers: Box::new(|_resolved| RootProviders {
+                git: Arc::new(StubGit::default()),
+                content: Box::new(LongWrappedContent),
+            }),
+            editor: Box::new(StubEditor {
+                fail: false,
+                opened: Arc::new(Mutex::new(Vec::new())),
+                ..Default::default()
+            }),
+            clipboard: Box::new(common::RecordingClipboard::default()),
+            renderers: None,
+        };
+        let mut ctrl = Controller::new(
+            common::resolved(dir.path().to_path_buf(), false),
+            Baseline::Head,
+            components,
+        );
+        await_marker(&mut ctrl, "wwww");
+        ctrl.set_content_viewport(30, 12);
+        ctrl.set_pane_geometry(wide_geometry());
+        assert_eq!(ctrl.view_state().active.wrap, initial_wrap);
+
+        // Warm the extent cache at the bottom of the initial display.
+        ctrl.active_interaction_mut().vertical_scroll = u16::MAX;
+        ctrl.handle_mouse(mouse(MouseEventKind::ScrollDown, 50, 5));
+        let initial_bottom = ctrl.content_scroll();
+
+        // Replace the file on disk at the same cursor index (0) without refreshing yet.
+        std::fs::remove_file(dir.path().join(initial)).unwrap();
+        std::fs::write(dir.path().join(replacement), "body\n").unwrap();
+
+        // Displayed body has not been refreshed yet: wrap and scroll extent must remain in
+        // lockstep with the settled display.
+        assert_eq!(
+            ctrl.view_state().active.wrap,
+            initial_wrap,
+            "{initial} -> {replacement}: wrap follows the settled display until refresh"
+        );
+        assert!(
+            !ctrl
+                .handle_mouse(mouse(MouseEventKind::ScrollDown, 50, 5))
+                .redraw
+        );
+        assert_eq!(ctrl.content_scroll(), initial_bottom);
+
+        // Once refreshed, the replacement document loads with its own wrap mode and scroll max.
+        ctrl.handle(Intent::Refresh);
+        await_marker(&mut ctrl, "wwww");
+        assert_eq!(ctrl.view_state().active.wrap, after_refresh_wrap);
+        ctrl.active_interaction_mut().vertical_scroll = u16::MAX;
+        ctrl.handle_mouse(mouse(MouseEventKind::ScrollDown, 50, 5));
+        let refreshed_bottom = ctrl.content_scroll();
+        if after_refresh_wrap {
+            assert!(
+                refreshed_bottom > initial_bottom,
+                "refreshed wrapped doc ({refreshed_bottom}) must exceed unwrapped ({initial_bottom})"
+            );
+        } else {
+            assert!(
+                refreshed_bottom < initial_bottom,
+                "refreshed unwrapped doc ({refreshed_bottom}) must be below wrapped ({initial_bottom})"
+            );
+        }
+    }
+}
+
+#[test]
+fn growing_viewport_at_bottom_requests_post_clamp_redraw() {
+    let dir = TempDir::new();
+    std::fs::write(dir.path().join("a.txt"), "x\n").unwrap();
+    let mut ctrl = controller_with_lines(dir.path(), 50);
+    await_marker(&mut ctrl, "L0");
+    assert!(!ctrl.set_content_viewport(58, 10));
+    ctrl.active_interaction_mut().vertical_scroll = 40;
+    assert_eq!(ctrl.content_scroll(), 40);
+
+    // Growing the viewport height from 10 to 15 clamps vertical_scroll from 40 to 35 and must
+    // request a redraw so the frame drawn at 40 is replaced immediately.
+    assert!(
+        ctrl.set_content_viewport(58, 15),
+        "post-draw clamp must request a repaint"
+    );
+    assert_eq!(ctrl.content_scroll(), 35);
+    assert!(
+        !ctrl.set_content_viewport(58, 15),
+        "unchanged viewport does not loop redraws"
+    );
+}
+
+#[test]
+fn tree_wheel_at_edge_skips_redundant_render_and_redraw() {
+    let dir = TempDir::new();
+    std::fs::write(dir.path().join("a.txt"), "a\n").unwrap();
+    std::fs::write(dir.path().join("b.txt"), "b\n").unwrap();
+    let mut ctrl = controller_with_lines(dir.path(), 10);
+    await_marker(&mut ctrl, "L0");
+    ctrl.set_pane_geometry(wide_geometry());
+    assert_eq!(ctrl.focus(), Focus::Tree);
+
+    // Already at row 0 with tree focused: wheel-up cannot move and must neither re-render nor redraw.
+    let seq = ctrl.render_seq();
+    let fx = ctrl.handle_mouse(mouse(MouseEventKind::ScrollUp, 5, 2));
+    assert!(!fx.redraw, "wheel-up at top of focused tree is a noop");
+    assert_eq!(ctrl.render_seq(), seq, "no redundant render at tree top");
+
+    // Moving to Content focus and wheeling up at row 0 shifts focus to Tree (needs redraw) but
+    // still skips dispatching a redundant render since the selected file did not change.
+    ctrl.handle(Intent::ToggleFocus);
+    assert_eq!(ctrl.focus(), Focus::Content);
+    let fx = ctrl.handle_mouse(mouse(MouseEventKind::ScrollUp, 5, 2));
+    assert_eq!(ctrl.focus(), Focus::Tree);
+    assert!(fx.redraw, "focus change still redraws");
+    assert_eq!(
+        ctrl.render_seq(),
+        seq,
+        "unchanged tree selection skips render"
+    );
+}
+
+#[test]
+fn horizontal_edge_burst_reuses_cached_width_and_skips_scans() {
+    let dir = TempDir::new();
+    std::fs::write(dir.path().join("a.rs"), "code\n").unwrap();
+    let components = Components {
+        providers: Box::new(move |_resolved| RootProviders {
+            git: Arc::new(StubGit::default()),
+            content: Box::new(WideContent),
+        }),
+        editor: Box::new(StubEditor {
+            fail: false,
+            opened: Arc::new(Mutex::new(Vec::new())),
+            ..Default::default()
+        }),
+        clipboard: Box::new(common::RecordingClipboard::default()),
+        renderers: None,
+    };
+    let mut ctrl = Controller::new(
+        common::resolved(dir.path().to_path_buf(), false),
+        Baseline::Head,
+        components,
+    );
+    await_marker(&mut ctrl, "WIDE");
+    ctrl.set_content_viewport(20, 10);
+    ctrl.set_pane_geometry(wide_geometry());
+
+    // Left edge at column 0 never scans or walks.
+    let recomputes_0 = ctrl.extent_recomputes();
+    let walks_0 = ctrl.tree_walk_counts();
+    for _ in 0..50 {
+        assert!(
+            !ctrl
+                .handle_mouse(mouse(MouseEventKind::ScrollLeft, 50, 5))
+                .redraw
+        );
+    }
+    assert_eq!(ctrl.extent_recomputes(), recomputes_0);
+    assert_eq!(ctrl.tree_walk_counts(), walks_0);
+
+    // Warm the right edge, then burst 50 more right scrolls with zero extra scans or walks.
+    ctrl.active_interaction_mut().horizontal_scroll = u16::MAX;
+    assert!(
+        ctrl.handle_mouse(mouse(MouseEventKind::ScrollRight, 50, 5))
+            .redraw
+    );
+    let recomputes_r = ctrl.extent_recomputes();
+    let walks_r = ctrl.tree_walk_counts();
+    for _ in 0..50 {
+        assert!(
+            !ctrl
+                .handle_mouse(mouse(MouseEventKind::ScrollRight, 50, 5))
+                .redraw
+        );
+    }
+    assert_eq!(ctrl.extent_recomputes(), recomputes_r);
+    assert_eq!(ctrl.tree_walk_counts(), walks_r);
 }
 
 #[test]

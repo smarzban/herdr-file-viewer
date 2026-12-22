@@ -635,14 +635,26 @@ impl TreeModel {
 
     /// Move the cursor by `delta` rows, clamped to the visible range.
     pub fn move_cursor(&mut self, delta: isize) {
+        let _ = self.move_cursor_changed(delta);
+    }
+
+    /// Move the cursor by `delta` rows, clamped to the visible range. Returns `true` when the
+    /// selected row or anchored target changed (so wheeling past an edge avoids a redundant
+    /// re-render).
+    pub(crate) fn move_cursor_changed(&mut self, delta: isize) -> bool {
         let rows = self.visible_nodes();
         if rows.is_empty() {
+            let had = self.anchor.borrow().is_some();
             self.place(&rows, 0);
-            return;
+            return had;
         }
         let max = (rows.len() - 1) as isize;
         let current = self.cursor_in(&rows) as isize;
-        self.place(&rows, (current + delta).clamp(0, max) as usize);
+        let next = (current + delta).clamp(0, max) as usize;
+        let before = self.anchor.borrow().clone();
+        self.place(&rows, next);
+        let after = self.anchor.borrow().clone();
+        next != current as usize || after != before
     }
 
     /// The currently-selected node, if any.

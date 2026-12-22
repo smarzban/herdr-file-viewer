@@ -1460,6 +1460,61 @@ fn pinned_horizontal_scroll_at_a_column_edge_does_not_redraw() {
 }
 
 #[test]
+fn pinned_burst_reuses_extent_memo_and_growing_viewport_requests_redraw() {
+    let (_dir, mut ctrl) = pin_ready_controller();
+    ctrl.set_pane_geometry(pinned_geometry());
+    ctrl.handle(Intent::ToggleFocus);
+    ctrl.handle(Intent::ToggleFocus);
+    assert_eq!(ctrl.focus(), Focus::Pinned);
+
+    // Walk to the pinned bottom (20 lines, 4-row viewport -> offset 16) to warm the memo.
+    for _ in 0..20 {
+        if !ctrl.handle(Intent::PageDown).redraw {
+            break;
+        }
+    }
+    assert_eq!(pinned_scroll(&ctrl).0, 16);
+
+    let recomputes_before = ctrl.extent_recomputes();
+    let walks_before = ctrl.tree_walk_counts();
+    for _ in 0..100 {
+        assert!(
+            !ctrl
+                .handle_mouse(pinned_mouse(MouseEventKind::ScrollDown))
+                .redraw
+        );
+    }
+    assert_eq!(
+        ctrl.extent_recomputes(),
+        recomputes_before,
+        "warmed pinned wheel burst must not recompute extent"
+    );
+    assert_eq!(
+        ctrl.tree_walk_counts(),
+        walks_before,
+        "pinned wheel burst must not walk the filesystem tree"
+    );
+
+    // Growing the pinned viewport height from 4 to 8 clamps offset 16 -> 12 and must request
+    // a redraw so the pre-clamp frame is replaced.
+    assert!(
+        ctrl.set_preview_viewports(PreviewViewports {
+            active: (8, 4),
+            pinned: Some((8, 8)),
+        }),
+        "post-draw pinned clamp must request a repaint"
+    );
+    assert_eq!(pinned_scroll(&ctrl).0, 12);
+    assert!(
+        !ctrl.set_preview_viewports(PreviewViewports {
+            active: (8, 4),
+            pinned: Some((8, 8)),
+        }),
+        "unchanged pinned viewport does not loop redraws"
+    );
+}
+
+#[test]
 fn mouse_routes_pinned_scroll_and_preview_divider_drag_without_touching_active() {
     let (_dir, mut ctrl) = pin_ready_controller();
     ctrl.set_pane_geometry(PaneGeometry {

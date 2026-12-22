@@ -58,10 +58,14 @@ impl Controller {
             .is_some_and(|pin| pin.document.origin().identity() == document.origin().identity())
         {
             self.pinned_snapshot = None;
+            self.pinned_v_extent = None;
+            self.pinned_h_extent = None;
             if self.focus == Focus::Pinned {
                 self.focus = Focus::Content;
             }
         } else {
+            self.pinned_v_extent = None;
+            self.pinned_h_extent = None;
             let branch_change = self.pinned_snapshot.as_ref().and_then(|pin| {
                 let old = pin.document.origin();
                 let new = document.origin();
@@ -120,26 +124,38 @@ impl Controller {
     ///
     /// `None` means the structural layout did not draw the pinned region, so mirror the active
     /// preview's hidden-pane convention with a zero-sized viewport instead of retaining stale
-    /// wide-layout dimensions.
-    pub(super) fn set_pinned_viewport(&mut self, viewport: Option<(u16, u16)>) {
+    /// wide-layout dimensions. Returns `true` when clamping changed a scroll offset or hiding the
+    /// pin shifted focus, so the run loop repaints the corrected state.
+    pub(super) fn set_pinned_viewport(&mut self, viewport: Option<(u16, u16)>) -> bool {
         let (width, height) = viewport.unwrap_or_default();
+        let mut need_redraw = false;
         if viewport.is_none() && self.focus == Focus::Pinned {
             // AC-17: a pin omitted for space cannot retain focus after the frame that hid it.
             self.focus = Focus::Content;
+            need_redraw = true;
         }
         let Some(pin) = self.pinned_snapshot.as_mut() else {
-            return;
+            return need_redraw;
         };
         if width == pin.interaction.viewport_width && height == pin.interaction.viewport_height {
-            return; // unchanged — avoid re-walking the frozen document on every idle draw
+            return need_redraw; // unchanged — avoid re-walking the frozen document on every idle draw
         }
         pin.interaction.viewport_width = width;
         pin.interaction.viewport_height = height;
+        let before = (
+            pin.interaction.vertical_scroll,
+            pin.interaction.horizontal_scroll,
+        );
         clamp_offsets(
             &mut pin.interaction,
             &pin.document.content().lines,
             pin.document.presentation().wrap(),
             0,
         );
+        need_redraw
+            || (
+                pin.interaction.vertical_scroll,
+                pin.interaction.horizontal_scroll,
+            ) != before
     }
 }

@@ -18,7 +18,7 @@ use crate::view_policy::ViewMode;
 use crate::{host, input, root};
 use crossterm::event::{
     self, DisableFocusChange, DisableMouseCapture, EnableFocusChange, EnableMouseCapture, Event,
-    KeyEventKind,
+    KeyEventKind, MouseEvent, MouseEventKind,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -274,13 +274,61 @@ fn route_annotation_key(
     }
 }
 
+/// Maximum gap between repaints while coalescing a burst of queued mouse-wheel events (~20 fps).
+const WHEEL_COALESCE_MAX_GAP: Duration = Duration::from_millis(50);
+
+fn is_wheel_event(ev: &Event) -> bool {
+    matches!(
+        ev,
+        Event::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollUp
+                | MouseEventKind::ScrollDown
+                | MouseEventKind::ScrollLeft
+                | MouseEventKind::ScrollRight,
+            ..
+        })
+    )
+}
+
+/// Decide whether to defer a dirty redraw before reading the next input event.
+///
+/// Only defers when the previous event was a mouse wheel, elapsed time since the last draw is
+/// within [`WHEEL_COALESCE_MAX_GAP`], and another **wheel** event is already queued. If a
+/// non-wheel event (click, drag, key, resize, focus) is queued next, it is stashed in
+/// `pending_event` and this returns `false` so the deferred frame paints FIRST — keeping mouse
+/// hit-testing against live geometry.
+fn defer_draw_for_queued_wheel(
+    dirty: bool,
+    last_was_wheel: bool,
+    since_last_draw: Duration,
+    pending_event: &mut Option<Event>,
+    mut poll_ready: impl FnMut() -> io::Result<bool>,
+    mut read_next: impl FnMut() -> io::Result<Event>,
+) -> io::Result<bool> {
+    if !dirty
+        || !last_was_wheel
+        || since_last_draw >= WHEEL_COALESCE_MAX_GAP
+        || pending_event.is_some()
+    {
+        return Ok(false);
+    }
+    if !poll_ready()? {
+        return Ok(false);
+    }
+    let next = read_next()?;
+    let defer = is_wheel_event(&next);
+    *pending_event = Some(next);
+    Ok(defer)
+}
+
 /// Reconcile terminal dimensions even while idle, painting only when state or size changed.
-/// The generic backend keeps missed-resize recovery hermetically testable.
+/// Returns `true` when a frame was drawn. The generic backend keeps missed-resize recovery
+/// hermetically testable.
 fn draw_if_needed<B: Backend>(
     terminal: &mut Terminal<B>,
     controller: &mut Controller,
     dirty: &mut bool,
-) -> Result<(), B::Error> {
+) -> Result<bool, B::Error> {
     // A split may resize after our first size query but before crossterm's first poll installs
     // its SIGWINCH listener. No input then makes the frame dirty, so draw's autoresize would
     // never run. Query only the backend size each tick (no tree walk or unconditional repaint).
@@ -292,14 +340,16 @@ fn draw_if_needed<B: Backend>(
             let viewports = presenter::draw(frame, &view);
             // Feed the drawn content viewport back so content scrolling can be clamped to
             // it on the next intent, and the hit-test geometry so a mouse event maps to the
-            // live layout. `true` means a deferred launch-open zoom just armed (narrow
-            // tree-only pane) and we must paint again so the file is actually visible.
+            // live layout. `true` means a deferred launch-open zoom armed, a post-draw clamp
+            // adjusted an offset, or hiding a pin shifted focus — paint again so the screen
+            // reflects the updated state.
             need_redraw = controller.set_preview_viewports(viewports);
             controller.set_pane_geometry(presenter::geometry(frame.area(), &view));
         })?;
         *dirty = need_redraw;
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }
 
 /// Fold one input [`Effects`] into the frame.
@@ -332,17 +382,46 @@ fn apply_input_effects(
 fn event_loop(terminal: &mut DefaultTerminal, controller: &mut Controller) -> io::Result<()> {
     let mut dirty = true; // paint the first frame
     let mut cwd_root = PathBuf::new();
+    let mut last_draw = Instant::now();
+    let mut last_was_wheel = false;
+    let mut pending_event: Option<Event> = None;
     loop {
         follow_root(controller.root(), &mut cwd_root);
-        draw_if_needed(terminal, controller, &mut dirty)?;
+        let deferring = defer_draw_for_queued_wheel(
+            dirty,
+            last_was_wheel,
+            last_draw.elapsed(),
+            &mut pending_event,
+            || event::poll(Duration::ZERO),
+            event::read,
+        )?;
+        if !deferring && draw_if_needed(terminal, controller, &mut dirty)? {
+            last_draw = Instant::now();
+        }
 
-        let tick = if controller.finder_busy() {
-            FINDER_BUSY_TICK
+        let next_event = if let Some(ev) = pending_event.take() {
+            Some(ev)
         } else {
-            TICK
+            let tick = if dirty {
+                // `draw_if_needed` asked for an immediate follow-up paint (e.g. post-draw scroll
+                // clamp or deferred launch zoom); poll non-blockingly so it paints right away.
+                Duration::ZERO
+            } else if controller.finder_busy() {
+                FINDER_BUSY_TICK
+            } else {
+                TICK
+            };
+            if event::poll(tick)? {
+                Some(event::read()?)
+            } else {
+                None
+            }
         };
-        if event::poll(tick)? {
-            match event::read()? {
+
+        last_was_wheel = false;
+        if let Some(ev) = next_event {
+            last_was_wheel = is_wheel_event(&ev);
+            match ev {
                 // Project-content search owns all raw keys while open: printable characters edit the
                 // query instead of firing global actions, and Enter/Esc confirm or cancel.
                 Event::Key(key)
@@ -1057,6 +1136,202 @@ mod tests {
             render_seq,
             "size polling must not dispatch renders"
         );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn wheel_coalescing_defers_queued_wheels_and_flushes_before_non_wheel_or_budget() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton};
+
+        let wheel = Event::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 50,
+            row: 10,
+            modifiers: KeyModifiers::NONE,
+        });
+        let click = Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 50,
+            row: 10,
+            modifiers: KeyModifiers::NONE,
+        });
+        let key = Event::Key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+
+        // Queued follow-up wheel within budget defers drawing and stashes the event.
+        let mut pending = None;
+        let defer = defer_draw_for_queued_wheel(
+            true,
+            true,
+            Duration::from_millis(10),
+            &mut pending,
+            || Ok(true),
+            || Ok(wheel.clone()),
+        )
+        .unwrap();
+        assert!(
+            defer,
+            "queued wheel within gap must defer intermediate draw"
+        );
+        assert_eq!(pending, Some(wheel.clone()));
+
+        // A queued click or key must NOT defer: the stashed event waits until after the draw so
+        // hit-test geometry matches the scrolled frame.
+        for non_wheel in [click, key] {
+            let mut pending = None;
+            let defer = defer_draw_for_queued_wheel(
+                true,
+                true,
+                Duration::from_millis(10),
+                &mut pending,
+                || Ok(true),
+                || Ok(non_wheel.clone()),
+            )
+            .unwrap();
+            assert!(!defer, "non-wheel event must flush deferred draw first");
+            assert_eq!(pending, Some(non_wheel));
+        }
+
+        // Reaching WHEEL_COALESCE_MAX_GAP forces a draw even with more wheel events queued.
+        let mut pending = None;
+        let mut polled = false;
+        let defer = defer_draw_for_queued_wheel(
+            true,
+            true,
+            WHEEL_COALESCE_MAX_GAP,
+            &mut pending,
+            || {
+                polled = true;
+                Ok(true)
+            },
+            || Ok(wheel.clone()),
+        )
+        .unwrap();
+        assert!(!defer, "elapsed budget must paint to avoid starvation");
+        assert!(!polled && pending.is_none());
+
+        // No queued input or non-wheel prior event draws immediately.
+        let mut pending = None;
+        assert!(
+            !defer_draw_for_queued_wheel(
+                true,
+                true,
+                Duration::from_millis(1),
+                &mut pending,
+                || Ok(false),
+                || unreachable!("no event polled"),
+            )
+            .unwrap()
+        );
+        assert!(
+            !defer_draw_for_queued_wheel(
+                true,
+                false,
+                Duration::from_millis(1),
+                &mut pending,
+                || Ok(true),
+                || unreachable!("prior event was not a wheel"),
+            )
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn post_draw_viewport_clamp_repaints_the_clamped_bottom_frame() {
+        use ratatui::backend::TestBackend;
+
+        let root = tmp("clamp-repaint");
+        std::fs::write(root.join("a.txt"), "seed\n").unwrap();
+        struct FiftyLines;
+        impl ContentProvider for FiftyLines {
+            fn render(&self, _: &Path, _: ViewMode, _: Option<&str>) -> RenderResult {
+                let text = (0..50)
+                    .map(|i| format!("ROW-{i:02}"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                RenderResult {
+                    content: ratatui::text::Text::raw(text),
+                    notices: Vec::new(),
+                    source: None,
+                }
+            }
+        }
+        let components = Components {
+            providers: Box::new(|_| RootProviders {
+                git: Arc::new(RouteGit),
+                content: Box::new(FiftyLines),
+            }),
+            editor: Box::new(RouteEditor),
+            clipboard: Box::new(RouteClipboard),
+            renderers: None,
+        };
+        let mut controller = Controller::new(
+            root::Resolved {
+                root: root.clone(),
+                is_git_repo: false,
+                repo_root: None,
+                is_worktree: false,
+                base_branch: None,
+            },
+            Baseline::Head,
+            components,
+        );
+        // Drain the initial async render so the 50-line body is loaded.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !controller
+            .view_state()
+            .active
+            .content
+            .lines
+            .first()
+            .is_some_and(|l| l.to_string().contains("ROW-00"))
+        {
+            assert!(Instant::now() < deadline, "render timed out");
+            let _ = controller.poll();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        let mut terminal = Terminal::new(TestBackend::new(100, 14)).unwrap();
+        let mut dirty = true;
+        assert!(draw_if_needed(&mut terminal, &mut controller, &mut dirty).unwrap());
+        assert!(!dirty);
+
+        // Scroll to the bottom of the 14-row terminal.
+        controller.active_interaction_mut().vertical_scroll = u16::MAX;
+        let _ = controller.handle_mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 60,
+            row: 5,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        });
+        dirty = true;
+        assert!(draw_if_needed(&mut terminal, &mut controller, &mut dirty).unwrap());
+        let old_bottom = controller.content_scroll();
+        assert!(old_bottom > 0);
+
+        // Grow the terminal taller: the first draw paints at `old_bottom` and then viewport
+        // feedback clamps `vertical_scroll` smaller, so `dirty` MUST remain true for an
+        // immediate follow-up paint of the clamped view.
+        terminal.backend_mut().resize(100, 24);
+        assert!(draw_if_needed(&mut terminal, &mut controller, &mut dirty).unwrap());
+        assert!(
+            controller.content_scroll() < old_bottom,
+            "growing the pane must clamp the bottom scroll smaller"
+        );
+        assert!(
+            dirty,
+            "a post-draw clamp must keep dirty set so the stale frame is repainted"
+        );
+        assert!(draw_if_needed(&mut terminal, &mut controller, &mut dirty).unwrap());
+        assert!(!dirty, "the clamped frame settles without looping");
+
+        let view = controller.view_state();
+        let mut expected = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        expected
+            .draw(|frame| {
+                presenter::draw(frame, &view);
+            })
+            .unwrap();
+        assert_eq!(terminal.backend().buffer(), expected.backend().buffer());
         std::fs::remove_dir_all(root).unwrap();
     }
 
