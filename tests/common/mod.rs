@@ -131,8 +131,11 @@ pub fn resolved(root: PathBuf, is_git_repo: bool) -> Resolved {
 }
 
 /// Run a read/setup `git` command in `dir`, asserting success; returns trimmed stdout.
+/// Scrubs `GIT_CONFIG` so fixture `git config` writes target the temp repo, never a
+/// developer's external config file.
 pub fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
+        .env_remove("GIT_CONFIG")
         .arg("-C")
         .arg(dir)
         .args(args)

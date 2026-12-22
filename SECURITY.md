@@ -48,8 +48,9 @@ assume that this content is hostile.
   protection. `core.fsmonitor` and `core.hooksPath` are neutralized, `GIT_OPTIONAL_LOCKS=0`
   prevents index writes, `GIT_NO_LAZY_FETCH=1`, an empty `GIT_ALLOW_PROTOCOL`, and
   `GIT_TERMINAL_PROMPT=0` block promisor lazy fetches, remote transports (`uploadpack`, `ssh`,
-  `ext::`, and remote helpers), and interactive prompts (missing objects in a partial clone
-  degrade cleanly instead of fetching or mutating `.git/objects`), and repo-redirecting
+  `ext::`, and remote helpers), and interactive prompts (queries needing missing objects in a
+  partial clone degrade to empty results instead of fetching or mutating `.git/objects`), and
+  repo-redirecting
   environment variables (`GIT_DIR`, `GIT_WORK_TREE`, `GIT_CONFIG`, …) are scrubbed so `git config`
   and later queries always inspect the same repository configuration. This hardening lives in a
   single shared builder so it cannot drift between callers.

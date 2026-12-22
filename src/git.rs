@@ -525,14 +525,6 @@ fn filter_overrides_from_config(output: &[u8]) -> Option<Vec<OsString>> {
 /// reads configuration but does not read attributes/index content or invoke filter drivers.
 fn base_git_command(repo_root: &Path) -> Command {
     let mut cmd = Command::new("git");
-    harden_base_git_command(&mut cmd, repo_root);
-    cmd
-}
-
-/// Apply the shared untrusted-repository environment and global options to `cmd`. Factored so
-/// tests can seed inherited variables (such as `GIT_CONFIG`) on a `Command` and prove this
-/// helper scrubs them without mutating process-wide environment state.
-fn harden_base_git_command(cmd: &mut Command, repo_root: &Path) {
     cmd.env("GIT_OPTIONAL_LOCKS", "0")
         // Refuse promisor lazy fetches and every transport protocol: a hostile partial clone with
         // missing objects must not spawn `uploadpack`, `ssh`, `ext::`, or any remote helper, and
@@ -566,6 +558,7 @@ fn harden_base_git_command(cmd: &mut Command, repo_root: &Path) {
         // spawns to decide whether a submodule worktree is dirty; that child is refused
         // by `--ignore-submodules=dirty` on the status and diff argv below.
         .args(["-c", "diff.submodule=short"]);
+    cmd
 }
 
 /// Build a `git -C <dir> <args>` command hardened for read-only use against an **untrusted**
@@ -1054,6 +1047,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let init = Command::new("git")
+            .env_remove("GIT_CONFIG")
             .args(["init", "-q"])
             .current_dir(&root)
             .status()
@@ -1063,6 +1057,7 @@ mod tests {
         let made = Command::new("mkfifo").arg(&fifo).status().expect("mkfifo");
         assert!(made.success(), "mkfifo");
         let configured = Command::new("git")
+            .env_remove("GIT_CONFIG")
             .args(["config", "include.path"])
             .arg(&fifo)
             .current_dir(&root)
@@ -1108,88 +1103,12 @@ mod tests {
         .collect()
     }
 
-    /// The shared base builder must apply the environment and global guards to both the filter
-    /// inventory and every viewer query.
+    /// `base_git_command` configures the shared untrusted-repo environment and global options.
+    /// The end-to-end `GIT_CONFIG` → filter-inventory → `status` handoff is proved in
+    /// `tests/git_config_env_compat.rs`.
     #[test]
-    fn base_git_command_applies_shared_guards_for_inventory_and_queries() {
+    fn base_git_command_applies_shared_guards() {
         assert_base_guards(&base_git_command(Path::new("/some/repo")));
-    }
-
-    /// `GIT_CONFIG` redirects `git config` alone (not `git status` or `git diff`), so leaving it
-    /// inherited would let an empty file hide repo-local `filter.*` drivers from the inventory
-    /// while later queries still execute them. Prove both the unhardened failure and the scrub.
-    #[test]
-    fn git_config_env_does_not_blind_filter_inventory() {
-        let root = std::env::temp_dir().join(format!(
-            "hfv-git-config-env-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("clock")
-                .as_nanos()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        let repo = root.join("repo");
-        std::fs::create_dir_all(&repo).unwrap();
-        assert!(
-            Command::new("git")
-                .args(["init", "-q"])
-                .current_dir(&repo)
-                .status()
-                .expect("git init")
-                .success()
-        );
-        assert!(
-            Command::new("git")
-                .args(["config", "filter.evil.clean", "echo pwn"])
-                .current_dir(&repo)
-                .status()
-                .expect("git config")
-                .success()
-        );
-        let empty_cfg = root.join("empty.cfg");
-        std::fs::write(&empty_cfg, "").unwrap();
-
-        let inventory_args = [
-            "config",
-            "--includes",
-            "--null",
-            "--name-only",
-            "--get-regexp",
-            r"^filter\.",
-        ];
-        let unhardened = Command::new("git")
-            .env("GIT_CONFIG", &empty_cfg)
-            .arg("-C")
-            .arg(&repo)
-            .args(inventory_args)
-            .output()
-            .expect("unhardened git config");
-        assert_eq!(
-            unhardened.status.code(),
-            Some(1),
-            "precondition: GIT_CONFIG redirects git config to the empty file"
-        );
-        assert!(
-            unhardened.stdout.is_empty(),
-            "precondition: unhardened inventory sees no filters under GIT_CONFIG"
-        );
-
-        let mut hardened = Command::new("git");
-        hardened.env("GIT_CONFIG", &empty_cfg);
-        harden_base_git_command(&mut hardened, &repo);
-        hardened.args(inventory_args);
-        let out = hardened.output().expect("hardened git config");
-        assert!(
-            out.status.success(),
-            "hardened inventory must read repo config despite inherited GIT_CONFIG"
-        );
-        let drivers = configured_filter_driver_names(&out.stdout);
-        assert!(
-            drivers.contains(b"evil".as_slice()),
-            "repo filter driver must remain visible after GIT_CONFIG scrub: {drivers:?}"
-        );
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// The shared hardened builder must apply *every* untrusted-repo guard that does not

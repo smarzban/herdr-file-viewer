@@ -911,6 +911,7 @@ fn promisor_lazy_fetch_is_not_executed() {
             "core.sshCommand",
         ] {
             let _ = Command::new("git")
+                .env_remove("GIT_CONFIG")
                 .arg("-C")
                 .arg(repo.path())
                 .args(["config", "--unset-all", key])
@@ -922,8 +923,11 @@ fn promisor_lazy_fetch_is_not_executed() {
         // Precondition: unhardened git really invokes the payload on this Git build, so the
         // negative assertion below cannot pass vacuously.
         let _ = Command::new("git")
+            .env_remove("GIT_CONFIG")
             .env_remove("GIT_NO_LAZY_FETCH")
             .env_remove("GIT_ALLOW_PROTOCOL")
+            .env_remove("GIT_SSH_COMMAND")
+            .env_remove("GIT_SSH")
             .arg("-C")
             .arg(repo.path())
             .args(["diff", "--no-ext-diff", "--no-textconv"])
@@ -935,25 +939,46 @@ fn promisor_lazy_fetch_is_not_executed() {
         );
         fs::remove_file(&marker).unwrap();
 
-        let _ = status(repo.path());
-        let _ = changed_set(repo.path(), Baseline::Head, None);
-        let _ = diff(
+        let st = status(repo.path());
+        let changed = changed_set(repo.path(), Baseline::Head, None);
+        let file_diff = diff(
             repo.path(),
             Path::new("target.txt"),
             Baseline::Head,
             None,
             false,
         );
-        let _ = diff_directory(repo.path(), Path::new(""), Baseline::Head, None);
+        let dir_diff = diff_directory(repo.path(), Path::new(""), Baseline::Head, None);
         assert!(
             !marker.exists(),
             "hardened git queries must not invoke {name} via promisor lazy fetch"
+        );
+        // `status` / `changed_set` compare the index and working tree without opening the missing
+        // HEAD blob, while `diff` / `diff_directory` need the missing blob and degrade to empty.
+        assert_eq!(
+            st.get(Path::new("target.txt")),
+            Some(&Status::Modified),
+            "status must still mark target.txt modified for {name}: {st:?}"
+        );
+        assert_eq!(
+            changed.get(Path::new("target.txt")),
+            Some(&Status::Modified),
+            "changed_set must still mark target.txt modified for {name}: {changed:?}"
+        );
+        assert!(
+            file_diff.is_empty(),
+            "missing-blob file diff must degrade to empty for {name}, got: {file_diff:?}"
+        );
+        assert!(
+            dir_diff.is_empty(),
+            "missing-blob directory diff must degrade to empty for {name}, got: {dir_diff:?}"
         );
     }
 
     // Also drop HEAD's tree so `git status` itself encounters a missing promisor object.
     for key in ["protocol.ext.allow", "core.sshCommand"] {
         let _ = Command::new("git")
+            .env_remove("GIT_CONFIG")
             .arg("-C")
             .arg(repo.path())
             .args(["config", "--unset-all", key])
@@ -973,8 +998,11 @@ fn promisor_lazy_fetch_is_not_executed() {
     );
     remove_loose_object(repo.path(), &tree_oid);
     let _ = Command::new("git")
+        .env_remove("GIT_CONFIG")
         .env_remove("GIT_NO_LAZY_FETCH")
         .env_remove("GIT_ALLOW_PROTOCOL")
+        .env_remove("GIT_SSH_COMMAND")
+        .env_remove("GIT_SSH")
         .arg("-C")
         .arg(repo.path())
         .args(["status", "--porcelain=v1", "-z", "-uall"])
@@ -986,19 +1014,31 @@ fn promisor_lazy_fetch_is_not_executed() {
     );
     fs::remove_file(&marker).unwrap();
 
-    let _ = status(repo.path());
-    let _ = changed_set(repo.path(), Baseline::Head, None);
-    let _ = diff_directory(repo.path(), Path::new(""), Baseline::Head, None);
+    let st = status(repo.path());
+    let changed = changed_set(repo.path(), Baseline::Head, None);
+    let dir_diff = diff_directory(repo.path(), Path::new(""), Baseline::Head, None);
     assert!(
         !marker.exists(),
         "hardened status/diff must not invoke lazy fetch when HEAD's tree is missing"
+    );
+    assert!(
+        st.is_empty(),
+        "missing HEAD tree status must degrade to empty: {st:?}"
+    );
+    assert!(
+        changed.is_empty(),
+        "missing HEAD tree changed_set must degrade to empty: {changed:?}"
+    );
+    assert!(
+        dir_diff.is_empty(),
+        "missing HEAD tree directory diff must degrade to empty: {dir_diff:?}"
     );
 }
 
 /// Disabling lazy fetches must not break ordinary read-only queries in a partial clone when the
 /// inspected file's own objects are already present locally.
 #[test]
-fn partial_clone_with_local_objects_keeps_working_without_fetching() {
+fn partial_clone_with_local_objects_keeps_working() {
     let repo = make_repo();
     fs::write(repo.path().join("untouched.txt"), "stay\n").unwrap();
     fs::write(repo.path().join("touched.txt"), "v1\n").unwrap();
@@ -1046,6 +1086,60 @@ fn partial_clone_with_local_objects_keeps_working_without_fetching() {
         rendered.contains("+v2"),
         "locally available diff in a partial clone must still render: {rendered}"
     );
+}
+
+/// `git diff --no-index -- /dev/null -` interprets `-` as stdin, so without `.stdin(Stdio::null())`
+/// in `capture_stdout` diffing an untracked file named `-` blocks forever on an open terminal/pipe.
+/// Re-exec this test in a child with a held-open stdin pipe so removing `Stdio::null()` stalls past
+/// the deadline and fails the test.
+#[test]
+fn untracked_dash_file_diff_does_not_hang_on_open_stdin() {
+    const CHILD_REPO_ENV: &str = "HFV_TEST_DASH_DIFF_REPO";
+    if let Ok(repo_path) = std::env::var(CHILD_REPO_ENV) {
+        let _ = diff(
+            Path::new(&repo_path),
+            Path::new("-"),
+            Baseline::Head,
+            None,
+            false,
+        );
+        return;
+    }
+
+    let repo = make_repo();
+    fs::write(repo.path().join("-"), "dash file\n").unwrap();
+
+    let exe = std::env::current_exe().expect("locate test binary");
+    let mut child = Command::new(exe)
+        .args([
+            "--exact",
+            "untracked_dash_file_diff_does_not_hang_on_open_stdin",
+        ])
+        .env(CHILD_REPO_ENV, repo.path())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn dash-file diff child");
+    // Keep the write end of stdin open for the entire wait so an un-nulled git child blocks.
+    let _stdin_keepalive = child.stdin.take();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("poll child") {
+            break Some(status);
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    let status = status.expect(
+        "diffing an untracked `-` file blocked on open stdin (capture_stdout must null stdin)",
+    );
+    assert!(status.success(), "child test exited with {status}");
 }
 
 // Creating a symlink reliably without elevated privilege is a unix assumption (Windows
