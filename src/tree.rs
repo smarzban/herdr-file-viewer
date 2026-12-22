@@ -322,6 +322,7 @@ impl TreeModel {
         true
     }
 
+    /// [`forget_if_gone`](Self::forget_if_gone) for the selected row.
     fn forget_vanished_selection(&mut self) -> bool {
         let Some((path, kind)) = self.anchor.get_mut().clone() else {
             return false;
