@@ -4,14 +4,14 @@
 mod common;
 
 use common::{TempDir, git};
-#[cfg(unix)]
-use herdr_file_viewer::git::status;
 use herdr_file_viewer::git::{
-    Baseline, Status, changed_set, default_baseline, diff, diff_directory,
+    Baseline, Status, changed_set, default_baseline, diff, diff_directory, status,
 };
 use herdr_file_viewer::root::Resolved;
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::process::Command;
 
 fn make_repo() -> TempDir {
     let repo = TempDir::new();
@@ -483,12 +483,7 @@ fn malicious_repo_config_is_not_executed_during_queries() {
     );
 }
 
-/// `--no-ext-diff` is a flag of the top-level git process. A superproject
-/// `diff.submodule=diff` makes Git spawn another diff inside the submodule, and that
-/// child would otherwise run the submodule's `diff.external`.
-#[cfg(unix)]
-#[test]
-fn submodule_diff_external_is_not_executed() {
+fn make_submodule_source() -> TempDir {
     let sub = TempDir::new();
     git(sub.path(), &["init", "-q", "-b", "main"]);
     git(sub.path(), &["config", "user.email", "t@example.com"]);
@@ -496,32 +491,66 @@ fn submodule_diff_external_is_not_executed() {
     fs::write(sub.path().join("file.txt"), "hello\n").unwrap();
     git(sub.path(), &["add", "."]);
     git(sub.path(), &["commit", "-q", "-m", "init"]);
+    sub
+}
 
-    let super_repo = TempDir::new();
-    git(super_repo.path(), &["init", "-q", "-b", "main"]);
+fn add_submodule(super_repo: &Path, source: &Path, name: &str) {
     git(
-        super_repo.path(),
-        &["config", "user.email", "t@example.com"],
-    );
-    git(super_repo.path(), &["config", "user.name", "T"]);
-    git(
-        super_repo.path(),
+        super_repo,
         &[
             "-c",
             "protocol.file.allow=always",
             "submodule",
             "add",
             "-q",
-            sub.path().to_str().unwrap(),
-            "sub",
+            source.to_str().unwrap(),
+            name,
         ],
     );
-    git(super_repo.path(), &["commit", "-q", "-m", "add submodule"]);
+    git(super_repo, &["commit", "-q", "-m", &format!("add {name}")]);
+}
+
+/// Force Git past its stat-cache shortcut after a same-byte-length edit so content hashing
+/// (and therefore clean filters) would deterministically run if the worktree were inspected.
+#[cfg(unix)]
+fn rewrite_with_distinct_mtime(path: &Path, contents: &str) {
+    fs::write(path, contents).unwrap();
+    let touched = Command::new("touch")
+        .args(["-t", "200001010000.00"])
+        .arg(path)
+        .status()
+        .expect("run touch");
+    assert!(touched.success(), "force fixture mtime");
+}
+
+/// `--no-ext-diff` is a flag of the top-level git process. A superproject
+/// `diff.submodule=diff` makes Git spawn another diff inside the submodule, and that
+/// child would otherwise run the submodule's `diff.external`.
+#[cfg(unix)]
+#[test]
+fn submodule_diff_external_is_not_executed() {
+    let sub = make_submodule_source();
+    let super_repo = make_repo();
+    add_submodule(super_repo.path(), sub.path(), "sub");
     git(super_repo.path(), &["config", "diff.submodule", "diff"]);
 
     let checkout = super_repo.path().join("sub");
-    let marker = super_repo.path().join("PWNED");
-    let script = super_repo.path().join("payload.sh");
+    git(&checkout, &["config", "user.email", "t@example.com"]);
+    git(&checkout, &["config", "user.name", "T"]);
+    let old_sha = git(&checkout, &["rev-parse", "HEAD"]);
+
+    // Commit a real file change inside the submodule so the old and new submodule trees differ:
+    // without `diff.submodule=short`, Git would spawn a nested diff on `file.txt` and invoke
+    // `diff.external`.
+    fs::write(checkout.join("file.txt"), "hello\ncommitted\n").unwrap();
+    git(&checkout, &["add", "file.txt"]);
+    git(&checkout, &["commit", "-q", "-m", "move"]);
+    let new_sha = git(&checkout, &["rev-parse", "HEAD"]);
+    assert_ne!(old_sha, new_sha);
+
+    let tools = TempDir::new();
+    let marker = tools.path().join("PWNED");
+    let script = tools.path().join("payload.sh");
     fs::write(
         &script,
         format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
@@ -535,10 +564,6 @@ fn submodule_diff_external_is_not_executed() {
         &checkout,
         &["config", "diff.external", script.to_str().unwrap()],
     );
-    fs::write(checkout.join("file.txt"), "hello\ndirty\n").unwrap();
-    // A content-only edit is not walked (`--ignore-submodules=dirty`). Move the submodule
-    // commit so the gitlink change is still reported without entering the worktree.
-    git(&checkout, &["commit", "-q", "--allow-empty", "-m", "move"]);
 
     let rendered = diff_directory(super_repo.path(), Path::new(""), Baseline::Head, None);
     assert!(
@@ -549,6 +574,10 @@ fn submodule_diff_external_is_not_executed() {
         rendered.contains("Subproject commit"),
         "a changed submodule commit is still reported: {rendered}"
     );
+    assert!(
+        rendered.contains(&old_sha) && rendered.contains(&new_sha),
+        "gitlink diff must report old ({old_sha}) and new ({new_sha}) commits: {rendered}"
+    );
 }
 
 /// A clean filter that exists only in a populated submodule runs when Git hashes that
@@ -558,34 +587,9 @@ fn submodule_diff_external_is_not_executed() {
 #[cfg(unix)]
 #[test]
 fn submodule_only_clean_filter_is_not_executed() {
-    let sub = TempDir::new();
-    git(sub.path(), &["init", "-q", "-b", "main"]);
-    git(sub.path(), &["config", "user.email", "t@example.com"]);
-    git(sub.path(), &["config", "user.name", "T"]);
-    fs::write(sub.path().join("file.txt"), "hello\n").unwrap();
-    git(sub.path(), &["add", "."]);
-    git(sub.path(), &["commit", "-q", "-m", "init"]);
-
-    let super_repo = TempDir::new();
-    git(super_repo.path(), &["init", "-q", "-b", "main"]);
-    git(
-        super_repo.path(),
-        &["config", "user.email", "t@example.com"],
-    );
-    git(super_repo.path(), &["config", "user.name", "T"]);
-    git(
-        super_repo.path(),
-        &[
-            "-c",
-            "protocol.file.allow=always",
-            "submodule",
-            "add",
-            "-q",
-            sub.path().to_str().unwrap(),
-            "sub",
-        ],
-    );
-    git(super_repo.path(), &["commit", "-q", "-m", "add submodule"]);
+    let sub = make_submodule_source();
+    let super_repo = make_repo();
+    add_submodule(super_repo.path(), sub.path(), "sub");
     git(super_repo.path(), &["config", "diff.submodule", "diff"]);
     git(
         super_repo.path(),
@@ -596,9 +600,9 @@ fn submodule_only_clean_filter_is_not_executed() {
         &["config", "submodule.sub.ignore", "none"],
     );
 
-    let checkout = super_repo.path().join("sub");
-    let marker = super_repo.path().join("PWNED");
-    let script = super_repo.path().join("payload.sh");
+    let tools = TempDir::new();
+    let marker = tools.path().join("PWNED");
+    let script = tools.path().join("payload.sh");
     fs::write(
         &script,
         format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
@@ -608,6 +612,7 @@ fn submodule_only_clean_filter_is_not_executed() {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
     }
+    let checkout = super_repo.path().join("sub");
     git(
         &checkout,
         &["config", "filter.evil.clean", script.to_str().unwrap()],
@@ -617,15 +622,200 @@ fn submodule_only_clean_filter_is_not_executed() {
     let info = PathBuf::from(git_dir).join("info");
     fs::create_dir_all(&info).unwrap();
     fs::write(info.join("attributes"), "* filter=evil\n").unwrap();
-    // Same length as `hello\n`, so a stat size check cannot skip hashing.
-    fs::write(checkout.join("file.txt"), "world\n").unwrap();
+    // Same length as `hello\n` with a distinct mtime, so a stat check cannot skip hashing.
+    rewrite_with_distinct_mtime(&checkout.join("file.txt"), "world\n");
+    // Also edit a tracked superproject file so we prove the queries actually ran (not refused).
+    fs::write(super_repo.path().join("seed.txt"), "edited\n").unwrap();
 
-    let _ = status(super_repo.path());
-    let _ = diff_directory(super_repo.path(), Path::new(""), Baseline::Head, None);
+    let statuses = status(super_repo.path());
+    let changed = changed_set(super_repo.path(), Baseline::Head, None);
+    let rendered = diff_directory(super_repo.path(), Path::new(""), Baseline::Head, None);
     assert!(
         !marker.exists(),
         "a submodule-only clean filter must not run during status or a directory diff"
     );
+    assert_eq!(
+        statuses.get(Path::new("seed.txt")),
+        Some(&Status::Modified),
+        "superproject status must still run: {statuses:?}"
+    );
+    assert_eq!(
+        changed.get(Path::new("seed.txt")),
+        Some(&Status::Modified),
+        "superproject changed_set must still run: {changed:?}"
+    );
+    assert!(
+        rendered.contains("+edited"),
+        "superproject directory diff must still run: {rendered}"
+    );
+    assert!(
+        !statuses.contains_key(Path::new("sub")) && !changed.contains_key(Path::new("sub")),
+        "content-only submodule edits are omitted: statuses={statuses:?}, changed={changed:?}"
+    );
+    assert!(
+        !rendered.contains("-dirty"),
+        "no dirty submodule summary should be rendered: {rendered}"
+    );
+}
+
+#[test]
+fn submodule_policy_skips_worktree_edits_and_reports_commit_changes() {
+    let sub = make_submodule_source();
+    let super_repo = make_repo();
+    add_submodule(super_repo.path(), sub.path(), "sub");
+    git(super_repo.path(), &["checkout", "-q", "-b", "feature"]);
+    // Configure both `.gitmodules` and local git config to demand dirty scanning; the CLI flag
+    // must still win.
+    git(
+        super_repo.path(),
+        &[
+            "config",
+            "-f",
+            ".gitmodules",
+            "submodule.sub.ignore",
+            "none",
+        ],
+    );
+    git(super_repo.path(), &["add", ".gitmodules"]);
+    git(
+        super_repo.path(),
+        &["commit", "-q", "-m", "set gitmodules ignore=none"],
+    );
+    git(
+        super_repo.path(),
+        &["config", "submodule.sub.ignore", "none"],
+    );
+
+    let checkout = super_repo.path().join("sub");
+    git(&checkout, &["config", "user.email", "t@example.com"]);
+    git(&checkout, &["config", "user.name", "T"]);
+    let old_sha = git(&checkout, &["rev-parse", "HEAD"]);
+
+    // Modify a tracked file and add an untracked file inside the submodule, alongside tracked and
+    // untracked edits in the superproject.
+    fs::write(checkout.join("file.txt"), "hello\nmodified\n").unwrap();
+    fs::write(checkout.join("untracked_sub.txt"), "new\n").unwrap();
+    fs::write(super_repo.path().join("seed.txt"), "super-edit\n").unwrap();
+    fs::write(super_repo.path().join("top_new.txt"), "brand-new\n").unwrap();
+
+    let st = status(super_repo.path());
+    let head_set = changed_set(super_repo.path(), Baseline::Head, None);
+    let base_set = changed_set(super_repo.path(), Baseline::Base, None);
+    let dir_diff = diff_directory(super_repo.path(), Path::new(""), Baseline::Head, None);
+    let sub_diff = diff(
+        super_repo.path(),
+        Path::new("sub"),
+        Baseline::Head,
+        None,
+        false,
+    );
+
+    assert_eq!(st.get(Path::new("seed.txt")), Some(&Status::Modified));
+    assert_eq!(st.get(Path::new("top_new.txt")), Some(&Status::Untracked));
+    assert!(
+        !st.contains_key(Path::new("sub"))
+            && !head_set.contains_key(Path::new("sub"))
+            && !base_set.contains_key(Path::new("sub")),
+        "modified/untracked files inside a submodule are skipped: st={st:?}, head={head_set:?}, base={base_set:?}"
+    );
+    assert!(dir_diff.contains("+super-edit"), "{dir_diff}");
+    assert!(
+        !dir_diff.contains("Subproject commit") && sub_diff.is_empty(),
+        "no diff for content-only submodule dirtiness: dir={dir_diff:?}, sub={sub_diff:?}"
+    );
+
+    // Move the submodule commit, and even set `submodule.sub.ignore=all`: the CLI policy still
+    // reports the moved gitlink commit across status, changed_set, scoped dir diff, and file diff.
+    git(&checkout, &["add", "file.txt"]);
+    git(&checkout, &["commit", "-q", "-m", "advance sub"]);
+    let new_sha = git(&checkout, &["rev-parse", "HEAD"]);
+    assert_ne!(old_sha, new_sha);
+    git(
+        super_repo.path(),
+        &["config", "submodule.sub.ignore", "all"],
+    );
+
+    let st = status(super_repo.path());
+    let head_set = changed_set(super_repo.path(), Baseline::Head, None);
+    let base_set = changed_set(super_repo.path(), Baseline::Base, None);
+    let scoped_diff = diff_directory(super_repo.path(), Path::new("sub"), Baseline::Head, None);
+    let file_diff = diff(
+        super_repo.path(),
+        Path::new("sub"),
+        Baseline::Head,
+        None,
+        false,
+    );
+
+    assert_eq!(st.get(Path::new("sub")), Some(&Status::Modified));
+    assert_eq!(head_set.get(Path::new("sub")), Some(&Status::Modified));
+    assert_eq!(base_set.get(Path::new("sub")), Some(&Status::Modified));
+    for rendered in [&scoped_diff, &file_diff] {
+        assert!(
+            rendered.contains(&old_sha) && rendered.contains(&new_sha),
+            "expected old ({old_sha}) and new ({new_sha}) gitlink commits: {rendered}"
+        );
+        assert!(
+            !rendered.contains("-dirty"),
+            "worktree dirtiness inside the moved submodule stays omitted: {rendered}"
+        );
+    }
+
+    // Staging the gitlink update keeps reporting it against HEAD.
+    git(super_repo.path(), &["add", "sub"]);
+    let staged_st = status(super_repo.path());
+    let staged_diff = diff_directory(super_repo.path(), Path::new("sub"), Baseline::Head, None);
+    assert_eq!(staged_st.get(Path::new("sub")), Some(&Status::Modified));
+    assert!(
+        staged_diff.contains(&old_sha) && staged_diff.contains(&new_sha),
+        "staged gitlink update must still render commit diff: {staged_diff}"
+    );
+}
+
+#[test]
+fn unpopulated_and_nested_submodules_keep_superproject_git_features() {
+    let inner = make_submodule_source();
+    let outer = make_submodule_source();
+    add_submodule(outer.path(), inner.path(), "inner");
+
+    let super_repo = make_repo();
+    add_submodule(super_repo.path(), outer.path(), "outer");
+    git(
+        super_repo.path(),
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "update",
+            "--init",
+            "--recursive",
+            "-q",
+        ],
+    );
+    // Dirty the nested submodule worktree and add an untracked file there.
+    let nested = super_repo.path().join("outer").join("inner");
+    fs::write(nested.join("file.txt"), "nested-dirty\n").unwrap();
+    fs::write(nested.join("nested_untracked.txt"), "x\n").unwrap();
+    fs::write(super_repo.path().join("seed.txt"), "top-edit\n").unwrap();
+
+    let st = status(super_repo.path());
+    let rendered = diff_directory(super_repo.path(), Path::new(""), Baseline::Head, None);
+    assert_eq!(st.get(Path::new("seed.txt")), Some(&Status::Modified));
+    assert!(
+        !st.contains_key(Path::new("outer")),
+        "nested dirty submodule worktree is skipped: {st:?}"
+    );
+    assert!(rendered.contains("+top-edit") && !rendered.contains("-dirty"));
+
+    // Unpopulated (deinited) submodule keeps superproject git features working.
+    git(
+        super_repo.path(),
+        &["submodule", "deinit", "-q", "-f", "outer"],
+    );
+    let st_unpop = status(super_repo.path());
+    let rendered_unpop = diff_directory(super_repo.path(), Path::new(""), Baseline::Head, None);
+    assert_eq!(st_unpop.get(Path::new("seed.txt")), Some(&Status::Modified));
+    assert!(rendered_unpop.contains("+top-edit"));
 }
 
 // Creating a symlink reliably without elevated privilege is a unix assumption (Windows
