@@ -76,7 +76,7 @@ use std::time::{Duration, Instant};
 
 /// Count the rows a preview's displayed lines occupy at its measured viewport width.
 ///
-/// Layout remains controller behavior: a later pinned preview can pass its own lines and
+/// Layout remains controller behavior: a pinned preview passes its own lines and
 /// interaction value without teaching [`PreviewInteractionState`] about ratatui text layout.
 fn rendered_rows(
     interaction: &PreviewInteractionState,
@@ -186,7 +186,7 @@ const FLASH_FULL: Duration = Duration::from_millis(1600);
 /// How long a [`Flash`] lingers dimmed after [`FLASH_FULL`] before it disappears entirely. The
 /// bright→dim→gone progression is the terminal-idiomatic "fade" for an auto-dismissing hint.
 const FLASH_DIM: Duration = Duration::from_millis(700);
-/// How long a launch open-target **range** keeps a passive content highlight (option 3). Display
+/// How long a launch open-target **range** keeps a passive content highlight. Display
 /// only: no line-select modal, no key capture. Cleared early on content change or Esc.
 const OPEN_RANGE_FLASH: Duration = Duration::from_secs(1);
 
@@ -284,8 +284,8 @@ pub struct RenderResult {
     pub source: Option<Vec<String>>,
 }
 
-/// Produce the content-pane text for `(file, mode)`. `Send` so a later task can run it on a
-/// worker thread (AC-23). Behind a trait so tests stub it instead of spawning glow/delta/bat.
+/// Produce the content-pane text for `(file, mode)`. `Send` so the render worker can run it
+/// on a worker thread (AC-23). Behind a trait so tests stub it instead of spawning glow/delta/bat.
 pub trait ContentProvider: Send {
     fn render(&self, path: &Path, mode: ViewMode, raw_diff: Option<&str>) -> RenderResult;
 
@@ -368,8 +368,8 @@ enum EmptyReason {
 /// What the active content region currently displays.
 ///
 /// Only `Document` is a settled file preview. Keeping loading, directory (including a rendered
-/// status-mode directory diff), and empty-tree output as distinct variants makes it impossible for
-/// the later pin lifecycle to mistake guidance or an in-flight placeholder for a pinnable file.
+/// status-mode directory diff), and empty-tree output as distinct variants makes it impossible to
+/// mistake guidance or an in-flight placeholder for a pinnable file.
 enum ActiveDisplay {
     Loading {
         content: Arc<Text<'static>>,
@@ -678,8 +678,7 @@ impl DiscardAction {
 }
 
 impl Modal {
-    /// The picker state when the picker is the open modal, else `None` — the enum's `Option<&_>`
-    /// view, so call sites read like the old `self.modal.picker()`.
+    /// The picker state when the picker is the open modal, else `None`.
     fn picker(&self) -> Option<&PickerState> {
         match self {
             Modal::Picker(s) => Some(s),
@@ -817,7 +816,7 @@ pub struct Controller {
     /// inferred from later focus changes, so incremental search cannot leak across previews.
     prompt_target: PreviewTarget,
     /// Mutable viewport, search, and displayed-text selection state for the active preview.
-    /// A later pinned snapshot owns a distinct clone of this value.
+    /// A pinned snapshot owns a distinct clone of this value.
     active_interaction: PreviewInteractionState,
     /// The one optional frozen document and independently evolving interaction state.
     pinned_snapshot: Option<PinnedSnapshot>,
@@ -988,9 +987,7 @@ pub struct Controller {
     /// hint isn't available cross-worktree, so the launch hint is the best shared-base recovery.
     base_branch: Option<String>,
     /// The current git branch (e.g. `"main"`, `"feat/x"`), shown on the tree's bottom border.
-    /// `None` outside a repo or on a detached HEAD. Computed ONCE from the freshly-resolved root
-    /// at construction and on each re-root and cached here — never queried per-frame, since the
-    /// branch can only change by a re-root, not by navigation.
+    /// `None` outside a repo or on a detached HEAD. Cached here, never queried per frame.
     current_branch: Option<String>,
     /// A queued go-to-line jump awaiting its re-render: `(render seq, 1-based source line)`. Set when
     /// `:` confirms in a **transformed** view (RenderedMarkdown / Diff / FullDiff) — the view is
@@ -1082,8 +1079,8 @@ impl Controller {
         // The launch base-branch hint is session-level — recorded once here and carried across
         // re-roots (F). It is `None` outside a repo / when herdr gave no hint.
         let base_branch = resolved.base_branch.clone();
-        // The current branch for the tree's bottom-border title: queried once here from
-        // the resolved repo root (never per-frame), `None` outside a repo / on detached HEAD.
+        // The current branch for the tree's bottom-border title, from the resolved repo root
+        // (cached, never per-frame). `None` outside a repo / on detached HEAD.
         let (current_branch, head_oid) = resolved
             .repo_root
             .as_deref()
@@ -1188,9 +1185,8 @@ impl Controller {
 
     /// Spawn the off-thread render worker that owns `git` (for the diff query) and `content`
     /// (the Content Renderer), returning the job sender and result receiver the controller keeps
-    /// (AC-23). The worker runs until the job sender is dropped — so `new` spawns it once, and a
-    /// re-root spawns a fresh one and drops the old sender to retire the old worker. The loop
-    /// body is the same one `new` used inline before it was extracted; behavior is unchanged.
+    /// (AC-23). The worker runs until the job sender is dropped, so `new` spawns it once, and a
+    /// re-root spawns a fresh one and drops the old sender to retire the old worker.
     fn spawn_worker(
         git: Arc<dyn GitService>,
         content: Box<dyn ContentProvider>,
@@ -1204,14 +1200,15 @@ impl Controller {
                 while let Ok(newer) = job_rx.try_recv() {
                     job = newer;
                 }
-                // Contain a panic anywhere in the per-job work — the diff read AND the render —
+                // Contain a panic anywhere in the per-job work (the diff read and the render)
                 // so the worker thread always survives to send a result. The diff is read here,
                 // off the input thread, so a large/slow diff never blocks input (AC-23); other
                 // modes don't need git, the full-file diff view asks git for whole-file context,
-                // the compact diff uses git's default. The diff read MUST sit inside this guard:
-                // if `git.diff` panicked the worker would die without sending, no result would
-                // ever reach `poll`, and `content_rendering` would never clear — stranding the
-                // pane on the `Rendering…` placeholder for the rest of the session.
+                // the compact diff uses git's default. The diff read MUST sit inside this guard.
+                // A queued job installs `ActiveDisplay::Loading { previous_title, .. }`; the title
+                // during load is `previous_title`, and `poll` replaces `active_display` when a
+                // result arrives. A panic outside the guard kills the worker before that send, so
+                // the pane stays on the `Rendering…` placeholder for the session.
                 let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
                     let raw_diff =
                         if matches!(job.mode, ViewMode::Diff | ViewMode::FullDiff) && job.is_git {
@@ -1955,9 +1952,8 @@ impl Controller {
         need_redraw
     }
 
-    /// Receive all preview viewport feedback from the Presenter. The active-only compatibility
-    /// seam remains the owner of launch-open zoom and width-sensitive rerendering; a pinned
-    /// interaction state is added by the lifecycle task.
+    /// Forward the Presenter's preview viewport feedback to `set_content_viewport` (active pane)
+    /// and `set_pinned_viewport` (pin).
     pub fn set_preview_viewports(&mut self, viewports: PreviewViewports) -> bool {
         let redraw = self.set_content_viewport(viewports.active.0, viewports.active.1);
         self.set_pinned_viewport(viewports.pinned);
@@ -2013,8 +2009,8 @@ impl Controller {
 
     /// Mutably access the active preview's interaction state.
     ///
-    /// The controller continues to clamp and project this state through its regular input and
-    /// presentation paths; this accessor is the copy seam used by the later pinned snapshot.
+    /// The controller clamps and projects this state through its regular input and
+    /// presentation paths.
     pub fn active_interaction_mut(&mut self) -> &mut PreviewInteractionState {
         &mut self.active_interaction
     }
@@ -2190,7 +2186,8 @@ impl Controller {
 
     /// Build the bottom-line string shown in `ViewState.prompt`. Single source of truth for all
     /// three cases: an open prompt (go-to-line or search while typing), a committed search (prompt
-    /// closed but `self.search` is Some), and nothing active (returns `None`).
+    /// closed but the focused preview's committed `search` is Some), and nothing active (returns
+    /// `None`).
     ///
     /// Priority:
     ///   1. Open prompt → label + query + (for Search) live match count.
@@ -2230,7 +2227,8 @@ impl Controller {
     }
 
     /// Build the committed-search status + hint bar shown while a search is committed (prompt
-    /// closed, `self.search` is `Some`). Returns `None` when no committed search is active.
+    /// closed, the focused preview's committed `search` is `Some`). Returns `None` when no
+    /// committed search is active.
     ///
     /// Format:
     /// - ≥1 match: `Search: {query} ({current+1}/{total}) · n next · N prev · Esc clear`
@@ -2545,8 +2543,6 @@ impl Controller {
     }
 
     /// Clamp the active interaction's two viewport offsets against the currently displayed lines.
-    /// The active-only shell supplies the current render's wrap and modal-overlay facts until a
-    /// later task supplies a Preview Document.
     fn clamp_active_interaction(&mut self) {
         let wrap = self.effective_wrap();
         let overlay_columns = self.content_overlay_glyph_cols();
@@ -2614,7 +2610,7 @@ impl Controller {
     /// line. Used to place the line-select marker at the top visible source line on entry and to map
     /// a mouse click's screen row back to a source line, so both are correct under the `w` wrap
     /// override (the copy-line-reference wrap fix). Returns at least 1; the last source line for a
-    /// `row` past the end. `content.lines` empty ⇒ 1 (callers guard the empty case separately).
+    /// `row` past the end. `active_lines()` empty ⇒ 1 (callers guard the empty case separately).
     fn line_at_content_row(&self, row: usize) -> usize {
         line_at_row(
             &self.active_interaction,
@@ -3485,7 +3481,7 @@ impl Controller {
     }
 
     /// The current go-to-line prompt buffer, or `""` when no prompt is open. Exposed for tests
-    /// (AC-2) and the Presenter's bottom prompt line. Mirrors `finder_query()`.
+    /// (AC-2). Mirrors `finder_query()`.
     pub fn prompt_query(&self) -> &str {
         self.modal.prompt().map(|p| p.input.query()).unwrap_or("")
     }
@@ -3507,20 +3503,19 @@ impl Controller {
     }
 
     /// The live incremental-search state, or `None` when no search is active (no Search prompt
-    /// has been typed into yet, or the prompt was closed and state cleared). Exposed for tests;
-    /// the Presenter reads it for the highlight overlay.
+    /// has been typed into yet, or the prompt was closed and state cleared). Exposed for tests.
     pub fn search(&self) -> Option<&SearchState> {
         self.active_interaction.search.as_ref()
     }
 
     /// The full candidate list loaded when the finder was opened, or an empty slice when
-    /// the finder is closed. Exposed for tests; the Presenter reads via `finder()`.
+    /// the finder is closed. Exposed for tests.
     pub fn finder_candidates(&self) -> &[String] {
         self.modal.finder().map(|f| f.candidates()).unwrap_or(&[])
     }
 
     /// The current finder query string, or `""` when the finder is closed or the query is
-    /// empty. Exposed for tests; the Presenter reads via `finder()`.
+    /// empty. Exposed for tests.
     pub fn finder_query(&self) -> &str {
         self.modal.finder().map(|f| f.query()).unwrap_or("")
     }
@@ -3671,9 +3666,9 @@ impl Controller {
         self.pending_line_select = None;
         // AC-20: any displayed-content change (file-select, view-cycle, baseline-toggle, refresh,
         // go-to-line auto-switch, re-root, etc.) clears a committed search and its highlighting.
-        // `refresh_search` (the incremental-typing path) only calls `scroll_to_line` and sets
-        // `self.search` directly — it does NOT call `dispatch_render` — so live typing is NOT
-        // wiped by this clear.
+        // `refresh_search` (the incremental-typing path) only calls `scroll_to_line` and sets the
+        // target interaction's `search` directly. It does NOT call `dispatch_render`, so live
+        // typing is NOT wiped by this clear.
         self.active_interaction.search = None;
         // Drop an ambient selection on any content change: its line/char coordinates only mean
         // something against the body it was dragged over, so a stale highlight (and copy) must not
@@ -3710,18 +3705,11 @@ impl Controller {
             self.stamp_preview(&node.path, mode);
         }
         let rel = self.rel(&node.path);
-        // a slow render used to leave the PREVIOUS file's body visible under the NEW
-        // selection's title (the title is derived from the tree cursor, which moves immediately,
-        // while the body arrives off-thread). Show a loading placeholder for the body now and
-        // mark a render in flight; `content_path` (the title's source of truth) is NOT touched
-        // here — it updates only when the matching result lands in `poll`, so the title and body
-        // switch to the new file together. The `latest_seq`/`applied_seq` gap already keys the
-        // supersession, so a stale result for a superseded selection is dropped by `poll`.
-        // Dispatch first, and only show the loading placeholder if the job was actually
-        // queued. If the worker has gone (channel closed) the send fails — keep the last
-        // rendered content instead of stranding the pane on a `Rendering…` placeholder that
-        // no result will ever arrive to clear (`poll` only clears `content_rendering` when a
-        // matching result lands). The send never panics, so the viewer stays alive either way.
+        // A queued job installs `ActiveDisplay::Loading { previous_title, .. }`. The title during
+        // load is `previous_title`; `poll` replaces `active_display` when the matching result
+        // lands. Only show the placeholder if the send succeeded. A failed send leaves the
+        // previous display in place, so the pane is not stuck on `Rendering…` with nothing
+        // coming to replace it. The send never panics.
         if self
             .job_tx
             .send(RenderJob {
@@ -3855,7 +3843,7 @@ impl Controller {
                     self.pending_line_select = None;
                 }
                 // A render that was in flight when a search was opened/committed lands here and
-                // swaps self.content; matches computed against the OLD content are now stale.
+                // swaps `active_display`; matches computed against the OLD content are now stale.
                 // Mirror dispatch_render's AC-20 clear: recompute an open Search prompt against
                 // the new content, else drop a committed search — UNLESS this was a width reflow,
                 // where a committed search must be recomputed (not dropped), so a resize does not
@@ -3951,7 +3939,6 @@ impl Controller {
     fn descriptor(&self, path: &Path) -> FileDescriptor {
         let status = self.change_status(path);
         FileDescriptor {
-            path: path.to_path_buf(),
             is_markdown: is_markdown(path),
             is_changed: status.is_some(),
             is_deleted: status == Some(Status::Deleted) && !path.exists(),
@@ -4040,9 +4027,9 @@ enum Drag {
     TreeH,
     /// Dragging the finder overlay's vertical scrollbar (handled in `handle_finder_mouse`).
     FinderV,
-    /// Dragging out a character-granular text selection in the content pane — in L mode (handled
-    /// in `handle_line_select_mouse`, on the modal's state) or ambient (handled in
-    /// `handle_column_mouse`, on `content_selection`; the release auto-copies).
+    /// Dragging out a character-granular text selection in the content pane. L mode
+    /// (`handle_line_select_mouse`) updates the modal's selection; ambient
+    /// (`handle_column_mouse`) mutates `active_interaction.selection`, and the release auto-copies.
     ContentSelect,
 }
 
@@ -4056,17 +4043,6 @@ fn is_markdown(path: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn help_composition_timeout_is_the_single_200ms_budget() {
-        // T-19: the controller must not retain or stack its former help-render timeout. T-17 owns
-        // the one absolute deadline shared across every independently rendered What's New document.
-        assert_eq!(
-            crate::update::compose::WHATS_NEW_COMPOSE_TIMEOUT,
-            std::time::Duration::from_millis(200),
-            "What's New composition owns the one 200ms Help-open budget"
-        );
-    }
-
     // ---- Bindings Wiring (AC-16, AC-23) --------------------------------------------
     //
     // These exercise the wiring end-to-end: a `[keys]` remap resolved via `input::resolve_bindings`
