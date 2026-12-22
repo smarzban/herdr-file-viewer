@@ -11,12 +11,23 @@ use std::collections::BTreeMap;
 const SCORE_MATCH: i32 = 16;
 const SCORE_GAP_START: i32 = -3;
 const SCORE_GAP_EXTENSION: i32 = -1;
+const BONUS_CONSECUTIVE: i32 = 4;
+const BONUS_CAMEL123: i32 = 7;
 const BONUS_BOUNDARY: i32 = 8;
 const BONUS_BOUNDARY_DELIMITER: i32 = 9;
-const BONUS_BOUNDARY_WHITE: i32 = 10;
-const BONUS_CAMEL123: i32 = 7;
-const BONUS_CONSECUTIVE: i32 = 4;
 const BONUS_FIRST_CHAR_MULTIPLIER: i32 = 2;
+
+/// Distinct run-bonus levels the DP tracks per column so a slightly lower prefix score carrying a
+/// stronger consecutive run bonus is never discarded prematurely (e.g. `builder` on
+/// `buildUILDer.rs`, where `b` + `UILDe` trails `build` + `e` by 1 at `e` then overtakes on `r`).
+const BONUS_LEVELS: [i32; 5] = [
+    0,
+    BONUS_CONSECUTIVE,
+    BONUS_CAMEL123,
+    BONUS_BOUNDARY,
+    BONUS_BOUNDARY_DELIMITER,
+];
+const CONSECUTIVE_SLOT: usize = 1;
 
 /// Sentinel lower than any reachable score even after thousands of gap extensions.
 const NEG_INF: i32 = i32::MIN / 4;
@@ -113,18 +124,24 @@ enum CharClass {
     Digit,
 }
 
-fn bonus_for(prev: Option<CharClass>, curr: CharClass) -> i32 {
+fn bonus_slot(prev: Option<CharClass>, curr: CharClass) -> usize {
     if !matches!(curr, CharClass::Lower | CharClass::Upper | CharClass::Digit) {
         return 0;
     }
     match prev {
-        None | Some(CharClass::Delimiter) => BONUS_BOUNDARY_DELIMITER,
-        Some(CharClass::White) => BONUS_BOUNDARY_WHITE,
-        Some(CharClass::NonWord) => BONUS_BOUNDARY,
-        Some(CharClass::Lower) if curr == CharClass::Upper => BONUS_CAMEL123,
-        Some(CharClass::Lower | CharClass::Upper) if curr == CharClass::Digit => BONUS_CAMEL123,
+        // Start of name, path delimiters, and spaces share the top boundary tier so a space inside
+        // a file name (`Old report.md`) never outranks a prefix match (`report.md`).
+        None | Some(CharClass::Delimiter | CharClass::White) => 4,
+        Some(CharClass::NonWord) => 3,
+        Some(CharClass::Lower) if curr == CharClass::Upper => 2,
+        Some(CharClass::Lower | CharClass::Upper) if curr == CharClass::Digit => 2,
         _ => 0,
     }
+}
+
+#[inline]
+fn bonus_for(prev: Option<CharClass>, curr: CharClass) -> i32 {
+    BONUS_LEVELS[bonus_slot(prev, curr)]
 }
 
 trait Token: Copy + Eq {
@@ -186,11 +203,9 @@ struct Scorer {
     haystack_chars: Vec<char>,
     first_pos: Vec<usize>,
     last_pos: Vec<usize>,
-    bonuses: Vec<i32>,
-    m_prev: Vec<i32>,
-    c_prev: Vec<i32>,
-    m_curr: Vec<i32>,
-    c_curr: Vec<i32>,
+    bonus_slots: Vec<usize>,
+    dp_prev: Vec<[i32; BONUS_LEVELS.len()]>,
+    dp_curr: Vec<[i32; BONUS_LEVELS.len()]>,
 }
 
 impl Scorer {
@@ -205,11 +220,9 @@ impl Scorer {
             haystack_chars: Vec::new(),
             first_pos: Vec::new(),
             last_pos: Vec::new(),
-            bonuses: Vec::new(),
-            m_prev: Vec::new(),
-            c_prev: Vec::new(),
-            m_curr: Vec::new(),
-            c_curr: Vec::new(),
+            bonus_slots: Vec::new(),
+            dp_prev: Vec::new(),
+            dp_curr: Vec::new(),
         }
     }
 
@@ -311,35 +324,32 @@ impl Scorer {
         }
 
         let win = &haystack[win_start..=win_end];
-        self.bonuses.clear();
-        self.bonuses.reserve(win_len);
+        self.bonus_slots.clear();
+        self.bonus_slots.reserve(win_len);
         let mut prev = win_start.checked_sub(1).map(|p| haystack[p].class());
         for &ch in win {
             let curr = ch.class();
-            self.bonuses.push(bonus_for(prev, curr));
+            self.bonus_slots.push(bonus_slot(prev, curr));
             prev = Some(curr);
         }
 
-        // Row 0: match `needle[0]`.
-        self.m_prev.resize(win_len, NEG_INF);
-        self.m_prev.fill(NEG_INF);
-        self.c_prev.resize(win_len, 0);
-        self.c_prev.fill(0);
+        // Row 0: match `needle[0]`. Each column tracks the best score per carried run-bonus level.
+        const EMPTY_CELL: [i32; BONUS_LEVELS.len()] = [NEG_INF; BONUS_LEVELS.len()];
+        self.dp_prev.resize(win_len, EMPTY_CELL);
+        self.dp_prev.fill(EMPTY_CELL);
         let first_end = self.last_pos[0] - win_start;
         for (j, &ch) in win.iter().enumerate().take(first_end + 1) {
             if ch.folded() == needle[0] {
-                let b = self.bonuses[j];
-                self.m_prev[j] = SCORE_MATCH + b * BONUS_FIRST_CHAR_MULTIPLIER;
-                self.c_prev[j] = b;
+                let slot = self.bonus_slots[j];
+                let b = BONUS_LEVELS[slot];
+                self.dp_prev[j][slot] = SCORE_MATCH + b * BONUS_FIRST_CHAR_MULTIPLIER;
             }
         }
 
-        // Rows 1..n: exact 1D Smith-Waterman DP (no 2D matrix required since we only need score).
-        self.m_curr.resize(win_len, NEG_INF);
-        self.c_curr.resize(win_len, 0);
+        // Rows 1..n: exact 1D Smith-Waterman DP over `(column, run-bonus level)`.
+        self.dp_curr.resize(win_len, EMPTY_CELL);
         for (i, &target) in needle.iter().enumerate().skip(1) {
-            self.m_curr.fill(NEG_INF);
-            self.c_curr.fill(0);
+            self.dp_curr.fill(EMPTY_CELL);
             let prev_first = self.first_pos[i - 1] - win_start;
             let curr_first = self.first_pos[i] - win_start;
             let curr_last = self.last_pos[i] - win_start;
@@ -355,42 +365,39 @@ impl Scorer {
                     if best_gap > NEG_INF {
                         best_gap += SCORE_GAP_EXTENSION;
                     }
-                    let cand = self.m_prev[j - 2];
+                    let cand = self.dp_prev[j - 2].iter().copied().max().unwrap_or(NEG_INF);
                     if cand > NEG_INF {
                         best_gap = best_gap.max(cand + SCORE_GAP_START);
                     }
                 }
                 if j >= curr_first && ch.folded() == target {
-                    let b = self.bonuses[j];
-                    let mut best_score = NEG_INF;
-                    let mut best_consec = 0;
+                    let b_slot = self.bonus_slots[j];
+                    let b = BONUS_LEVELS[b_slot];
+                    let mut cell = EMPTY_CELL;
 
-                    let prev_adj = self.m_prev[j - 1];
-                    if prev_adj > NEG_INF {
-                        let run_bonus = self.c_prev[j - 1].max(BONUS_CONSECUTIVE).max(b);
-                        best_score = prev_adj + SCORE_MATCH + run_bonus;
-                        best_consec = run_bonus;
-                    }
                     if best_gap > NEG_INF {
-                        let gap_score = best_gap + SCORE_MATCH + b;
-                        if gap_score > best_score {
-                            best_score = gap_score;
-                            best_consec = b;
+                        cell[b_slot] = best_gap + SCORE_MATCH + b;
+                    }
+                    for (prev_slot, &prev_score) in self.dp_prev[j - 1].iter().enumerate() {
+                        if prev_score > NEG_INF {
+                            let next_slot = prev_slot.max(CONSECUTIVE_SLOT).max(b_slot);
+                            let score = prev_score + SCORE_MATCH + BONUS_LEVELS[next_slot];
+                            if score > cell[next_slot] {
+                                cell[next_slot] = score;
+                            }
                         }
                     }
-                    self.m_curr[j] = best_score;
-                    self.c_curr[j] = best_consec;
+                    self.dp_curr[j] = cell;
                 }
             }
-            std::mem::swap(&mut self.m_prev, &mut self.m_curr);
-            std::mem::swap(&mut self.c_prev, &mut self.c_curr);
+            std::mem::swap(&mut self.dp_prev, &mut self.dp_curr);
         }
 
         let last_first = self.first_pos[n - 1] - win_start;
         let last_end = self.last_pos[n - 1] - win_start;
-        self.m_prev[last_first..=last_end]
+        self.dp_prev[last_first..=last_end]
             .iter()
-            .copied()
+            .flat_map(|cell| cell.iter().copied())
             .max()
             .filter(|&s| s > NEG_INF)
     }
@@ -550,6 +557,10 @@ mod tests {
             "asset_settings.rs",
             "a_b_ab.rs",
             "FileView_fv.rs",
+            "buildUILDer.rs",
+            "buildxxxer.rs",
+            "Old report.md",
+            "report.md",
             "foo/bar/baz",
             "x_y_z_xyz",
             "aa_a_aa",
@@ -558,7 +569,8 @@ mod tests {
             "src/mod_m.rs",
         ];
         let queries = [
-            "a", "set", "ab", "fv", "xyz", "aa", "v2", "été", "mm", "s/m", "rs", "z",
+            "a", "set", "ab", "fv", "builder", "report", "xyz", "aa", "v2", "été", "mm", "s/m",
+            "rs", "z",
         ];
 
         for query in queries {
@@ -574,13 +586,32 @@ mod tests {
     }
 
     #[test]
-    fn oversized_candidate_uses_greedy_fallback_without_panic() {
-        // `win_len * n` exceeds `MAX_DP_CELLS` (2505 * 32 > 65_536), exercising `score_greedy`.
-        let scattered = format!("{}t_x_x_x_x_n.rs", "a".repeat(2_500));
-        let tight = format!("{}tn.rs", "a".repeat(2_500));
+    fn oversized_candidate_uses_greedy_fallback_and_scores_meaningfully() {
+        // Construct oversized candidates where `win_len * n > MAX_DP_CELLS`, proving both that
+        // `score_greedy` computes real fzf-style scores and that the fallback branch is taken.
         let query = format!("{}tn", "a".repeat(30));
-        assert!(tight.len() * query.len() > MAX_DP_CELLS);
+        // The better-scoring candidate (`tight`) is LONGER than `scattered`, so returning a
+        // constant 0 from `score_greedy` would let `scattered` win on `path.len()` and fail.
+        let scattered = format!("{}t_x_x_x_x_n.rs", "a".repeat(2_500));
+        let tight = format!("{}tn_extra_padding_to_be_longer.rs", "a".repeat(2_500));
+        assert!(tight.len() > scattered.len());
+        assert!(scattered.len() * query.len() > MAX_DP_CELLS);
         assert_eq!(match_and_rank(&query, &[scattered, tight]), vec![1, 0]);
+
+        // Prove the `MAX_DP_CELLS` fallback actually ran (not the optimal DP): on a long path with
+        // an early scattered `t...n` followed by a later consecutive `_tn`, greedy locks onto the
+        // first `t...n` window while full DP would jump to `_tn`.
+        let mut early_and_late = format!("{}t_x_x_x_x_n", "a".repeat(2_500));
+        early_and_late.push_str("_".repeat(100).as_str());
+        early_and_late.push_str("tn.rs");
+        let early_only = format!("{}t_x_x_x_x_n.rs", "a".repeat(2_500));
+        let mut scorer = Scorer::new(&query);
+        let score_both = scorer.score_str(&early_and_late).unwrap();
+        let score_early = scorer.score_str(&early_only).unwrap();
+        assert_eq!(
+            score_both, score_early,
+            "oversized path must take the linear-time greedy fallback over the early window"
+        );
     }
 
     #[test]

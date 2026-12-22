@@ -97,32 +97,83 @@ fn consecutive_letters_outrank_a_shorter_scattered_match() {
     let candidates = vec!["sweet.rs".to_string(), "settings.rs".to_string()];
     let result = match_and_rank("set", &candidates);
     assert_eq!(result, vec![1, 0], "settings.rs must rank above sweet.rs");
-}
 
-// fzf-style scoring: a word-start hit outranks a mid-word hit of the same length.
-#[test]
-fn word_start_letters_outrank_mid_word_letters() {
-    let candidates = vec!["oxfvx.rs".to_string(), "file_view.rs".to_string()];
-    let result = match_and_rank("fv", &candidates);
-    assert_eq!(result, vec![1, 0], "file_view.rs must rank above oxfvx.rs");
-}
-
-// fzf-style scoring: camelCase word starts outrank scattered/mid-word hits, and word-start
-// prefixes outrank embedded substrings (e.g. `src/config.rs` over `.editorconfig`).
-#[test]
-fn word_start_and_camel_case_outrank_mid_word_substrings() {
-    let candidates = vec![".editorconfig".to_string(), "src/config.rs".to_string()];
+    // Longer basename with consecutive "settings" outranks a shorter basename with scattered letters.
+    let scattered_vs_run = vec![
+        "sxet_tinxgs.rs".to_string(),
+        "app_settings.json".to_string(),
+    ];
     assert_eq!(
-        match_and_rank("conf", &candidates),
+        match_and_rank("settings", &scattered_vs_run),
+        vec![1, 0],
+        "consecutive settings run must beat shorter scattered basename"
+    );
+}
+
+// fzf-style scoring: each inner word-start bonus (`_`, `-`, `.`, camelCase, letter->digit, space,
+// and `/`) independently beats an equal-length, equal-prefix, equal-gap mid-word match.
+#[test]
+fn word_start_bonuses_outrank_mid_word_matches() {
+    // Separator boundaries (`_`, `-`, `.`) with identical prefix, gap, and length.
+    for sep in ['_', '-', '.'] {
+        let candidates = vec!["filexview.rs".to_string(), format!("file{sep}view.rs")];
+        assert_eq!(
+            match_and_rank("fv", &candidates),
+            vec![1, 0],
+            "separator {sep:?} boundary must outrank mid-word match"
+        );
+    }
+
+    // camelCase boundary with identical prefix, gap, and length.
+    assert_eq!(
+        match_and_rank("fv", &["fileview.rs".into(), "fileView.rs".into()]),
+        vec![1, 0],
+        "camelCase word start must outrank lowercase mid-word match"
+    );
+
+    // Letter-to-digit boundary (`x2`) vs digit-to-digit (`12`) with identical prefix, gap, length.
+    assert_eq!(
+        match_and_rank("a2", &["a12.rs".into(), "ax2.rs".into()]),
+        vec![1, 0],
+        "letter->digit transition must outrank digit->digit"
+    );
+
+    // Whitespace boundary with identical prefix, gap, and length.
+    assert_eq!(
+        match_and_rank("fv", &["filexview.rs".into(), "file view.rs".into()]),
+        vec![1, 0],
+        "after-space word start must outrank mid-word match"
+    );
+
+    // Path delimiter (`/`) boundary in directory-only matches with identical prefix, gap, length.
+    assert_eq!(
+        match_and_rank("ac", &["axbc/z.rs".into(), "ax/c/z.rs".into()]),
+        vec![1, 0],
+        "after-slash segment start must outrank mid-segment match"
+    );
+
+    // Start-of-name prefix must beat both an embedded substring and an after-space match.
+    assert_eq!(
+        match_and_rank("conf", &[".editorconfig".into(), "src/config.rs".into()]),
         vec![1, 0],
         "src/config.rs must rank above .editorconfig"
     );
-
-    let camel = vec!["oxfvx.rs".to_string(), "FileView.rs".to_string()];
     assert_eq!(
-        match_and_rank("fv", &camel),
+        match_and_rank("report", &["Old report.md".into(), "report.md".into()]),
         vec![1, 0],
-        "FileView.rs camelCase start must rank above oxfvx.rs"
+        "start-of-name prefix report.md must outrank after-space Old report.md"
+    );
+}
+
+// Exact run-bonus DP tracking: a competing alignment with a stronger consecutive run bonus
+// (`b` + `UILDer`) must not be discarded at `e` before overtaking on `r`.
+#[test]
+fn stronger_consecutive_run_bonus_overtakes_earlier_prefix_on_repeated_letters() {
+    let candidates = vec!["buildxxxer.rs".to_string(), "buildUILDer.rs".to_string()];
+    assert_eq!(
+        match_and_rank("builder", &candidates),
+        vec![1, 0],
+        "buildUILDer.rs (166) must outrank buildxxxer.rs (165)"
     );
 }
 
@@ -135,18 +186,6 @@ fn non_ascii_letters_match_case_insensitively() {
         match_and_rank("a", &candidates).is_empty(),
         "normalization stays off: ASCII `a` must not match `ä`"
     );
-}
-
-// "settings" must put settings.json above a script whose path only scatters those letters.
-#[test]
-fn settings_query_ranks_settings_json_above_git_init_gate_script() {
-    let candidates = vec![
-        "hooks/tests/test_git_init_gate.sh".to_string(),
-        "settings.json".to_string(),
-        "hooks/settings.json".to_string(),
-    ];
-    let result = match_and_rank("settings", &candidates);
-    assert_eq!(result, vec![1, 2, 0]);
 }
 
 // Equal scores break ties by shorter total path length, regardless of candidate order.
