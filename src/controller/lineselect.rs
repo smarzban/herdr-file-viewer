@@ -254,7 +254,7 @@ impl Controller {
             (col.saturating_sub(x)) as usize + self.active_interaction.horizontal_scroll as usize;
         let overlay = self.content_overlay_glyph_cols();
         let text = self.filtered_display_line(line);
-        if !self.effective_wrap() {
+        if !self.active_wrap() {
             // The whole line is display row 0, so the overlay glyph precedes it.
             return (
                 line,

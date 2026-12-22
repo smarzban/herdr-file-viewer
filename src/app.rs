@@ -18,7 +18,7 @@ use crate::view_policy::ViewMode;
 use crate::{host, input, root};
 use crossterm::event::{
     self, DisableFocusChange, DisableMouseCapture, EnableFocusChange, EnableMouseCapture, Event,
-    KeyEventKind,
+    KeyEventKind, MouseEvent, MouseEventKind,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -274,13 +274,61 @@ fn route_annotation_key(
     }
 }
 
+/// Maximum gap between repaints while coalescing a burst of queued mouse-wheel events (~20 fps).
+const WHEEL_COALESCE_MAX_GAP: Duration = Duration::from_millis(50);
+
+fn is_wheel_event(ev: &Event) -> bool {
+    matches!(
+        ev,
+        Event::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollUp
+                | MouseEventKind::ScrollDown
+                | MouseEventKind::ScrollLeft
+                | MouseEventKind::ScrollRight,
+            ..
+        })
+    )
+}
+
+/// Decide whether to defer a dirty redraw before reading the next input event.
+///
+/// Only defers when the previous event was a mouse wheel, elapsed time since the last draw is
+/// within [`WHEEL_COALESCE_MAX_GAP`], and another **wheel** event is already queued. If a
+/// non-wheel event (click, drag, key, resize, focus) is queued next, it is stashed in
+/// `pending_event` and this returns `false` so the deferred frame paints FIRST — keeping mouse
+/// hit-testing against live geometry.
+fn defer_draw_for_queued_wheel(
+    dirty: bool,
+    last_was_wheel: bool,
+    since_last_draw: Duration,
+    pending_event: &mut Option<Event>,
+    mut poll_ready: impl FnMut() -> io::Result<bool>,
+    mut read_next: impl FnMut() -> io::Result<Event>,
+) -> io::Result<bool> {
+    if !dirty
+        || !last_was_wheel
+        || since_last_draw >= WHEEL_COALESCE_MAX_GAP
+        || pending_event.is_some()
+    {
+        return Ok(false);
+    }
+    if !poll_ready()? {
+        return Ok(false);
+    }
+    let next = read_next()?;
+    let defer = is_wheel_event(&next);
+    *pending_event = Some(next);
+    Ok(defer)
+}
+
 /// Reconcile terminal dimensions even while idle, painting only when state or size changed.
-/// The generic backend keeps missed-resize recovery hermetically testable.
+/// Returns `true` when a frame was drawn. The generic backend keeps missed-resize recovery
+/// hermetically testable.
 fn draw_if_needed<B: Backend>(
     terminal: &mut Terminal<B>,
     controller: &mut Controller,
     dirty: &mut bool,
-) -> Result<(), B::Error> {
+) -> Result<bool, B::Error> {
     // A split may resize after our first size query but before crossterm's first poll installs
     // its SIGWINCH listener. No input then makes the frame dirty, so draw's autoresize would
     // never run. Query only the backend size each tick (no tree walk or unconditional repaint).
@@ -292,14 +340,16 @@ fn draw_if_needed<B: Backend>(
             let viewports = presenter::draw(frame, &view);
             // Feed the drawn content viewport back so content scrolling can be clamped to
             // it on the next intent, and the hit-test geometry so a mouse event maps to the
-            // live layout. `true` means a deferred launch-open zoom just armed (narrow
-            // tree-only pane) and we must paint again so the file is actually visible.
+            // live layout. `true` means a deferred launch-open zoom armed, a post-draw clamp
+            // adjusted an offset, or hiding a pin shifted focus — paint again so the screen
+            // reflects the updated state.
             need_redraw = controller.set_preview_viewports(viewports);
             controller.set_pane_geometry(presenter::geometry(frame.area(), &view));
         })?;
         *dirty = need_redraw;
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }
 
 /// Fold one input [`Effects`] into the frame.
@@ -308,8 +358,8 @@ fn draw_if_needed<B: Backend>(
 /// Key arms pass `stop_on_quit`: a quit effect returns before redraw is folded, and the
 /// caller leaves the loop. The mouse arm passes `false` so only that clear and redraw
 /// half runs; mouse input never quits.
-fn apply_input_effects(
-    terminal: &mut DefaultTerminal,
+fn apply_input_effects<B: Backend>(
+    terminal: &mut Terminal<B>,
     dirty: &mut bool,
     fx: Effects,
     stop_on_quit: bool,
@@ -325,142 +375,217 @@ fn apply_input_effects(
     false
 }
 
+struct EventLoopState {
+    dirty: bool,
+    last_draw: Instant,
+    last_was_wheel: bool,
+    pending_event: Option<Event>,
+}
+
+impl EventLoopState {
+    fn new(now: Instant) -> Self {
+        Self {
+            dirty: true, // paint the first frame
+            last_draw: now,
+            last_was_wheel: false,
+            pending_event: None,
+        }
+    }
+}
+
+/// Run one iteration of the event loop. Returns `Ok(true)` when the user requested quit.
+/// Generic over backend, clock, and event source so tests can exercise wheel coalescing and
+/// `pending_event` hand-off directly against a `TestBackend`.
+fn run_event_loop_step<B: Backend>(
+    terminal: &mut Terminal<B>,
+    controller: &mut Controller,
+    state: &mut EventLoopState,
+    mut clock: impl FnMut() -> Instant,
+    mut poll_event: impl FnMut(Duration) -> io::Result<bool>,
+    mut read_event: impl FnMut() -> io::Result<Event>,
+) -> io::Result<bool>
+where
+    B::Error: std::fmt::Display,
+{
+    let deferring = defer_draw_for_queued_wheel(
+        state.dirty,
+        state.last_was_wheel,
+        clock().saturating_duration_since(state.last_draw),
+        &mut state.pending_event,
+        || poll_event(Duration::ZERO),
+        &mut read_event,
+    )?;
+    if !deferring
+        && draw_if_needed(terminal, controller, &mut state.dirty)
+            .map_err(|e| io::Error::other(e.to_string()))?
+    {
+        // Stamp AFTER the draw finishes so a slow frame (>= WHEEL_COALESCE_MAX_GAP) does not
+        // consume its own coalescing budget before the next queued wheel event is checked.
+        state.last_draw = clock();
+    }
+
+    let next_event = if let Some(ev) = state.pending_event.take() {
+        Some(ev)
+    } else {
+        let tick = if state.dirty {
+            // `draw_if_needed` asked for an immediate follow-up paint (e.g. post-draw scroll
+            // clamp or deferred launch zoom); poll non-blockingly so it paints right away.
+            Duration::ZERO
+        } else if controller.finder_busy() {
+            FINDER_BUSY_TICK
+        } else {
+            TICK
+        };
+        if poll_event(tick)? {
+            Some(read_event()?)
+        } else {
+            None
+        }
+    };
+
+    state.last_was_wheel = false;
+    if let Some(ev) = next_event {
+        state.last_was_wheel = is_wheel_event(&ev);
+        match ev {
+            // Project-content search owns all raw keys while open: printable characters edit the
+            // query instead of firing global actions, and Enter/Esc confirm or cancel.
+            Event::Key(key)
+                if key.kind == KeyEventKind::Press && controller.project_search_open() =>
+            {
+                let fx = controller.handle_project_search_key(key);
+                if apply_input_effects(terminal, &mut state.dirty, fx, true) {
+                    return Ok(true);
+                }
+            }
+            // While the finder overlay is open, every key press is routed directly to
+            // `handle_finder_key` so printable keys (including `j`, `w`, `q`, …) edit the
+            // query instead of firing viewer intents (AC-7). The arm is gated on
+            // `finder_open()` so it is entirely skipped when the finder is closed, leaving
+            // the existing `input::decode` arm below to run unchanged.
+            Event::Key(key) if key.kind == KeyEventKind::Press && controller.finder_open() => {
+                let fx = controller.handle_finder_key(key);
+                if apply_input_effects(terminal, &mut state.dirty, fx, true) {
+                    return Ok(true); // finder never quits; harmless for symmetry
+                }
+            }
+            // While a bottom prompt is open (go-to-line `:` or in-file search `/`,
+            // `PromptMode::Search`), route every key press to handle_prompt_key so
+            // digits/printables edit the prompt instead of firing viewer intents (AC-21).
+            // Mutually exclusive with the finder arm above — only one modal is ever open.
+            Event::Key(key) if key.kind == KeyEventKind::Press && controller.prompt_open() => {
+                let fx = controller.handle_prompt_key(key);
+                if apply_input_effects(terminal, &mut state.dirty, fx, true) {
+                    return Ok(true);
+                }
+            }
+            // While the help overlay is open, every key press is routed directly to
+            // `handle_help_key` so printable keys (including `j`, `q`, …) navigate the
+            // overlay instead of firing viewer intents (AC-20). Mutually exclusive with the
+            // finder/prompt arms above — only one modal is ever open.
+            Event::Key(key) if key.kind == KeyEventKind::Press && controller.help_open() => {
+                let fx = controller.handle_help_key(key);
+                if apply_input_effects(terminal, &mut state.dirty, fx, true) {
+                    return Ok(true);
+                }
+            }
+            // While line-select mode is active, route every key press to
+            // `handle_line_select_key` so `j`/`k`/arrows (and their Shift-extend forms) move
+            // the marker instead of firing viewer intents. Mutually exclusive with the
+            // finder/prompt/help arms above — only one modal is ever open.
+            Event::Key(key)
+                if key.kind == KeyEventKind::Press && controller.line_select_active() =>
+            {
+                let fx = controller.handle_line_select_key(key);
+                if apply_input_effects(terminal, &mut state.dirty, fx, true) {
+                    return Ok(true);
+                }
+            }
+            // Annotation overview/editor keys are fixed modal controls/raw text. Route them
+            // before global decoding so `q`, `e`, `d`, `D`, `y`, and remapped printables cannot
+            // trigger viewer actions beneath the modal.
+            Event::Key(key)
+                if key.kind == KeyEventKind::Press && controller.annotation_raw_keys_owned() =>
+            {
+                let fx = route_annotation_key(controller, key)
+                    .expect("an open annotation modal has a raw-key route");
+                if apply_input_effects(terminal, &mut state.dirty, fx, true) {
+                    return Ok(true);
+                }
+            }
+            Event::Key(key)
+                if key.kind == KeyEventKind::Press
+                    && let Some(intent) = input::decode(key, controller.bindings()) =>
+            {
+                let fx = controller.handle(intent);
+                // When `fx.clear` is set (an external program, the editor, drew over the
+                // screen), `apply_input_effects` forces a full repaint: `terminal.clear()`
+                // resets ratatui's back buffer so the next draw rewrites every cell (a
+                // plain redraw would only diff against the stale buffer and skip cells).
+                // `clear()` first issues a cursor-position (DSR) query to preserve the
+                // cursor; a real interactive terminal answers it, so this succeeds and the
+                // repaint is full. It is best-effort because a terminal that never
+                // answers (e.g. a headless/test pty) must not crash the viewer. There the
+                // repaint is skipped and the pane may stay stale until the next change,
+                // which is strictly better than aborting (constitution: the loop never
+                // crashes).
+                // The e2e editor test exercises exactly this failure path.
+                if apply_input_effects(terminal, &mut state.dirty, fx, true) {
+                    return Ok(true);
+                }
+            }
+            // Mouse input (capture is enabled in `run`): clicks select / activate, the
+            // wheel scrolls, dragging the divider resizes. It never quits the viewer.
+            Event::Mouse(me) => {
+                let fx = controller.handle_mouse(me);
+                apply_input_effects(terminal, &mut state.dirty, fx, false);
+            }
+            // The pane regained focus (herdr forwards focus events to a pane that opts in):
+            // re-read git state so external changes — a merge, pull, or commit in another
+            // pane — show in the tree without a relaunch. FocusLost needs no action.
+            Event::FocusGained => state.dirty |= controller.handle_focus_gained().redraw,
+            Event::FocusLost => {}
+            // The pane was resized: redraw so the two-column layout and content reflow to
+            // the new geometry. `terminal.draw` autoresizes its buffers before drawing, so
+            // marking the frame dirty is enough.
+            Event::Resize(_, _) => state.dirty = true,
+            _ => {}
+        }
+    }
+    // A render finished by the worker becomes visible on the next draw (AC-23).
+    if let Some(fx) = controller.poll() {
+        state.dirty |= fx.redraw;
+    }
+    // Advance the self-expiring status flash; it redraws once per phase change (dim / gone),
+    // never on every idle tick, so a quiet screen stays quiet after it fades.
+    let tick_now = clock();
+    if controller.tick_flash(tick_now) {
+        state.dirty = true;
+    }
+    // Launch open-range passive highlight (1s); redraw once when it expires.
+    if controller.tick_open_range_flash(tick_now) {
+        state.dirty = true;
+    }
+    Ok(false)
+}
+
 /// Draw (only when something changed), read one input (or time out), drain renders; repeat
 /// until the Close intent. Drawing only when `dirty` avoids re-walking the filesystem (the
 /// tree enumeration in `view_state`) on every idle tick. Backend size reconciliation also catches
 /// a startup resize whose notification arrived before input polling was initialized.
 fn event_loop(terminal: &mut DefaultTerminal, controller: &mut Controller) -> io::Result<()> {
-    let mut dirty = true; // paint the first frame
     let mut cwd_root = PathBuf::new();
+    let mut state = EventLoopState::new(Instant::now());
     loop {
         follow_root(controller.root(), &mut cwd_root);
-        draw_if_needed(terminal, controller, &mut dirty)?;
-
-        let tick = if controller.finder_busy() {
-            FINDER_BUSY_TICK
-        } else {
-            TICK
-        };
-        if event::poll(tick)? {
-            match event::read()? {
-                // Project-content search owns all raw keys while open: printable characters edit the
-                // query instead of firing global actions, and Enter/Esc confirm or cancel.
-                Event::Key(key)
-                    if key.kind == KeyEventKind::Press && controller.project_search_open() =>
-                {
-                    let fx = controller.handle_project_search_key(key);
-                    if apply_input_effects(terminal, &mut dirty, fx, true) {
-                        return Ok(());
-                    }
-                }
-                // While the finder overlay is open, every key press is routed directly to
-                // `handle_finder_key` so printable keys (including `j`, `w`, `q`, …) edit the
-                // query instead of firing viewer intents (AC-7). The arm is gated on
-                // `finder_open()` so it is entirely skipped when the finder is closed, leaving
-                // the existing `input::decode` arm below to run unchanged.
-                Event::Key(key) if key.kind == KeyEventKind::Press && controller.finder_open() => {
-                    let fx = controller.handle_finder_key(key);
-                    if apply_input_effects(terminal, &mut dirty, fx, true) {
-                        return Ok(()); // finder never quits; harmless for symmetry
-                    }
-                }
-                // While a bottom prompt is open (go-to-line `:` or in-file search `/`,
-                // `PromptMode::Search`), route every key press to handle_prompt_key so
-                // digits/printables edit the prompt instead of firing viewer intents (AC-21).
-                // Mutually exclusive with the finder arm above — only one modal is ever open.
-                Event::Key(key) if key.kind == KeyEventKind::Press && controller.prompt_open() => {
-                    let fx = controller.handle_prompt_key(key);
-                    if apply_input_effects(terminal, &mut dirty, fx, true) {
-                        return Ok(());
-                    }
-                }
-                // While the help overlay is open, every key press is routed directly to
-                // `handle_help_key` so printable keys (including `j`, `q`, …) navigate the
-                // overlay instead of firing viewer intents (AC-20). Mutually exclusive with the
-                // finder/prompt arms above — only one modal is ever open.
-                Event::Key(key) if key.kind == KeyEventKind::Press && controller.help_open() => {
-                    let fx = controller.handle_help_key(key);
-                    if apply_input_effects(terminal, &mut dirty, fx, true) {
-                        return Ok(());
-                    }
-                }
-                // While line-select mode is active, route every key press to
-                // `handle_line_select_key` so `j`/`k`/arrows (and their Shift-extend forms) move
-                // the marker instead of firing viewer intents. Mutually exclusive with the
-                // finder/prompt/help arms above — only one modal is ever open.
-                Event::Key(key)
-                    if key.kind == KeyEventKind::Press && controller.line_select_active() =>
-                {
-                    let fx = controller.handle_line_select_key(key);
-                    if apply_input_effects(terminal, &mut dirty, fx, true) {
-                        return Ok(());
-                    }
-                }
-                // Annotation overview/editor keys are fixed modal controls/raw text. Route them
-                // before global decoding so `q`, `e`, `d`, `D`, `y`, and remapped printables cannot
-                // trigger viewer actions beneath the modal.
-                Event::Key(key)
-                    if key.kind == KeyEventKind::Press
-                        && controller.annotation_raw_keys_owned() =>
-                {
-                    let fx = route_annotation_key(controller, key)
-                        .expect("an open annotation modal has a raw-key route");
-                    if apply_input_effects(terminal, &mut dirty, fx, true) {
-                        return Ok(());
-                    }
-                }
-                Event::Key(key)
-                    if key.kind == KeyEventKind::Press
-                        && let Some(intent) = input::decode(key, controller.bindings()) =>
-                {
-                    let fx = controller.handle(intent);
-                    // When `fx.clear` is set (an external program, the editor, drew over the
-                    // screen), `apply_input_effects` forces a full repaint: `terminal.clear()`
-                    // resets ratatui's back buffer so the next draw rewrites every cell (a
-                    // plain redraw would only diff against the stale buffer and skip cells).
-                    // `clear()` first issues a cursor-position (DSR) query to preserve the
-                    // cursor; a real interactive terminal answers it, so this succeeds and the
-                    // repaint is full. It is best-effort because a terminal that never
-                    // answers (e.g. a headless/test pty) must not crash the viewer. There the
-                    // repaint is skipped and the pane may stay stale until the next change,
-                    // which is strictly better than aborting (constitution: the loop never
-                    // crashes).
-                    // The e2e editor test exercises exactly this failure path.
-                    if apply_input_effects(terminal, &mut dirty, fx, true) {
-                        return Ok(());
-                    }
-                }
-                // Mouse input (capture is enabled in `run`): clicks select / activate, the
-                // wheel scrolls, dragging the divider resizes. It never quits the viewer.
-                Event::Mouse(me) => {
-                    let fx = controller.handle_mouse(me);
-                    apply_input_effects(terminal, &mut dirty, fx, false);
-                }
-                // The pane regained focus (herdr forwards focus events to a pane that opts in):
-                // re-read git state so external changes — a merge, pull, or commit in another
-                // pane — show in the tree without a relaunch. FocusLost needs no action.
-                Event::FocusGained => dirty |= controller.handle_focus_gained().redraw,
-                Event::FocusLost => {}
-                // The pane was resized: redraw so the two-column layout and content reflow to
-                // the new geometry. `terminal.draw` autoresizes its buffers before drawing, so
-                // marking the frame dirty is enough.
-                Event::Resize(_, _) => dirty = true,
-                _ => {}
-            }
-        }
-        // A render finished by the worker becomes visible on the next draw (AC-23).
-        if let Some(fx) = controller.poll() {
-            dirty |= fx.redraw;
-        }
-        // Advance the self-expiring status flash; it redraws once per phase change (dim / gone),
-        // never on every idle tick, so a quiet screen stays quiet after it fades.
-        let now = Instant::now();
-        if controller.tick_flash(now) {
-            dirty = true;
-        }
-        // Launch open-range passive highlight (1s); redraw once when it expires.
-        if controller.tick_open_range_flash(now) {
-            dirty = true;
+        if run_event_loop_step(
+            terminal,
+            controller,
+            &mut state,
+            Instant::now,
+            event::poll,
+            event::read,
+        )? {
+            return Ok(());
         }
     }
 }
@@ -1093,6 +1218,346 @@ mod tests {
             controller.render_seq(),
             render_seq,
             "size polling must not dispatch renders"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn wheel_coalescing_defers_queued_wheels_and_flushes_before_non_wheel_or_budget() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton};
+
+        let wheel = Event::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 50,
+            row: 10,
+            modifiers: KeyModifiers::NONE,
+        });
+        let click = Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 50,
+            row: 10,
+            modifiers: KeyModifiers::NONE,
+        });
+        let key = Event::Key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+
+        // Queued follow-up wheel within budget defers drawing and stashes the event.
+        let mut pending = None;
+        let defer = defer_draw_for_queued_wheel(
+            true,
+            true,
+            Duration::from_millis(10),
+            &mut pending,
+            || Ok(true),
+            || Ok(wheel.clone()),
+        )
+        .unwrap();
+        assert!(
+            defer,
+            "queued wheel within gap must defer intermediate draw"
+        );
+        assert_eq!(pending, Some(wheel.clone()));
+
+        // A queued click or key must NOT defer: the stashed event waits until after the draw so
+        // hit-test geometry matches the scrolled frame.
+        for non_wheel in [click, key] {
+            let mut pending = None;
+            let defer = defer_draw_for_queued_wheel(
+                true,
+                true,
+                Duration::from_millis(10),
+                &mut pending,
+                || Ok(true),
+                || Ok(non_wheel.clone()),
+            )
+            .unwrap();
+            assert!(!defer, "non-wheel event must flush deferred draw first");
+            assert_eq!(pending, Some(non_wheel));
+        }
+
+        // Reaching WHEEL_COALESCE_MAX_GAP forces a draw even with more wheel events queued.
+        let mut pending = None;
+        let mut polled = false;
+        let defer = defer_draw_for_queued_wheel(
+            true,
+            true,
+            WHEEL_COALESCE_MAX_GAP,
+            &mut pending,
+            || {
+                polled = true;
+                Ok(true)
+            },
+            || Ok(wheel.clone()),
+        )
+        .unwrap();
+        assert!(!defer, "elapsed budget must paint to avoid starvation");
+        assert!(!polled && pending.is_none());
+
+        // No queued input or non-wheel prior event draws immediately.
+        let mut pending = None;
+        assert!(
+            !defer_draw_for_queued_wheel(
+                true,
+                true,
+                Duration::from_millis(1),
+                &mut pending,
+                || Ok(false),
+                || unreachable!("no event polled"),
+            )
+            .unwrap()
+        );
+        assert!(
+            !defer_draw_for_queued_wheel(
+                true,
+                false,
+                Duration::from_millis(1),
+                &mut pending,
+                || Ok(true),
+                || unreachable!("prior event was not a wheel"),
+            )
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn post_draw_viewport_clamp_repaints_the_clamped_bottom_frame() {
+        use ratatui::backend::TestBackend;
+
+        let root = tmp("clamp-repaint");
+        std::fs::write(root.join("a.txt"), "seed\n").unwrap();
+        struct FiftyLines;
+        impl ContentProvider for FiftyLines {
+            fn render(&self, _: &Path, _: ViewMode, _: Option<&str>) -> RenderResult {
+                let text = (0..50)
+                    .map(|i| format!("ROW-{i:02}"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                RenderResult {
+                    content: ratatui::text::Text::raw(text),
+                    notices: Vec::new(),
+                    source: None,
+                }
+            }
+        }
+        let components = Components {
+            providers: Box::new(|_| RootProviders {
+                git: Arc::new(RouteGit),
+                content: Box::new(FiftyLines),
+            }),
+            editor: Box::new(RouteEditor),
+            clipboard: Box::new(RouteClipboard),
+            renderers: None,
+        };
+        let mut controller = Controller::new(
+            root::Resolved {
+                root: root.clone(),
+                is_git_repo: false,
+                repo_root: None,
+                is_worktree: false,
+                base_branch: None,
+            },
+            Baseline::Head,
+            components,
+        );
+        // Drain the initial async render so the 50-line body is loaded.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !controller
+            .view_state()
+            .active
+            .content
+            .lines
+            .first()
+            .is_some_and(|l| l.to_string().contains("ROW-00"))
+        {
+            assert!(Instant::now() < deadline, "render timed out");
+            let _ = controller.poll();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        let mut terminal = Terminal::new(TestBackend::new(100, 14)).unwrap();
+        let mut dirty = true;
+        assert!(draw_if_needed(&mut terminal, &mut controller, &mut dirty).unwrap());
+        assert!(!dirty);
+
+        // Scroll to the bottom of the 14-row terminal.
+        controller.active_interaction_mut().vertical_scroll = u16::MAX;
+        let _ = controller.handle_mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 60,
+            row: 5,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        });
+        dirty = true;
+        assert!(draw_if_needed(&mut terminal, &mut controller, &mut dirty).unwrap());
+        let old_bottom = controller.content_scroll();
+        assert!(old_bottom > 0);
+
+        // Grow the terminal taller: the first draw paints at `old_bottom` and then viewport
+        // feedback clamps `vertical_scroll` smaller, so `dirty` MUST remain true for an
+        // immediate follow-up paint of the clamped view.
+        terminal.backend_mut().resize(100, 24);
+        assert!(draw_if_needed(&mut terminal, &mut controller, &mut dirty).unwrap());
+        assert!(
+            controller.content_scroll() < old_bottom,
+            "growing the pane must clamp the bottom scroll smaller"
+        );
+        assert!(
+            dirty,
+            "a post-draw clamp must keep dirty set so the stale frame is repainted"
+        );
+        assert!(draw_if_needed(&mut terminal, &mut controller, &mut dirty).unwrap());
+        assert!(!dirty, "the clamped frame settles without looping");
+
+        let view = controller.view_state();
+        let mut expected = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        expected
+            .draw(|frame| {
+                presenter::draw(frame, &view);
+            })
+            .unwrap();
+        assert_eq!(terminal.backend().buffer(), expected.backend().buffer());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn event_loop_step_coalesces_wheel_burst_and_delivers_queued_key_after_paint() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use ratatui::backend::TestBackend;
+        use std::collections::VecDeque;
+
+        let root = tmp("loop-coalesce");
+        std::fs::write(root.join("a.txt"), "seed\n").unwrap();
+        struct HundredLines;
+        impl ContentProvider for HundredLines {
+            fn render(&self, _: &Path, _: ViewMode, _: Option<&str>) -> RenderResult {
+                let text = (0..100)
+                    .map(|i| format!("LINE-{i:03}"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                RenderResult {
+                    content: ratatui::text::Text::raw(text),
+                    notices: Vec::new(),
+                    source: None,
+                }
+            }
+        }
+        let components = Components {
+            providers: Box::new(|_| RootProviders {
+                git: Arc::new(RouteGit),
+                content: Box::new(HundredLines),
+            }),
+            editor: Box::new(RouteEditor),
+            clipboard: Box::new(RouteClipboard),
+            renderers: None,
+        };
+        let mut controller = Controller::new(
+            root::Resolved {
+                root: root.clone(),
+                is_git_repo: false,
+                repo_root: None,
+                is_worktree: false,
+                base_branch: None,
+            },
+            Baseline::Head,
+            components,
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !controller
+            .view_state()
+            .active
+            .content
+            .lines
+            .first()
+            .is_some_and(|l| l.to_string().contains("LINE-000"))
+        {
+            assert!(Instant::now() < deadline, "render timed out");
+            let _ = controller.poll();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
+        let t0 = Instant::now();
+        let mut state = EventLoopState::new(t0);
+
+        // Initial paint populates geometry so content-pane wheel events hit-test into Content.
+        // Simulate a slow initial paint (80 ms > WHEEL_COALESCE_MAX_GAP): `last_draw` must be
+        // stamped AFTER the draw finishes so the queued wheel burst right after still coalesces.
+        let queue = std::cell::RefCell::new(VecDeque::new());
+        let mut init_calls = 0usize;
+        assert!(
+            !run_event_loop_step(
+                &mut terminal,
+                &mut controller,
+                &mut state,
+                || {
+                    init_calls += 1;
+                    if init_calls == 1 {
+                        t0
+                    } else {
+                        t0 + Duration::from_millis(80)
+                    }
+                },
+                |_| Ok(!queue.borrow().is_empty()),
+                || Ok(queue.borrow_mut().pop_front().unwrap()),
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            state.last_draw,
+            t0 + Duration::from_millis(80),
+            "last_draw must record post-draw completion time, not pre-draw time"
+        );
+        let draws_after_init = terminal.get_frame().count();
+        assert_eq!(controller.content_scroll(), 0);
+
+        // Queue 5 wheel-downs followed immediately by `q` (quit) inside the 50ms coalesce gap
+        // following the slow draw.
+        let wheel_down = Event::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 60,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        });
+        for _ in 0..5 {
+            queue.borrow_mut().push_back(wheel_down.clone());
+        }
+        queue.borrow_mut().push_back(Event::Key(KeyEvent::new(
+            KeyCode::Char('q'),
+            KeyModifiers::NONE,
+        )));
+
+        let mut now = t0 + Duration::from_millis(85);
+        let mut quit_seen = false;
+        let mut draws_before_quit = 0;
+        for _ in 0..10 {
+            let step_now = now;
+            let quit = run_event_loop_step(
+                &mut terminal,
+                &mut controller,
+                &mut state,
+                || step_now,
+                |_| Ok(!queue.borrow().is_empty()),
+                || Ok(queue.borrow_mut().pop_front().unwrap()),
+            )
+            .unwrap();
+            now += Duration::from_millis(1);
+            if quit {
+                quit_seen = true;
+                draws_before_quit = terminal.get_frame().count() - draws_after_init;
+                break;
+            }
+        }
+        assert!(
+            quit_seen,
+            "queued non-wheel key behind a wheel burst must not be dropped"
+        );
+        assert!(
+            controller.content_scroll() >= 15,
+            "all 5 wheel notches applied (scroll={})",
+            controller.content_scroll()
+        );
+        assert_eq!(
+            draws_before_quit, 1,
+            "5 queued wheel events within the gap collapse into one draw flushed before `q`"
         );
         std::fs::remove_dir_all(root).unwrap();
     }

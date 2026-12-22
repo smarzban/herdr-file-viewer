@@ -82,7 +82,7 @@ impl Controller {
     pub fn scroll_to_line(&mut self, line_1based: usize) {
         let source_lines = self.active_lines().len();
         let line = line_1based.max(1).min(source_lines.max(1));
-        let offset = if self.effective_wrap() {
+        let offset = if self.active_wrap() {
             self.wrapped_rows_before(line - 1)
         } else {
             line - 1

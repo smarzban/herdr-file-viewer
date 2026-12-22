@@ -71,7 +71,7 @@ use std::io;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Weak, mpsc};
 use std::time::{Duration, Instant};
 
 /// Count the rows a preview's displayed lines occupy at its measured viewport width.
@@ -132,6 +132,15 @@ fn line_at_row(
     lines.len().max(1)
 }
 
+fn max_line_width(lines: &[Line<'_>]) -> u16 {
+    lines
+        .iter()
+        .map(Line::width)
+        .max()
+        .unwrap_or(0)
+        .min(u16::MAX as usize) as u16
+}
+
 /// Clamp an interaction's viewport offsets to the supplied displayed lines.
 fn clamp_offsets(
     interaction: &mut PreviewInteractionState,
@@ -146,13 +155,7 @@ fn clamp_offsets(
     let horizontal_max = if wrap {
         0
     } else {
-        (lines
-            .iter()
-            .map(Line::width)
-            .max()
-            .unwrap_or(0)
-            .min(u16::MAX as usize) as u16)
-            .saturating_sub(interaction.viewport_width)
+        max_line_width(lines).saturating_sub(interaction.viewport_width)
     };
     interaction.horizontal_scroll = interaction.horizontal_scroll.min(horizontal_max);
 }
@@ -778,6 +781,72 @@ impl Modal {
     }
 }
 
+#[derive(Clone)]
+struct VerticalExtentKey {
+    /// Held as a `Weak` so replaced documents free their lines while still keeping the `ArcInner`
+    /// address reserved (preventing ABA reuse). `wrap` is carried explicitly because `w` updates
+    /// wrapping on the same `Arc` until any reflow lands.
+    content: Weak<Text<'static>>,
+    width: u16,
+    height: u16,
+    overlay: usize,
+    wrap: bool,
+}
+
+impl PartialEq for VerticalExtentKey {
+    fn eq(&self, other: &Self) -> bool {
+        Weak::ptr_eq(&self.content, &other.content)
+            && self.width == other.width
+            && self.height == other.height
+            && self.overlay == other.overlay
+            && self.wrap == other.wrap
+    }
+}
+
+impl Eq for VerticalExtentKey {}
+
+struct VerticalExtent {
+    key: VerticalExtentKey,
+    max: u16,
+}
+
+#[derive(Clone)]
+struct PinnedExtentKey {
+    content: Weak<Text<'static>>,
+    width: u16,
+    height: u16,
+    wrap: bool,
+}
+
+impl PartialEq for PinnedExtentKey {
+    fn eq(&self, other: &Self) -> bool {
+        Weak::ptr_eq(&self.content, &other.content)
+            && self.width == other.width
+            && self.height == other.height
+            && self.wrap == other.wrap
+    }
+}
+
+impl Eq for PinnedExtentKey {}
+
+struct PinnedExtent {
+    key: PinnedExtentKey,
+    max: u16,
+}
+
+struct HorizontalExtent {
+    content: Weak<Text<'static>>,
+    max_width: u16,
+}
+
+fn scroll_effects(moved: bool) -> Effects {
+    if moved {
+        Effects::redraw()
+    } else {
+        Effects::noop()
+    }
+}
+
 /// The interaction orchestrator and the ephemeral session state.
 pub struct Controller {
     root: PathBuf,
@@ -819,6 +888,12 @@ pub struct Controller {
     /// Mutable viewport, search, and displayed-text selection state for the active preview.
     /// A pinned snapshot owns a distinct clone of this value.
     active_interaction: PreviewInteractionState,
+    content_v_extent: Option<VerticalExtent>,
+    pinned_v_extent: Option<PinnedExtent>,
+    content_h_extent: Option<HorizontalExtent>,
+    pinned_h_extent: Option<HorizontalExtent>,
+    /// How many times a wheel/key scroll missed an extent memo and re-walked the document.
+    extent_recomputes: usize,
     /// The one optional frozen document and independently evolving interaction state.
     pinned_snapshot: Option<PinnedSnapshot>,
     /// The pinned preview's share of the preview area, preserved across removal/recreation.
@@ -1116,6 +1191,11 @@ impl Controller {
             focus: Focus::Tree,
             prompt_target: PreviewTarget::Active,
             active_interaction: PreviewInteractionState::default(),
+            content_v_extent: None,
+            pinned_v_extent: None,
+            content_h_extent: None,
+            pinned_h_extent: None,
+            extent_recomputes: 0,
             pinned_snapshot: None,
             preview_split_pct: 50,
             wheel_step: crate::config::DEFAULT_SCROLL_LINES as isize,
@@ -1406,6 +1486,8 @@ impl Controller {
         // The old root's rendered content is invalid under the new root. The dispatch below
         // installs a typed loading state until the new root's first document lands.
         self.active_display = ActiveDisplay::EmptyTree(Arc::new(Text::raw("")));
+        self.content_v_extent = None;
+        self.content_h_extent = None;
         let cleared_annotations = self.annotations.clear();
         self.action_notice = (cleared_annotations > 0).then(|| {
             format!(
@@ -1940,9 +2022,22 @@ impl Controller {
         let width_changed = width != self.active_interaction.viewport_width;
         self.active_interaction.viewport_width = width;
         self.active_interaction.viewport_height = height;
-        // A smaller viewport shrinks the max offset, so an existing scroll could now point past
-        // the end, leaving blank space; re-clamp both axes to the new geometry.
+        // A changed viewport can shrink the max offset (e.g. a taller pane or a vanished notice),
+        // so an existing scroll could now point past the end, leaving blank space; re-clamp both
+        // axes to the new geometry and ask for another paint if either offset moved (since this
+        // frame already painted at the pre-clamp offset).
+        let before = (
+            self.active_interaction.vertical_scroll,
+            self.active_interaction.horizontal_scroll,
+        );
         self.clamp_active_interaction();
+        if (
+            self.active_interaction.vertical_scroll,
+            self.active_interaction.horizontal_scroll,
+        ) != before
+        {
+            need_redraw = true;
+        }
         // A width-sensitive delegate (glow fit-to-pane markdown, or a non-`Raw` delta diff mode)
         // must reflow to the new width, preserving scroll and search (unlike a selection-change
         // render); `rerender_after_resize` gates per-mode whether that applies. A height-only
@@ -1954,11 +2049,12 @@ impl Controller {
     }
 
     /// Forward the Presenter's preview viewport feedback to `set_content_viewport` (active pane)
-    /// and `set_pinned_viewport` (pin).
+    /// and `set_pinned_viewport` (pin). Returns `true` when either pane needs an immediate
+    /// repaint (deferred launch-open zoom, post-draw scroll clamp, or hidden-pin focus hand-off).
     pub fn set_preview_viewports(&mut self, viewports: PreviewViewports) -> bool {
-        let redraw = self.set_content_viewport(viewports.active.0, viewports.active.1);
-        self.set_pinned_viewport(viewports.pinned);
-        redraw
+        let active_redraw = self.set_content_viewport(viewports.active.0, viewports.active.1);
+        let pinned_redraw = self.set_pinned_viewport(viewports.pinned);
+        active_redraw || pinned_redraw
     }
 
     /// Receive the hit-test geometry the Presenter drew this frame (fed back from the draw
@@ -2017,6 +2113,16 @@ impl Controller {
         &mut self.active_interaction
     }
 
+    /// How many times a vertical scroll recomputed the active or pinned preview's largest offset
+    /// instead of reusing the memo keyed on its document, viewport, wrap and overlay.
+    ///
+    /// A test seam like [`crate::tree::TreeModel::walk_counts`]: take it before and after a burst of
+    /// scrolls and assert the delta, so "the memo avoids re-walking wrapped rows" is proved by a
+    /// count rather than a stopwatch. Monotonic.
+    pub fn extent_recomputes(&self) -> usize {
+        self.extent_recomputes
+    }
+
     /// The most recently dispatched render's sequence number.
     ///
     /// A read-only observability seam for tests: both [`dispatch_render`](Self::dispatch_render)
@@ -2039,9 +2145,10 @@ impl Controller {
         // for the wrap decision — `visible_nodes()` is the hot, per-frame path.
         let nodes = self.tree.visible_nodes();
         let selected = self.tree.cursor_in(&nodes);
-        // Active wrapping responds immediately to the live `w` preference while a width-sensitive
-        // reflow is pending; the settled document captures the same value when that render lands.
-        let wrap = self.wrap_for(nodes.get(selected));
+        // Active wrapping follows the settled display's captured presentation (so layout and
+        // scrolling stay in lockstep without re-walking the filesystem on every scroll), and falls
+        // back to the selected node while a render is still in flight or no file is loaded.
+        let wrap = self.active_wrap_with(nodes.get(selected));
         // The wrapped-aware content row total, so the content vertical scrollbar sizes/positions
         // against the SAME extent the scroll clamp uses (raw `lines.len()` undercounts under wrap,
         // mis-sizing the thumb / hiding the bar). Computed with the wrap we already have — no extra
@@ -2250,6 +2357,32 @@ impl Controller {
         Some(line)
     }
 
+    /// Whether the currently displayed active preview wraps.
+    ///
+    /// For a settled document or directory display, this reads the applied presentation directly
+    /// (O(1), no filesystem walk) so the view state, scroll clamp, extent memo, and line-select
+    /// math always agree even if files change on disk before a refresh. While loading or empty it
+    /// falls back to the selected node's mode.
+    pub(super) fn active_wrap(&self) -> bool {
+        match &self.active_display {
+            ActiveDisplay::Document(doc) => self.wrap_override.unwrap_or(doc.presentation().wrap()),
+            ActiveDisplay::Directory { presentation, .. } => {
+                self.wrap_override.unwrap_or(presentation.wrap())
+            }
+            ActiveDisplay::Loading { .. } | ActiveDisplay::EmptyTree(_) => self.effective_wrap(),
+        }
+    }
+
+    fn active_wrap_with(&self, node: Option<&Node>) -> bool {
+        match &self.active_display {
+            ActiveDisplay::Document(doc) => self.wrap_override.unwrap_or(doc.presentation().wrap()),
+            ActiveDisplay::Directory { presentation, .. } => {
+                self.wrap_override.unwrap_or(presentation.wrap())
+            }
+            ActiveDisplay::Loading { .. } | ActiveDisplay::EmptyTree(_) => self.wrap_for(node),
+        }
+    }
+
     /// Whether the content pane wraps for `node`: the `w` override when set (`Some(true)` forces
     /// wrap on, `Some(false)` forces it off), else the per-mode default — prose (rendered markdown /
     /// plain text) wraps; diffs and code stay unwrapped so their columns align. Takes the node so
@@ -2286,8 +2419,18 @@ impl Controller {
     /// Apply one intent, returning the effects the run loop should act on.
     pub fn handle(&mut self, intent: Intent) -> Effects {
         // The action notice is transient: clear it at the top of each intent so a stale
-        // failure message does not linger past the next action.
-        self.action_notice = None;
+        // failure message does not linger past the next action. Clearing a visible notice is
+        // itself a screen change, so an intent that otherwise changes nothing (a scroll key at
+        // an edge) still repaints to erase it.
+        let had_notice = self.action_notice.take().is_some();
+        let mut effects = self.handle_intent(intent);
+        if had_notice {
+            effects.redraw = true;
+        }
+        effects
+    }
+
+    fn handle_intent(&mut self, intent: Intent) -> Effects {
         // While the picker is open, Nav/Activate/Close drive the picker, not the tree;
         // every other intent is inert (a modal selection). (AC-5) Every other open modal,
         // including discard confirm, owns its keys outside `handle`, so a leaked intent is inert.
@@ -2400,14 +2543,8 @@ impl Controller {
     /// adding a separate scroll intent.
     fn navigate(&mut self, delta: isize) -> Effects {
         match self.focus {
-            Focus::Content => {
-                self.scroll_content(delta);
-                Effects::redraw()
-            }
-            Focus::Pinned => {
-                self.scroll_pinned(delta);
-                Effects::redraw()
-            }
+            Focus::Content => scroll_effects(self.scroll_content(delta)),
+            Focus::Pinned => scroll_effects(self.scroll_pinned(delta)),
             Focus::Tree => {
                 self.tree.move_cursor(delta);
                 self.dispatch_render(); // new selection → re-render (and reset the scroll)
@@ -2480,26 +2617,110 @@ impl Controller {
         self.show_ignored = self.tree.show_ignored();
     }
 
-    /// Scroll the content pane by `delta` lines, clamped to `[0, max]` so it can never run
-    /// above the first line or past the last screenful.
-    fn scroll_content(&mut self, delta: isize) {
-        let max = self.max_content_scroll() as isize;
-        let next = (self.active_interaction.vertical_scroll as isize + delta).clamp(0, max);
-        self.active_interaction.vertical_scroll = next as u16;
+    /// Scroll the content pane by `delta` rows, clamped to `[0, max]`.
+    fn scroll_content(&mut self, delta: isize) -> bool {
+        let before = self.active_interaction.vertical_scroll;
+        self.scroll_vertical(
+            delta,
+            before,
+            |this| this.content_v_max(),
+            |this, next| this.active_interaction.vertical_scroll = next,
+        )
+    }
+
+    fn scroll_pinned(&mut self, delta: isize) -> bool {
+        if self.pinned_snapshot.is_none() {
+            return false;
+        }
+        let before = self
+            .pinned_interaction()
+            .map(|state| state.vertical_scroll)
+            .unwrap_or(0);
+        self.scroll_vertical(
+            delta,
+            before,
+            |this| this.pinned_v_max(),
+            |this, next| {
+                if let Some(interaction) = this.pinned_interaction_mut() {
+                    interaction.vertical_scroll = next;
+                }
+            },
+        )
+    }
+
+    fn scroll_vertical(
+        &mut self,
+        delta: isize,
+        before: u16,
+        max_of: impl FnOnce(&mut Self) -> u16,
+        set: impl FnOnce(&mut Self, u16),
+    ) -> bool {
+        if delta == 0 || (delta < 0 && before == 0) {
+            return false;
+        }
+        let max = max_of(self);
+        let next = (before as isize + delta).clamp(0, max as isize) as u16;
+        if next == before {
+            return false;
+        }
+        set(self, next);
+        true
+    }
+
+    fn content_v_max(&mut self) -> u16 {
+        let key = self.content_extent_key();
+        if let Some(hit) = &self.content_v_extent
+            && hit.key == key
+        {
+            return hit.max;
+        }
+        self.extent_recomputes += 1;
+        let max = self
+            .rendered_line_count_for(key.wrap)
+            .saturating_sub(self.active_interaction.viewport_height);
+        self.content_v_extent = Some(VerticalExtent { key, max });
+        max
+    }
+
+    fn content_extent_key(&self) -> VerticalExtentKey {
+        VerticalExtentKey {
+            content: Arc::downgrade(&self.active_display.shared_content()),
+            width: self.active_interaction.viewport_width,
+            height: self.active_interaction.viewport_height,
+            overlay: self.content_overlay_glyph_cols(),
+            wrap: self.active_wrap(),
+        }
+    }
+
+    fn pinned_v_max(&mut self) -> u16 {
+        let Some(key) = self.pinned_extent_key() else {
+            return 0;
+        };
+        if let Some(hit) = &self.pinned_v_extent
+            && hit.key == key
+        {
+            return hit.max;
+        }
+        self.extent_recomputes += 1;
+        let max = self.max_pinned_scroll();
+        self.pinned_v_extent = Some(PinnedExtent { key, max });
+        max
+    }
+
+    fn pinned_extent_key(&self) -> Option<PinnedExtentKey> {
+        let document = self.pinned_document()?;
+        let interaction = self.pinned_interaction()?;
+        Some(PinnedExtentKey {
+            content: Arc::downgrade(&document.shared_content()),
+            width: interaction.viewport_width,
+            height: interaction.viewport_height,
+            wrap: document.presentation().wrap(),
+        })
     }
 
     fn pinned_viewport_height(&self) -> u16 {
         self.pinned_interaction()
             .map_or(0, |state| state.viewport_height)
-    }
-
-    fn scroll_pinned(&mut self, delta: isize) {
-        let max = self.max_pinned_scroll();
-        let Some(interaction) = self.pinned_interaction_mut() else {
-            return;
-        };
-        interaction.vertical_scroll =
-            (interaction.vertical_scroll as isize + delta).clamp(0, max as isize) as u16;
     }
 
     /// The frozen preview's largest valid vertical offset, computed only from its own immutable
@@ -2546,7 +2767,7 @@ impl Controller {
 
     /// Clamp the active interaction's two viewport offsets against the currently displayed lines.
     fn clamp_active_interaction(&mut self) {
-        let wrap = self.effective_wrap();
+        let wrap = self.active_wrap();
         let overlay_columns = self.content_overlay_glyph_cols();
         let lines = &self.active_display.content().lines;
         clamp_offsets(&mut self.active_interaction, lines, wrap, overlay_columns);
@@ -2562,7 +2783,7 @@ impl Controller {
     /// make it undershoot. Off the per-frame path: only scroll / resize / wrap-toggle keypaths
     /// reach it (`set_content_viewport` early-returns on an unchanged size).
     fn rendered_line_count(&self) -> u16 {
-        self.rendered_line_count_for(self.effective_wrap())
+        self.rendered_line_count_for(self.active_wrap())
     }
 
     /// Like [`rendered_line_count`] but takes the wrap flag, so a caller that already knows it
@@ -2599,7 +2820,7 @@ impl Controller {
     /// keep-marker-visible math agrees with the actual layout under wrap (the copy-line-reference
     /// wrap fix). Shared by the line-select handlers in the `lineselect`/`mouse` submodules.
     fn content_row_of_line(&self, line: usize) -> usize {
-        if self.effective_wrap() {
+        if self.active_wrap() {
             self.wrapped_rows_before(line.saturating_sub(1))
         } else {
             line.saturating_sub(1)
@@ -2618,30 +2839,98 @@ impl Controller {
             &self.active_interaction,
             self.active_lines(),
             row,
-            self.effective_wrap(),
+            self.active_wrap(),
             self.content_overlay_glyph_cols(),
         )
     }
 
     /// Scroll the content pane horizontally by `delta` columns, clamped to `[0, max]`.
     fn scroll_content_h(&mut self, delta: i32) -> Effects {
-        let max = self.max_content_hscroll() as i32;
-        let next = (self.active_interaction.horizontal_scroll as i32 + delta).clamp(0, max);
-        self.active_interaction.horizontal_scroll = next as u16;
-        Effects::redraw()
+        let before = self.active_interaction.horizontal_scroll;
+        let wrap = self.active_wrap();
+        scroll_effects(self.scroll_horizontal(
+            delta,
+            before,
+            wrap,
+            |this| this.content_h_max(),
+            |this, next| this.active_interaction.horizontal_scroll = next,
+        ))
     }
 
     fn scroll_pinned_h(&mut self, delta: i32) -> Effects {
-        if self.pinned_snapshot.is_none() {
-            return Effects::noop();
-        }
-        let max = self.max_pinned_hscroll() as i32;
-        let Some(interaction) = self.pinned_interaction_mut() else {
+        let Some(pin) = self.pinned_snapshot.as_ref() else {
             return Effects::noop();
         };
-        interaction.horizontal_scroll =
-            (interaction.horizontal_scroll as i32 + delta).clamp(0, max) as u16;
-        Effects::redraw()
+        let before = pin.interaction.horizontal_scroll;
+        let wrap = pin.document.presentation().wrap();
+        scroll_effects(self.scroll_horizontal(
+            delta,
+            before,
+            wrap,
+            |this| this.pinned_h_max(),
+            |this, next| {
+                if let Some(interaction) = this.pinned_interaction_mut() {
+                    interaction.horizontal_scroll = next;
+                }
+            },
+        ))
+    }
+
+    fn scroll_horizontal(
+        &mut self,
+        delta: i32,
+        before: u16,
+        wrap: bool,
+        max_of: impl FnOnce(&mut Self) -> u16,
+        set: impl FnOnce(&mut Self, u16),
+    ) -> bool {
+        if delta == 0 || (delta < 0 && before == 0) || (wrap && before == 0) {
+            return false;
+        }
+        let max = if wrap { 0 } else { max_of(self) } as i32;
+        let next = (before as i32 + delta).clamp(0, max) as u16;
+        if next == before {
+            return false;
+        }
+        set(self, next);
+        true
+    }
+
+    fn content_h_max(&mut self) -> u16 {
+        let content = Arc::downgrade(&self.active_display.shared_content());
+        let width = if let Some(hit) = &self.content_h_extent
+            && Weak::ptr_eq(&hit.content, &content)
+        {
+            hit.max_width
+        } else {
+            self.extent_recomputes += 1;
+            let max_width = max_line_width(self.active_lines());
+            self.content_h_extent = Some(HorizontalExtent { content, max_width });
+            max_width
+        };
+        width.saturating_sub(self.active_interaction.viewport_width)
+    }
+
+    fn pinned_h_max(&mut self) -> u16 {
+        let Some(pin) = self.pinned_snapshot.as_ref() else {
+            return 0;
+        };
+        let viewport_width = pin.interaction.viewport_width;
+        let content = Arc::downgrade(&pin.document.shared_content());
+        let cached = self
+            .pinned_h_extent
+            .as_ref()
+            .filter(|hit| Weak::ptr_eq(&hit.content, &content))
+            .map(|hit| hit.max_width);
+        let width = if let Some(width) = cached {
+            width
+        } else {
+            let max_width = max_line_width(&pin.document.content().lines);
+            self.extent_recomputes += 1;
+            self.pinned_h_extent = Some(HorizontalExtent { content, max_width });
+            max_width
+        };
+        width.saturating_sub(viewport_width)
     }
 
     /// The frozen preview's largest valid horizontal offset. Wrapping and viewport width belong
@@ -2653,29 +2942,22 @@ impl Controller {
         let Some(interaction) = self.pinned_interaction() else {
             return 0;
         };
-        let mut clamped = interaction.clone();
-        clamped.horizontal_scroll = u16::MAX;
-        clamp_offsets(
-            &mut clamped,
-            &document.content().lines,
-            document.presentation().wrap(),
-            0,
-        );
-        clamped.horizontal_scroll
+        if document.presentation().wrap() {
+            0
+        } else {
+            max_line_width(&document.content().lines).saturating_sub(interaction.viewport_width)
+        }
     }
 
     /// The largest valid horizontal offset: the widest content line minus the viewport width.
     /// Zero while wrapping (no line overflows the pane, so there is nothing to scroll past).
     fn max_content_hscroll(&self) -> u16 {
-        let mut clamped = self.active_interaction.clone();
-        clamped.horizontal_scroll = u16::MAX;
-        clamp_offsets(
-            &mut clamped,
-            self.active_lines(),
-            self.effective_wrap(),
-            self.content_overlay_glyph_cols(),
-        );
-        clamped.horizontal_scroll
+        if self.active_wrap() {
+            0
+        } else {
+            max_line_width(self.active_lines())
+                .saturating_sub(self.active_interaction.viewport_width)
+        }
     }
 
     /// Right (→/l): expand the selected directory when the tree is focused, or scroll the
@@ -3370,7 +3652,7 @@ impl Controller {
     /// natural width for horizontal scroll), so the content itself is re-rendered — preserving
     /// scroll and search, like a resize reflow. The scroll clamp recomputes from the new layout.
     fn toggle_wrap(&mut self) -> Effects {
-        let wrap = !self.effective_wrap();
+        let wrap = !self.active_wrap();
         self.wrap_override = Some(wrap);
         if let Some(current) = self.active_display.document() {
             let presentation = PreviewPresentation::new(
@@ -3780,11 +4062,18 @@ impl Controller {
                 // reflow (its seq won't match a stale value anyway, but keep the flag tight).
                 let is_reflow = self.reflow_seq == Some(seq);
                 self.reflow_seq = None;
+                // Re-apply the live session wrap override if the user pressed `w` while this
+                // render (e.g. a code/diff load or diff resize reflow) was still in flight.
+                let presentation = PreviewPresentation::new(
+                    job.presentation.view_mode(),
+                    self.wrap_override.unwrap_or(job.presentation.wrap()),
+                    job.presentation.pad_left(),
+                );
                 let display = if job.directory_diff {
                     ActiveDisplay::Directory {
                         content: Arc::new(result.content),
                         notices: result.notices,
-                        presentation: job.presentation,
+                        presentation,
                     }
                 } else {
                     let root_relative_path = job.rel.clone().unwrap_or_else(|| {
@@ -3797,7 +4086,7 @@ impl Controller {
                         result.content,
                         result.notices,
                         result.source,
-                        job.presentation,
+                        presentation,
                         PreviewOrigin::new(job.root, job.branch, job.path, root_relative_path),
                     ))
                 };
