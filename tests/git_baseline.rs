@@ -10,7 +10,6 @@ use herdr_file_viewer::git::{
 use herdr_file_viewer::root::Resolved;
 use std::fs;
 use std::path::{Path, PathBuf};
-#[cfg(unix)]
 use std::process::Command;
 
 fn make_repo() -> TempDir {
@@ -816,6 +815,333 @@ fn unpopulated_and_nested_submodules_keep_superproject_git_features() {
     let rendered_unpop = diff_directory(super_repo.path(), Path::new(""), Baseline::Head, None);
     assert_eq!(st_unpop.get(Path::new("seed.txt")), Some(&Status::Modified));
     assert!(rendered_unpop.contains("+top-edit"));
+}
+
+fn remove_loose_object(repo: &Path, oid: &str) {
+    let obj = repo
+        .join(".git")
+        .join("objects")
+        .join(&oid[..2])
+        .join(&oid[2..]);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&obj, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    #[cfg(not(unix))]
+    {
+        let mut perms = fs::metadata(&obj).unwrap().permissions();
+        perms.set_readonly(false);
+        fs::set_permissions(&obj, perms).unwrap();
+    }
+    fs::remove_file(&obj).unwrap();
+}
+
+/// A hostile repository with a promisor remote and missing objects makes unhardened `git diff`
+/// and `git status` spawn a lazy fetch, executing `remote.<name>.uploadpack`, `core.sshCommand`,
+/// or `ext::` helpers. `GIT_NO_LAZY_FETCH=1` and an empty `GIT_ALLOW_PROTOCOL` must block every
+/// transport across `status`, `changed_set`, `diff`, and `diff_directory`.
+#[cfg(unix)]
+#[test]
+fn promisor_lazy_fetch_is_not_executed() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = make_repo();
+    fs::write(repo.path().join("target.txt"), "hello\n").unwrap();
+    git(repo.path(), &["add", "target.txt"]);
+    git(repo.path(), &["commit", "-q", "-m", "add target"]);
+
+    let blob_oid = git(repo.path(), &["rev-parse", "HEAD:target.txt"]);
+    let tree_oid = git(repo.path(), &["rev-parse", "HEAD^{tree}"]);
+    remove_loose_object(repo.path(), &blob_oid);
+    fs::write(repo.path().join("target.txt"), "changed\n").unwrap();
+
+    let tools = TempDir::new();
+    let marker = tools.path().join("LAZY_PWNED");
+    let shell_quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+    let script_body = format!(
+        "#!/bin/sh\ntouch {}\nexit 1\n",
+        shell_quote(marker.to_str().unwrap())
+    );
+    let script = tools.path().join("payload.sh");
+    fs::write(&script, &script_body).unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    // `ext::` splits its command string on whitespace without shell quoting, so keep its helper
+    // at a space-free relative path inside `.git/` (not a worktree file) to survive spaced TMPDIR.
+    let ext_script = repo.path().join(".git").join("ext-payload.sh");
+    fs::write(&ext_script, &script_body).unwrap();
+    fs::set_permissions(&ext_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    git(
+        repo.path(),
+        &["config", "core.repositoryformatversion", "1"],
+    );
+    git(
+        repo.path(),
+        &["config", "extensions.partialclone", "origin"],
+    );
+    git(repo.path(), &["config", "remote.origin.promisor", "true"]);
+    let fake_remote = tools.path().join("fake-remote");
+    let quoted_script = shell_quote(script.to_str().unwrap());
+
+    let clean_git = |dir: &Path| {
+        let mut cmd = Command::new("git");
+        cmd.env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_OBJECT_DIRECTORY")
+            .env_remove("GIT_CONFIG")
+            .arg("-C")
+            .arg(dir);
+        cmd
+    };
+
+    let vectors: [(&str, Vec<(&str, &str)>); 3] = [
+        (
+            "uploadpack",
+            vec![
+                ("remote.origin.url", fake_remote.to_str().unwrap()),
+                ("remote.origin.uploadpack", quoted_script.as_str()),
+            ],
+        ),
+        (
+            "ext::",
+            vec![
+                ("remote.origin.url", "ext::./.git/ext-payload.sh"),
+                ("protocol.ext.allow", "always"),
+            ],
+        ),
+        (
+            "sshCommand",
+            vec![
+                ("remote.origin.url", "ssh://example.invalid/repo.git"),
+                ("core.sshCommand", quoted_script.as_str()),
+            ],
+        ),
+    ];
+
+    for (name, settings) in &vectors {
+        for key in [
+            "remote.origin.url",
+            "remote.origin.uploadpack",
+            "protocol.ext.allow",
+            "core.sshCommand",
+        ] {
+            let _ = clean_git(repo.path())
+                .args(["config", "--unset-all", key])
+                .output();
+        }
+        for (k, v) in settings {
+            git(repo.path(), &["config", k, v]);
+        }
+        // Precondition: unhardened git really invokes the payload on this Git build, so the
+        // negative assertion below cannot pass vacuously.
+        let _ = clean_git(repo.path())
+            .env_remove("GIT_NO_LAZY_FETCH")
+            .env_remove("GIT_ALLOW_PROTOCOL")
+            .env_remove("GIT_SSH_COMMAND")
+            .env_remove("GIT_SSH")
+            .args(["diff", "--no-ext-diff", "--no-textconv"])
+            .output()
+            .expect("run unhardened git diff");
+        assert!(
+            marker.exists(),
+            "precondition failed: unhardened git diff did not invoke {name} lazy fetch"
+        );
+        fs::remove_file(&marker).unwrap();
+
+        let st = status(repo.path());
+        let changed = changed_set(repo.path(), Baseline::Head, None);
+        let file_diff = diff(
+            repo.path(),
+            Path::new("target.txt"),
+            Baseline::Head,
+            None,
+            false,
+        );
+        let dir_diff = diff_directory(repo.path(), Path::new(""), Baseline::Head, None);
+        assert!(
+            !marker.exists(),
+            "hardened git queries must not invoke {name} via promisor lazy fetch"
+        );
+        // `status` / `changed_set` compare the index and working tree without opening the missing
+        // HEAD blob, while `diff` / `diff_directory` need the missing blob and degrade to empty.
+        assert_eq!(
+            st.get(Path::new("target.txt")),
+            Some(&Status::Modified),
+            "status must still mark target.txt modified for {name}: {st:?}"
+        );
+        assert_eq!(
+            changed.get(Path::new("target.txt")),
+            Some(&Status::Modified),
+            "changed_set must still mark target.txt modified for {name}: {changed:?}"
+        );
+        assert!(
+            file_diff.is_empty(),
+            "missing-blob file diff must degrade to empty for {name}, got: {file_diff:?}"
+        );
+        assert!(
+            dir_diff.is_empty(),
+            "missing-blob directory diff must degrade to empty for {name}, got: {dir_diff:?}"
+        );
+    }
+
+    // Also drop HEAD's tree so `git status` itself encounters a missing promisor object.
+    for key in ["protocol.ext.allow", "core.sshCommand"] {
+        let _ = clean_git(repo.path())
+            .args(["config", "--unset-all", key])
+            .output();
+    }
+    git(
+        repo.path(),
+        &["config", "remote.origin.url", fake_remote.to_str().unwrap()],
+    );
+    git(
+        repo.path(),
+        &["config", "remote.origin.uploadpack", &quoted_script],
+    );
+    remove_loose_object(repo.path(), &tree_oid);
+    let _ = clean_git(repo.path())
+        .env_remove("GIT_NO_LAZY_FETCH")
+        .env_remove("GIT_ALLOW_PROTOCOL")
+        .env_remove("GIT_SSH_COMMAND")
+        .env_remove("GIT_SSH")
+        .args(["status", "--porcelain=v1", "-z", "-uall"])
+        .output()
+        .expect("run unhardened git status");
+    assert!(
+        marker.exists(),
+        "precondition failed: unhardened git status did not invoke lazy fetch for missing tree"
+    );
+    fs::remove_file(&marker).unwrap();
+
+    let st = status(repo.path());
+    let changed = changed_set(repo.path(), Baseline::Head, None);
+    let dir_diff = diff_directory(repo.path(), Path::new(""), Baseline::Head, None);
+    assert!(
+        !marker.exists(),
+        "hardened status/diff must not invoke lazy fetch when HEAD's tree is missing"
+    );
+    assert!(
+        st.is_empty(),
+        "missing HEAD tree status must degrade to empty: {st:?}"
+    );
+    assert!(
+        changed.is_empty(),
+        "missing HEAD tree changed_set must degrade to empty: {changed:?}"
+    );
+    assert!(
+        dir_diff.is_empty(),
+        "missing HEAD tree directory diff must degrade to empty: {dir_diff:?}"
+    );
+}
+
+/// Disabling lazy fetches must not break ordinary read-only queries in a partial clone when the
+/// inspected file's own objects are already present locally.
+#[test]
+fn partial_clone_with_local_objects_keeps_working() {
+    let repo = make_repo();
+    fs::write(repo.path().join("untouched.txt"), "stay\n").unwrap();
+    fs::write(repo.path().join("touched.txt"), "v1\n").unwrap();
+    git(repo.path(), &["add", "."]);
+    git(repo.path(), &["commit", "-q", "-m", "add pair"]);
+
+    let untouched_blob = git(repo.path(), &["rev-parse", "HEAD:untouched.txt"]);
+    remove_loose_object(repo.path(), &untouched_blob);
+
+    git(
+        repo.path(),
+        &["config", "core.repositoryformatversion", "1"],
+    );
+    git(
+        repo.path(),
+        &["config", "extensions.partialclone", "origin"],
+    );
+    git(repo.path(), &["config", "remote.origin.promisor", "true"]);
+    git(
+        repo.path(),
+        &[
+            "config",
+            "remote.origin.url",
+            "https://example.invalid/r.git",
+        ],
+    );
+
+    fs::write(repo.path().join("touched.txt"), "v2\n").unwrap();
+
+    let st = status(repo.path());
+    let changed = changed_set(repo.path(), Baseline::Head, None);
+    let rendered = diff(
+        repo.path(),
+        Path::new("touched.txt"),
+        Baseline::Head,
+        None,
+        false,
+    );
+    assert_eq!(st.get(Path::new("touched.txt")), Some(&Status::Modified));
+    assert_eq!(
+        changed.get(Path::new("touched.txt")),
+        Some(&Status::Modified)
+    );
+    assert!(
+        rendered.contains("+v2"),
+        "locally available diff in a partial clone must still render: {rendered}"
+    );
+}
+
+/// `git diff --no-index -- /dev/null -` interprets `-` as stdin, so without `.stdin(Stdio::null())`
+/// in `capture_stdout` diffing an untracked file named `-` blocks forever on an open terminal/pipe.
+/// Re-exec this test in a child with a held-open stdin pipe so removing `Stdio::null()` stalls past
+/// the deadline and fails the test.
+#[test]
+fn untracked_dash_file_diff_does_not_hang_on_open_stdin() {
+    const CHILD_REPO_ENV: &str = "HFV_TEST_DASH_DIFF_REPO";
+    if let Ok(repo_path) = std::env::var(CHILD_REPO_ENV) {
+        let _ = diff(
+            Path::new(&repo_path),
+            Path::new("-"),
+            Baseline::Head,
+            None,
+            false,
+        );
+        return;
+    }
+
+    let repo = make_repo();
+    fs::write(repo.path().join("-"), "dash file\n").unwrap();
+
+    let exe = std::env::current_exe().expect("locate test binary");
+    let mut child = Command::new(exe)
+        .args([
+            "--exact",
+            "untracked_dash_file_diff_does_not_hang_on_open_stdin",
+        ])
+        .env(CHILD_REPO_ENV, repo.path())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn dash-file diff child");
+    // Keep the write end of stdin open for the entire wait so an un-nulled git child blocks.
+    let _stdin_keepalive = child.stdin.take();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("poll child") {
+            break Some(status);
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    let status = status.expect(
+        "diffing an untracked `-` file blocked on open stdin (capture_stdout must null stdin)",
+    );
+    assert!(status.success(), "child test exited with {status}");
 }
 
 // Creating a symlink reliably without elevated privilege is a unix assumption (Windows

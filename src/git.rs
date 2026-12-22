@@ -9,8 +9,11 @@
 //! are neutralized, `--no-ext-diff` + `--no-textconv` refuse diff/textconv programs,
 //! `diff.submodule=short` stops Git from spawning a nested diff that would not inherit
 //! those flags, `--ignore-submodules=dirty` keeps status and diff from hashing a
-//! populated submodule's worktree, `core.fsmonitor` and `core.hooksPath` are neutralized, and
-//! `GIT_OPTIONAL_LOCKS=0` keeps status/diff from writing the index (AC-N2). Paths are parsed
+//! populated submodule's worktree, `core.fsmonitor` and `core.hooksPath` are neutralized,
+//! `GIT_NO_LAZY_FETCH=1` + an empty `GIT_ALLOW_PROTOCOL` + `GIT_TERMINAL_PROMPT=0` refuse
+//! promisor lazy fetches, remote transports, and terminal prompts, repo-redirecting env
+//! including `GIT_CONFIG` is scrubbed, and `GIT_OPTIONAL_LOCKS=0` keeps status/diff from
+//! writing the index (AC-N2). Paths are parsed
 //! from NUL-delimited (`-z`) output as raw bytes, so any filename — spaces, control chars,
 //! non-ASCII — maps to the real filesystem path. The host's base-branch hint is threaded
 //! through every Base query so the baseline used to *decide* Base matches the one used to
@@ -466,16 +469,18 @@ fn configured_filter_overrides_within(
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || {
         let mut buf = Vec::new();
-        let _ = stdout
+        let read = stdout
             .take(MAX_FILTER_INVENTORY_BYTES)
-            .read_to_end(&mut buf);
-        let _ = sender.send(buf);
+            .read_to_end(&mut buf)
+            .ok()
+            .map(|_| buf);
+        let _ = sender.send(read);
     });
     // On overrun the child is killed and reaped. Do not parse a partial listing.
     let status = crate::proc::wait_until(&mut child, deadline)?;
     let stdout = receiver
         .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        .ok()?;
+        .ok()??;
     if stdout.len() as u64 >= MAX_FILTER_INVENTORY_BYTES {
         return None;
     }
@@ -521,13 +526,24 @@ fn filter_overrides_from_config(output: &[u8]) -> Option<Vec<OsString>> {
 fn base_git_command(repo_root: &Path) -> Command {
     let mut cmd = Command::new("git");
     cmd.env("GIT_OPTIONAL_LOCKS", "0")
+        // Refuse promisor lazy fetches and every transport protocol: a hostile partial clone with
+        // missing objects must not spawn `uploadpack`, `ssh`, `ext::`, or any remote helper, and
+        // a benign partial clone must not mutate `.git/objects/` via a background fetch (AC-N2).
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", "")
+        .env("GIT_TERMINAL_PROMPT", "0")
         // Drop inherited repo-redirecting env so queries resolve against `-C <repo>`, not
-        // a GIT_DIR/GIT_WORK_TREE the viewer happened to be launched with.
+        // a GIT_DIR/GIT_WORK_TREE the viewer happened to be launched with, and drop `GIT_CONFIG`
+        // so `git config` (the filter inventory) consults the same config sources as
+        // `status`/`diff` instead of being redirected away from `.git/config`. Global/system
+        // overrides (`GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`) apply uniformly across git
+        // subcommands and are intentionally preserved.
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_COMMON_DIR")
         .env_remove("GIT_INDEX_FILE")
         .env_remove("GIT_OBJECT_DIRECTORY")
+        .env_remove("GIT_CONFIG")
         .arg("-C")
         .arg(repo_root)
         .args(["-c", "core.fsmonitor=false"])
@@ -547,12 +563,15 @@ fn base_git_command(repo_root: &Path) -> Command {
 
 /// Build a `git -C <dir> <args>` command hardened for read-only use against an **untrusted**
 /// repository: `GIT_OPTIONAL_LOCKS=0` stops status/diff from writing the index (AC-N2);
-/// `core.fsmonitor` / `core.hooksPath` are neutralized; `diff.submodule=short` keeps a nested
-/// repository from running its own external diff; `status` and `diff` pass
-/// `--ignore-submodules=dirty` so Git does not hash a submodule worktree (a per-submodule
-/// `ignore=none` overrides the config key and does not override that flag); every configured clean/smudge/process
-/// filter is replaced by an empty non-required command; and inherited repo-redirecting env is
-/// dropped. **This is the single source of that hardening** for the Git Service and Root Resolver.
+/// `GIT_NO_LAZY_FETCH=1`, an empty `GIT_ALLOW_PROTOCOL`, and `GIT_TERMINAL_PROMPT=0` block
+/// promisor lazy fetches, remote transports, and interactive prompts; `core.fsmonitor` /
+/// `core.hooksPath` are neutralized; `diff.submodule=short` keeps a nested repository from
+/// running its own external diff; `status` and `diff` pass `--ignore-submodules=dirty` so Git
+/// does not hash a submodule worktree (a per-submodule `ignore=none` overrides the config key
+/// and does not override that flag); every configured clean/smudge/process filter is replaced by
+/// an empty non-required command; and inherited repo-redirecting env (`GIT_DIR`, …,
+/// `GIT_CONFIG`) is dropped. **This is the single source of that hardening** for the Git Service
+/// and Root Resolver.
 ///
 /// `--attr-source` still pins worktree attributes to the empty tree when available. Older git
 /// omits that unsupported flag. Filter overrides also cover attribute sources the flag does not
@@ -609,7 +628,12 @@ fn git_command_with(
 /// shows its notice; this bound is comfortably above that display cap, so it only limits the
 /// transient buffer (and git's work), never what the user sees.
 fn capture_stdout(mut cmd: Command) -> String {
-    let mut child = match cmd.stdout(Stdio::piped()).stderr(Stdio::null()).spawn() {
+    let mut child = match cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    {
         Ok(c) => c,
         Err(_) => return String::new(),
     };
@@ -873,8 +897,9 @@ mod tests {
         );
     }
 
-    /// Shared assertions for the untrusted-repo guards that never depend on git's version.
-    fn assert_version_independent_guards(cmd: &Command) {
+    /// Shared assertions for the base untrusted-repo guards applied to both the filter
+    /// inventory (`base_git_command`) and every viewer query (`git_command_with`).
+    fn assert_base_guards(cmd: &Command) {
         let args: Vec<String> = cmd
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
@@ -895,10 +920,6 @@ mod tests {
             args.contains(&"diff.submodule=short".to_string()),
             "submodule content diffs are not spawned: {args:?}"
         );
-        assert!(
-            args.contains(&"--ignore-submodules=dirty".to_string()),
-            "submodule worktrees are not hashed: {args:?}"
-        );
 
         let envs: Vec<(String, Option<String>)> = cmd
             .get_envs()
@@ -909,23 +930,47 @@ mod tests {
                 )
             })
             .collect();
-        assert!(
-            envs.iter()
-                .any(|(k, v)| k == "GIT_OPTIONAL_LOCKS" && v.as_deref() == Some("0")),
-            "optional locks disabled: {envs:?}"
-        );
+        for (var, expected) in [
+            ("GIT_OPTIONAL_LOCKS", "0"),
+            ("GIT_NO_LAZY_FETCH", "1"),
+            ("GIT_ALLOW_PROTOCOL", ""),
+            ("GIT_TERMINAL_PROMPT", "0"),
+        ] {
+            assert!(
+                envs.iter()
+                    .any(|(k, v)| k == var && v.as_deref() == Some(expected)),
+                "{var}={expected:?} must be set on the child env: {envs:?}"
+            );
+        }
         for var in [
             "GIT_DIR",
             "GIT_WORK_TREE",
             "GIT_COMMON_DIR",
             "GIT_INDEX_FILE",
             "GIT_OBJECT_DIRECTORY",
+            "GIT_CONFIG",
         ] {
             assert!(
                 envs.iter().any(|(k, v)| k == var && v.is_none()),
                 "{var} is scrubbed from the child env: {envs:?}"
             );
         }
+        for preserved in ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"] {
+            assert!(
+                envs.iter().all(|(k, _)| k != preserved),
+                "{preserved} must remain inherited: {envs:?}"
+            );
+        }
+    }
+
+    /// Shared assertions for the untrusted-repo guards that never depend on git's version.
+    fn assert_version_independent_guards(cmd: &Command) {
+        assert_base_guards(cmd);
+        let args = command_args(cmd);
+        assert!(
+            args.contains(&"--ignore-submodules=dirty".to_string()),
+            "submodule worktrees are not hashed: {args:?}"
+        );
     }
 
     fn command_args(cmd: &Command) -> Vec<String> {
@@ -1002,6 +1047,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let init = Command::new("git")
+            .env_remove("GIT_CONFIG")
             .args(["init", "-q"])
             .current_dir(&root)
             .status()
@@ -1011,6 +1057,7 @@ mod tests {
         let made = Command::new("mkfifo").arg(&fifo).status().expect("mkfifo");
         assert!(made.success(), "mkfifo");
         let configured = Command::new("git")
+            .env_remove("GIT_CONFIG")
             .args(["config", "include.path"])
             .arg(&fifo)
             .current_dir(&root)
@@ -1054,6 +1101,14 @@ mod tests {
         .into_iter()
         .map(OsString::from)
         .collect()
+    }
+
+    /// `base_git_command` configures the shared untrusted-repo environment and global options.
+    /// The end-to-end `GIT_CONFIG` → filter-inventory → `status` handoff is proved in
+    /// `tests/git_config_env_compat.rs`.
+    #[test]
+    fn base_git_command_applies_shared_guards() {
+        assert_base_guards(&base_git_command(Path::new("/some/repo")));
     }
 
     /// The shared hardened builder must apply *every* untrusted-repo guard that does not

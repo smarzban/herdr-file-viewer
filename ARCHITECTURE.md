@@ -134,7 +134,9 @@ Four untrusted inputs are handled defensively (see [SECURITY.md](SECURITY.md)):
    invocation is hardened against repo-controlled code execution (no external diff/textconv,
    submodule diffs kept to the short gitlink summary, `--ignore-submodules=dirty` on `status` and
    `diff` so Git does not descend into populated submodule worktrees, neutralized
-   `core.fsmonitor`/`core.hooksPath`, scrubbed repo-redirecting env). This hardening lives in
+   `core.fsmonitor`/`core.hooksPath`, `GIT_NO_LAZY_FETCH=1` + empty `GIT_ALLOW_PROTOCOL` +
+   `GIT_TERMINAL_PROMPT=0` blocking promisor lazy fetches and remote transports, and scrubbed
+   repo-redirecting env including `GIT_CONFIG`). This hardening lives in
    **one** shared builder so it cannot drift between callers. Nor can the repo move the
    viewed root: `root` accepts git's top-level only when it is the directory whose `.git` entry
    resolves to the git dir git discovered, so a foreign `core.worktree` degrades to a plain browser
