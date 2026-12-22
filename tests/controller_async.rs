@@ -6,16 +6,17 @@
 mod common;
 
 use common::TempDir;
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 use herdr_file_viewer::controller::{
     Components, ContentProvider, Controller, DiffRenderMode, EditorHandoff, EditorOutcome,
     GitService, RenderResult, RootProviders,
 };
 use herdr_file_viewer::git::{Baseline, Status};
 use herdr_file_viewer::intent::Intent;
-use herdr_file_viewer::presenter::Focus;
+use herdr_file_viewer::presenter::{Focus, PaneGeometry};
 use herdr_file_viewer::preview::BranchState;
 use herdr_file_viewer::view_policy::ViewMode;
+use ratatui::layout::Rect;
 use ratatui::text::Text;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -1829,4 +1830,101 @@ fn focus_gained_defers_the_reload_while_a_line_select_render_is_in_flight() {
     );
     started_rx.recv().expect("the reload render starts");
     release_tx.send(()).expect("release the reload");
+}
+
+/// The deletion case of the two above: the file the queued entry waits for disappears, so the
+/// focus-gain moves the tree's selection to another file. That must not supersede the held render
+/// either, or the jump (or `L`) is lost along with the document it was asked for.
+#[test]
+fn focus_gained_after_a_deletion_keeps_a_queued_go_to_line_or_line_select() {
+    for line_select in [false, true] {
+        let dir = TempDir::new();
+        let file = dir.path().join("a.md");
+        std::fs::write(&file, "x\n").unwrap();
+        std::fs::write(dir.path().join("b.md"), "x\n").unwrap();
+        let (started_tx, started_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let components = Components {
+            providers: Box::new(move |_resolved| RootProviders {
+                git: Arc::new(NoGit),
+                content: Box::new(GatedLines {
+                    started_tx: started_tx.clone(),
+                    release_rx: Arc::clone(&release_rx),
+                }),
+            }),
+            editor: Box::new(NoEditor),
+            clipboard: Box::new(common::RecordingClipboard::default()),
+            renderers: None,
+        };
+        let mut ctrl = Controller::new(
+            common::resolved(dir.path().to_path_buf(), false),
+            Baseline::Head,
+            components,
+        );
+        let land = |ctrl: &mut Controller| {
+            release_tx.send(()).expect("release");
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !flatten(ctrl.content()).contains("L0") {
+                ctrl.poll();
+                assert!(Instant::now() < deadline, "render never landed");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        started_rx.recv().expect("the launch render starts");
+        land(&mut ctrl);
+
+        if line_select {
+            ctrl.enter_line_select_at_top();
+        } else {
+            ctrl.handle(Intent::OpenGoToLine);
+            ctrl.handle_prompt_key(key(KeyCode::Char('3')));
+            ctrl.handle_prompt_key(key(KeyCode::Enter));
+        }
+        started_rx.recv().expect("the queued render is held open");
+
+        std::fs::remove_file(&file).unwrap();
+        let seq = ctrl.render_seq();
+        ctrl.handle_focus_gained();
+        assert!(ctrl.tree().selected().unwrap().path.ends_with("b.md"));
+        assert_eq!(ctrl.render_seq(), seq, "line_select={line_select}");
+
+        // No modal is open while the entry is queued, so the tree still takes the wheel. A notch
+        // that cannot move must not render either, though the pane is owed one.
+        ctrl.set_pane_geometry(PaneGeometry {
+            area_width: 100,
+            tree_inner: Some(Rect::new(1, 1, 38, 20)),
+            content_inner: Some(Rect::new(41, 1, 58, 20)),
+            ..Default::default()
+        });
+        ctrl.handle_mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 5,
+            row: 2,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(ctrl.focus(), Focus::Tree, "the wheel reached the tree");
+        assert_eq!(ctrl.render_seq(), seq, "the wheel kept the queued entry");
+
+        // Once the entry is used up, nothing holds the preview and the pane follows the tree: when
+        // `L` closes, or in the same poll that applied the jump.
+        if line_select {
+            land(&mut ctrl);
+            assert!(ctrl.line_select_active(), "the queued `L` opened");
+            assert_eq!(ctrl.render_seq(), seq, "and holds the preview itself");
+            ctrl.exit_line_select();
+        } else {
+            assert_eq!(ctrl.pending_goto_line(), Some(3), "the jump is queued");
+            release_tx.send(()).expect("release");
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while ctrl.pending_goto_line().is_some() {
+                ctrl.poll();
+                assert!(Instant::now() < deadline, "the jump never applied");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert_eq!(ctrl.render_seq(), seq + 1, "the pane catches up");
+        started_rx.recv().expect("the catch-up render starts");
+        release_tx.send(()).expect("release the catch-up");
+    }
 }

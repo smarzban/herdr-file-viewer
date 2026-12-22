@@ -7,31 +7,38 @@ use super::*;
 impl Controller {
     /// The pane regained focus (the run loop forwards herdr's focus events): re-read the world so
     /// external changes show. Still queries no git without a repo (AC-26), but it is no longer a
-    /// bare no-op there: `refresh_git_state` also drops the tree's cached fold shapes, and a
-    /// directory outside a repo gains and loses files just the same. Returning early here left a
-    /// compacted non-git tree stale until the user hit `r`.
+    /// bare no-op there: `refresh_git_state` also drops the tree's cached directory listings and
+    /// fold shapes, and a directory outside a repo gains and loses files just the same.
     ///
     /// The content pane follows the same "focus is the refresh point" rule (#180):
-    /// - In **changed-only** mode the refresh re-filters the visible list, which can move the
-    ///   cursor to a different file; if the selection changed, it gets a full render.
+    /// - The refresh can move the cursor to a different row (the selected file was deleted, or a
+    ///   changed-only filter dropped it); if the selection changed, it gets a full render.
     /// - If the selection is unchanged but the open file's preview is stale (see
     ///   [`preview_refresh`](Self::preview_refresh)), it re-renders: through the scroll-preserving
     ///   reflow path when the view mode is the same (the user did not navigate, so their scroll
     ///   and any search survive), or as a fresh render from the top when the mode changed (a diff
     ///   that became a plain file after a commit has no row that lines up with the old offset).
     /// - Otherwise nothing is dispatched, the common case.
+    ///
+    /// While the preview is held ([`preview_held`](Self::preview_held)) neither render happens. A
+    /// moved selection is rendered as soon as the hold ends
+    /// ([`reconcile_deferred_preview`](Self::reconcile_deferred_preview)); an edit to the same file
+    /// is caught by its stamp, which is kept, at the next focus-gain.
     pub fn handle_focus_gained(&mut self) -> Effects {
-        let before = self.tree.selected().map(|n| n.path);
+        let row = |node: &Node| (node.path.clone(), node.kind);
+        let before = self.tree.selected().as_ref().map(row);
         self.refresh_git_state();
-        let Some(node) = self.tree.selected() else {
-            if before.is_some() {
-                self.dispatch_render();
+        let selected = self.tree.selected();
+        let moved = selected.as_ref().map(row) != before;
+        if self.preview_held() {
+            if moved {
+                self.deferred_preview = DeferredPreview::Render;
             }
             return Effects::redraw();
-        };
-        if Some(&node.path) != before.as_ref() {
+        }
+        if moved {
             self.dispatch_render();
-        } else if node.kind == NodeKind::File {
+        } else if let Some(node) = selected.filter(|n| n.kind == NodeKind::File) {
             match self.preview_refresh(&node.path) {
                 Some(PreviewRefresh::Render) => self.dispatch_render(),
                 Some(PreviewRefresh::Reflow(mode)) => self.dispatch_reflow(node.path, mode),
@@ -41,33 +48,65 @@ impl Controller {
         Effects::redraw()
     }
 
-    /// How the settled preview of `path` must re-render, if at all: it is stale when the file's
-    /// stamp moved since its render was dispatched, its git status differs from the one it was
-    /// rendered with, or — for a diff — HEAD moved (a partial commit, an amend, a reset) while both stayed put.
-    /// A view-mode change re-renders from the top; anything else reflows in place.
-    ///
-    /// Deferred (`None`, the stamp kept so the next focus-gain catches up) while the reload could
-    /// clobber something the user is in the middle of: a render still in flight that carries a
-    /// queued go-to-line or line-select entry (superseding it would drop that entry, which is
-    /// keyed to its seq), or an open `L` line selection — also once `a` has turned it into the
-    /// annotation editor — whose marker indexes the current body, so a reload under it would make
-    /// `y` copy (or the note annotate) different lines than were selected. Any other
-    /// in-flight render (a resize reflow) is simply superseded, like a resize superseding another.
-    ///
-    /// Everything is compared against the dispatch-time [`PreviewStamp`], never against the state
-    /// just before this refresh: a change seen by a deferred focus-gain, or applied by `r` or an
-    /// editor return after the render was dispatched, must still reload the next time.
-    fn preview_refresh(&self, path: &Path) -> Option<PreviewRefresh> {
+    /// Whether replacing the displayed document now would clobber something the user is in the
+    /// middle of: a render still in flight that carries a queued go-to-line or line-select entry
+    /// (superseding it would drop that entry, which is keyed to its seq), or an open `L` line
+    /// selection — also once `a` has turned it into the annotation editor — whose marker indexes
+    /// the current body, so a reload under it would make `y` copy (or the note annotate) different
+    /// lines than were selected.
+    pub(super) fn preview_held(&self) -> bool {
         let latest = self.latest_seq;
-        if self.pending_goto.is_some_and(|(seq, _)| seq == latest)
+        self.pending_goto.is_some_and(|(seq, _)| seq == latest)
             || self.pending_line_select == Some(latest)
             || self.modal.line_select().is_some()
             || self
                 .annotation_editor()
                 .is_some_and(AnnotationEditorState::holds_line_selection)
-        {
-            return None;
+    }
+
+    /// Do what was put off while the preview was held, once nothing holds it. Called wherever a hold
+    /// ends, so the pane never lags behind the tree with no selection open to explain it: the keys
+    /// that act on the tree's file (`e`, `y`, `a`) and the document on screen agree again.
+    pub(super) fn reconcile_deferred_preview(&mut self) {
+        if self.preview_held() {
+            return;
         }
+        match std::mem::take(&mut self.deferred_preview) {
+            DeferredPreview::None => {}
+            DeferredPreview::Reflow => self.rerender_after_resize(),
+            DeferredPreview::Render => self.dispatch_render(),
+        }
+    }
+
+    /// Put off a reflow of `path` at `mode` until the hold ends. A reflow keeps the scroll, so it
+    /// only fits the view that was dispatched; if that has changed since (the file gained a git
+    /// status), it takes a fresh render.
+    pub(super) fn defer_reflow(&mut self, path: &Path, mode: ViewMode) {
+        let same_view = self
+            .preview_stamp
+            .as_ref()
+            .is_some_and(|s| s.path == path && s.mode == mode);
+        let wanted = if same_view {
+            DeferredPreview::Reflow
+        } else {
+            DeferredPreview::Render
+        };
+        self.deferred_preview = self.deferred_preview.max(wanted);
+    }
+
+    /// How the settled preview of `path` must re-render, if at all: it is stale when the file's
+    /// stamp moved since its render was dispatched, its git status differs from the one it was
+    /// rendered with, or — for a diff — HEAD moved (a partial commit, an amend, a reset) while both stayed put.
+    /// A view-mode change re-renders from the top; anything else reflows in place.
+    ///
+    /// Not asked while the preview is held ([`preview_held`](Self::preview_held)); the stamp is
+    /// kept, so the next focus-gain catches up. Any other in-flight render (a resize reflow) is
+    /// simply superseded, like a resize superseding another.
+    ///
+    /// Everything is compared against the dispatch-time [`PreviewStamp`], never against the state
+    /// just before this refresh: a change seen by a deferred focus-gain, or applied by `r` or an
+    /// editor return after the render was dispatched, must still reload the next time.
+    fn preview_refresh(&self, path: &Path) -> Option<PreviewRefresh> {
         let stamp = self.preview_stamp.as_ref().filter(|s| s.path == path)?;
         let mode = self.effective_mode(path);
         if mode != stamp.mode {
@@ -102,8 +141,13 @@ impl Controller {
     /// Store the baseline-dependent changed-set in the tree even while `c` is off: full-tree
     /// markers and dirty-directory dots also use it as a fallback to working-tree status.
     /// Status mode (`d`) keeps its separate working-tree filter from [`Self::git_status`].
+    ///
+    /// A new changed-set can name files the cached listings predate, so they are dropped first,
+    /// before anything reads the tree against it. That covers the callers that do not go through
+    /// [`refresh_git_state`](Self::refresh_git_state): `b`, and the off-thread re-root status.
     pub(super) fn set_changed(&mut self, changed: BTreeMap<PathBuf, Status>) {
         self.changed = changed;
+        self.tree.invalidate_disk_cache();
         if !self.status_mode {
             self.tree.set_changed_only(self.changed_only, &self.changed);
         }
@@ -150,18 +194,15 @@ impl Controller {
 
     /// Re-query git for the working-tree status (tree markers, AC-7) and the changed-set
     /// against the active baseline (AC-16), updating the tree caches. Without a repo only the
-    /// tree's cached fold shapes are dropped (AC-26 — no git is queried). Runs on the calling
-    /// thread, but only on deliberate, infrequent actions — launch, editor return, baseline toggle,
-    /// the `r` refresh key, and focus-gain — never the hot navigation path, where the diff is
+    /// tree's cached directory listings and fold shapes are dropped (AC-26 — no git is queried).
+    /// Runs on the calling thread, but only on deliberate, infrequent actions — launch, editor
+    /// return, the `r` refresh key, and focus-gain — never the hot navigation path, where the diff is
     /// fetched off-thread (AC-23).
     pub(super) fn refresh_git_state(&mut self) {
         // Before the repo guard: this is the viewer's "the world may have moved" moment, and a
-        // directory without a repo still gains and loses files. Under `compact_dirs` the tree
-        // caches which directories fold (a compacted row has to look inside a COLLAPSED directory,
-        // which is too much to redo per frame), so these deliberate, infrequent occasions are where
-        // it re-reads. Not a walk storm to schedule around: a fold probe stops after two entries,
-        // and the listings themselves were never cached. A no-op with compaction off.
-        self.tree.invalidate_compaction();
+        // directory without a repo still gains and loses files. The tree caches its directory
+        // listings and fold shapes, so these deliberate, infrequent occasions are where it re-reads.
+        self.tree.invalidate_disk_cache();
         if !self.is_git_repo {
             return;
         }
@@ -188,6 +229,18 @@ impl Controller {
     pub(super) fn drop_pending_status(&mut self) {
         self.status_rx = None;
     }
+}
+
+/// What a held preview ([`Controller::preview_held`]) still has to do once released. Ordered: a
+/// render also lays the document out afresh, so it covers a reflow and is never downgraded to one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum DeferredPreview {
+    #[default]
+    None,
+    /// The pane was resized: lay the same document out at the new width.
+    Reflow,
+    /// The selection moved, so the pane shows another file than the tree.
+    Render,
 }
 
 /// How a stale preview re-renders on focus-gain.

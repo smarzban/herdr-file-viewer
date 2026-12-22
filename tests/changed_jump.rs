@@ -514,3 +514,79 @@ fn jump_from_an_unchanged_file_goes_to_the_next_changed_one_in_path_order() {
     assert_eq!(model.select_changed(false, &set), Some(false));
     assert_eq!(selected(&model).as_deref(), Some("a.rs"), "backward");
 }
+
+#[test]
+fn jump_skips_a_cached_row_whose_file_was_deleted() {
+    // The full tree's listing is cached, so a file deleted elsewhere keeps its row until something
+    // re-reads the directory. The jump must not land on it.
+    let dir = TempDir::new();
+    for name in ["a.rs", "b.rs", "c.rs"] {
+        fs::write(dir.path().join(name), "x").unwrap();
+    }
+    let set = changed(&["a.rs", "b.rs", "c.rs"]);
+    let mut model = TreeModel::new(dir.path());
+    model.set_status(&set);
+    assert_eq!(selected(&model).as_deref(), Some("a.rs"));
+
+    fs::remove_file(dir.path().join("b.rs")).unwrap();
+    assert_eq!(
+        rows(&model),
+        ["a.rs", "b.rs", "c.rs"],
+        "b.rs is a stale row"
+    );
+    assert_eq!(model.select_changed(true, &set), Some(false));
+    assert_eq!(selected(&model).as_deref(), Some("c.rs"), "forward");
+    assert_eq!(model.select_changed(false, &set), Some(false));
+    assert_eq!(selected(&model).as_deref(), Some("a.rs"), "backward");
+
+    // Changed-only mode lists deletions on purpose, so there the jump still reaches it.
+    model.set_changed_only(true, &set);
+    assert_eq!(model.select_changed(true, &set), Some(false));
+    assert_eq!(selected(&model).as_deref(), Some("b.rs"));
+}
+
+#[cfg(unix)]
+#[test]
+fn jump_reaches_a_changed_symlink_whatever_it_points_at() {
+    // Git tracks the link itself, and the tree lists it as a file. A check that followed the link
+    // would call a dangling one, or one to a directory, deleted.
+    let dir = TempDir::new();
+    fs::create_dir(dir.path().join("real")).unwrap();
+    std::os::unix::fs::symlink(dir.path().join("nowhere"), dir.path().join("dangling")).unwrap();
+    std::os::unix::fs::symlink(dir.path().join("real"), dir.path().join("to_dir")).unwrap();
+    let set = changed(&["dangling", "to_dir"]);
+    let mut model = TreeModel::new(dir.path());
+    model.set_status(&set);
+
+    assert_eq!(model.select_changed(true, &set), Some(false));
+    assert_eq!(selected(&model).as_deref(), Some("dangling"));
+    assert_eq!(model.select_changed(true, &set), Some(false));
+    assert_eq!(selected(&model).as_deref(), Some("to_dir"));
+}
+
+#[cfg(unix)]
+#[test]
+fn jump_skips_a_file_whose_folder_became_a_symlink() {
+    // AC-N5: the path still resolves, but outside the root. Both ways a candidate is found: by its
+    // cached row in an open folder, and by opening a closed one.
+    for open in [true, false] {
+        let dir = TempDir::new();
+        let outside = TempDir::new();
+        fs::create_dir(dir.path().join("sub")).unwrap();
+        fs::write(dir.path().join("sub/config"), "in").unwrap();
+        fs::write(dir.path().join("a.rs"), "x").unwrap();
+        fs::write(outside.path().join("config"), "outside").unwrap();
+        let set = changed(&["sub/config", "a.rs"]);
+        let mut model = TreeModel::new(dir.path());
+        model.set_status(&set);
+        if open {
+            model.expand(&dir.path().join("sub"));
+        }
+        assert!(rows(&model).contains(&"sub".to_string()));
+
+        fs::remove_dir_all(dir.path().join("sub")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("sub")).unwrap();
+        assert!(model.select_changed(true, &set).is_some(), "open={open}");
+        assert_eq!(selected(&model).as_deref(), Some("a.rs"), "open={open}");
+    }
+}

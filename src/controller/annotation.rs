@@ -278,14 +278,7 @@ impl Controller {
         let Some(snapshot) = self.modal.line_select().copied() else {
             return Effects::noop();
         };
-        let Some(node) = self
-            .tree
-            .selected()
-            .filter(|node| node.kind == NodeKind::File)
-        else {
-            return Effects::noop();
-        };
-        let Some(rel) = self.rel(&node.path) else {
+        let Some(rel) = self.displayed_file() else {
             return Effects::noop();
         };
         let (start, end) = snapshot.selection();
@@ -466,6 +459,7 @@ impl Controller {
                 self.annotations.len(),
             )),
         };
+        self.reconcile_deferred_preview(); // a restored line selection still holds it
         Effects::redraw()
     }
 
@@ -506,6 +500,7 @@ impl Controller {
                 return Effects::redraw();
             }
         }
+        self.reconcile_deferred_preview();
         Effects::redraw()
     }
 }

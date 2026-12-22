@@ -1541,3 +1541,78 @@ fn picker_lists_only_this_repos_worktrees() {
         );
     }
 }
+
+/// Reports `new.txt` as untracked once released, so the test can create the file after the fresh
+/// tree was first listed and before its status lands.
+struct GatedUntrackedGit {
+    release: Arc<Mutex<mpsc::Receiver<()>>>,
+}
+impl GitService for GatedUntrackedGit {
+    fn status(&self) -> BTreeMap<PathBuf, Status> {
+        let _ = self.release.lock().unwrap().recv();
+        BTreeMap::from([(PathBuf::from("new.txt"), Status::Untracked)])
+    }
+    fn changed_set(&self, _baseline: Baseline) -> BTreeMap<PathBuf, Status> {
+        BTreeMap::from([(PathBuf::from("new.txt"), Status::Untracked)])
+    }
+    fn diff(&self, _rel: &Path, _baseline: Baseline, _full: bool) -> String {
+        String::new()
+    }
+    fn diff_directory(&self, _rel_dir: &Path, _baseline: Baseline) -> String {
+        String::new()
+    }
+}
+
+#[test]
+fn re_root_status_landing_shows_an_untracked_file_the_tree_was_listed_without() {
+    let a = TempDir::new();
+    let b = TempDir::new();
+    common::init_repo_with_commit(a.path());
+    common::init_repo_with_commit(b.path());
+    let (release_tx, release_rx) = mpsc::channel();
+    let release_rx = Arc::new(Mutex::new(release_rx));
+    let a_root = common::canon(a.path());
+    let components = Components {
+        providers: Box::new(move |resolved: &Resolved| {
+            let git: Arc<dyn GitService> = if common::canon(&resolved.root) == a_root {
+                Arc::new(FakeGit)
+            } else {
+                Arc::new(GatedUntrackedGit {
+                    release: Arc::clone(&release_rx),
+                })
+            };
+            RootProviders {
+                git,
+                content: Box::new(FakeContent),
+            }
+        }),
+        editor: Box::new(FakeEditor),
+        clipboard: Box::new(FakeClipboard),
+        renderers: None,
+    };
+    let mut ctrl = Controller::new(
+        common::resolved(a.path().to_path_buf(), true),
+        Baseline::Head,
+        components,
+    );
+    let has_new = |c: &Controller| {
+        c.tree()
+            .visible_nodes()
+            .iter()
+            .any(|n| n.path.ends_with("new.txt"))
+    };
+
+    ctrl.re_root(b.path());
+    assert!(!has_new(&ctrl), "the fresh tree is listed and cached");
+    std::fs::write(b.path().join("new.txt"), "n\n").unwrap();
+    assert!(!has_new(&ctrl), "precondition: the cached listing holds");
+
+    release_tx.send(()).expect("release the status");
+    poll_until(&mut ctrl, Duration::from_secs(5), |c| {
+        !c.status_refresh_pending()
+    });
+    assert!(
+        has_new(&ctrl),
+        "the status that names the file brings its row"
+    );
+}

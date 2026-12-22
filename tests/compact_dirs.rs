@@ -357,7 +357,7 @@ fn a_collapsed_row_costs_a_two_entry_probe_not_a_full_listing() {
     // row, including COLLAPSED ones the uncompacted tree never opens — but the answer needs at most
     // two entries, so a collapsed row must never materialize its children. Only the directories the
     // tree actually descends into get a full listing, which is exactly the set the uncompacted tree
-    // reads on every frame.
+    // reads.
     let dir = TempDir::new();
     fs::create_dir_all(dir.path().join("alpha/one")).unwrap(); // folds: a lone subdirectory
     fs::create_dir_all(dir.path().join("beta")).unwrap(); // empty — no fold
@@ -379,17 +379,15 @@ fn a_collapsed_row_costs_a_two_entry_probe_not_a_full_listing() {
     assert_eq!(rows(&model), vec!["alpha/one", "beta", "gamma", "top.txt"]);
     assert_eq!(
         model.walk_counts(),
-        (2, 4),
-        "the second build lists the root again — live, as always — and re-probes nothing"
+        (1, 4),
+        "the second build reads nothing: the root listing and every probe are cached"
     );
 }
 
 #[test]
 fn a_rebuild_re_probes_nothing_and_lists_only_what_the_uncompacted_tree_lists() {
     // The per-frame invariant: drawing a compacted frame does no more filesystem work than drawing
-    // an uncompacted one. The fold shapes are cached, so a rebuild re-probes nothing; the listings
-    // are not, so a rebuild reads the same directories an uncompacted rebuild would — and the
-    // contents a compacted tree draws are never stale.
+    // an uncompacted one.
     let dir = deep_repo();
     let mut model = TreeModel::new(dir.path());
     model.set_compact_dirs(true);
@@ -407,9 +405,9 @@ fn a_rebuild_re_probes_nothing_and_lists_only_what_the_uncompacted_tree_lists() 
         "five more frames, not one re-probe"
     );
     assert_eq!(
-        (full_after - full) / 5,
-        2,
-        "each frame lists the root and the expanded chain end, and nothing else"
+        full_after - full,
+        0,
+        "five more frames, not one listing: the root and the chain end are cached"
     );
 
     // The same five frames on the same tree with compaction off — the bound the invariant is
@@ -418,12 +416,18 @@ fn a_rebuild_re_probes_nothing_and_lists_only_what_the_uncompacted_tree_lists() 
     for sub in ["src", "src/main", "src/main/java"] {
         plain.expand(&dir.path().join(sub));
     }
+    let _ = rows(&plain); // warm, as the compacted tree was
     let (plain_full, _) = plain.walk_counts();
     for _ in 0..5 {
         let _ = plain.visible_nodes();
     }
     let (plain_full_after, plain_probes) = plain.walk_counts();
     assert_eq!(plain_probes, 0, "compaction off probes nothing, ever");
+    assert_eq!(
+        plain_full_after - plain_full,
+        0,
+        "an uncompacted frame reads no directory either"
+    );
     assert!(
         full_after - full <= plain_full_after - plain_full,
         "a compacted frame reads no more than an uncompacted one ({} vs {})",
@@ -434,10 +438,10 @@ fn a_rebuild_re_probes_nothing_and_lists_only_what_the_uncompacted_tree_lists() 
 
 #[test]
 fn re_probing_after_an_invalidation_picks_up_a_changed_fold_shape() {
-    // What the cache can lag, and what clears it. Only the fold SHAPE is cached, so a file added
-    // inside a folded chain does not shorten the chain until something re-probes — which the
-    // controller does wherever it re-reads git (launch, `r`, editor return, baseline toggle,
-    // focus-gain). The row's contents were never cached, so nothing else is stale.
+    // What the cache can lag, and what clears it. Fold shapes are cached like listings, so a file
+    // added inside a folded chain does not shorten the chain until something re-probes — which the
+    // controller does wherever it re-reads the world (launch, `r`, editor return, baseline toggle,
+    // focus-gain).
     let dir = deep_repo();
     let mut model = TreeModel::new(dir.path());
     model.set_compact_dirs(true);
@@ -450,7 +454,7 @@ fn re_probing_after_an_invalidation_picks_up_a_changed_fold_shape() {
         "the cached shape still folds past the new file"
     );
 
-    model.invalidate_compaction();
+    model.invalidate_disk_cache();
     assert_eq!(
         rows(&model),
         vec!["src/main", "README.md"],
@@ -459,9 +463,7 @@ fn re_probing_after_an_invalidation_picks_up_a_changed_fold_shape() {
 }
 
 #[test]
-fn a_new_root_entry_shows_without_any_invalidation_even_under_compaction() {
-    // Contents are read live under compaction too — only the fold shape is cached. A directory
-    // added beside the chain appears on the very next frame, no refresh needed.
+fn a_new_root_entry_shows_after_an_invalidation_under_compaction() {
     let dir = deep_repo();
     let mut model = TreeModel::new(dir.path());
     model.set_compact_dirs(true);
@@ -470,23 +472,30 @@ fn a_new_root_entry_shows_without_any_invalidation_even_under_compaction() {
     fs::create_dir_all(dir.path().join("vendor")).unwrap();
     assert_eq!(
         rows(&model),
+        vec!["src/main/java", "README.md"],
+        "the cached root listing predates the new directory"
+    );
+
+    model.invalidate_disk_cache();
+    assert_eq!(
+        rows(&model),
         vec!["src/main/java", "vendor", "README.md"],
-        "the root is listed live on every build"
+        "re-read: the new directory shows"
     );
 }
 
 #[test]
-fn with_compaction_off_nothing_is_probed_or_cached() {
-    // The cache is the price of compaction and is charged to nobody else.
+fn with_compaction_off_nothing_is_probed() {
     let dir = deep_repo();
-    let model = TreeModel::new(dir.path());
+    let mut model = TreeModel::new(dir.path());
     assert_eq!(rows(&model), vec!["src", "README.md"], "precondition");
 
     fs::create_dir_all(dir.path().join("vendor")).unwrap();
+    model.invalidate_disk_cache();
     assert_eq!(
         rows(&model),
         vec!["src", "vendor", "README.md"],
-        "the new directory appears with no invalidation"
+        "the new directory appears after an invalidation"
     );
     assert_eq!(model.walk_counts().1, 0, "and not one probe was taken");
 }
@@ -546,4 +555,40 @@ fn changed_only_chain_stops_at_a_directory_holding_a_changed_file() {
         vec!["src/main", "java", "App.java", "Local.java"],
         "the chain ends where a changed file lives"
     );
+}
+
+#[test]
+fn reopening_a_folder_re_probes_the_chains_inside_it() {
+    // Reopening re-reads the folder's listing; a chain row inside it must be re-probed too, or it
+    // would keep folding past a file created while the folder was closed.
+    let dir = TempDir::new();
+    let p = dir.path().join("p");
+    fs::create_dir_all(p.join("x/y")).unwrap();
+    fs::write(p.join("x/y/f.txt"), "f").unwrap();
+    fs::write(p.join("a.txt"), "a").unwrap();
+    let mut model = TreeModel::new(dir.path());
+    model.set_compact_dirs(true);
+    model.expand(&p);
+    assert_eq!(rows(&model), vec!["p", "x/y", "a.txt"]);
+
+    model.collapse(&p);
+    fs::write(p.join("x/new.txt"), "n").unwrap();
+    model.expand(&p);
+    assert_eq!(rows(&model), vec!["p", "x", "a.txt"]);
+}
+
+#[test]
+fn moving_off_a_deleted_chain_end_shortens_the_chain() {
+    let dir = deep_repo();
+    let mut model = TreeModel::new(dir.path());
+    model.set_compact_dirs(true);
+    assert_eq!(rows(&model), vec!["src/main/java", "README.md"]);
+    assert_eq!(
+        model.selected().unwrap().path,
+        dir.path().join("src/main/java")
+    );
+
+    fs::remove_dir_all(dir.path().join("src/main/java")).unwrap();
+    model.move_cursor(1);
+    assert_eq!(rows(&model), vec!["src/main", "README.md"]);
 }
