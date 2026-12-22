@@ -131,8 +131,22 @@ impl Controller {
             // `poll` opens the modal once the matching source-mapped render lands (AC-15). `dispatch_render`
             // bumps `latest_seq`, so read it AFTER the (re)dispatch — mirrors `pending_goto`.
             if !source_mapped {
-                self.overrides.insert(path, ViewMode::SyntaxContent);
+                if self.tree.drop_vanished_selection() {
+                    self.dispatch_render();
+                    return;
+                }
+                self.overrides.insert(path.clone(), ViewMode::SyntaxContent);
                 self.dispatch_render();
+                if !self.active_display.is_loading()
+                    || self.tree.selected().as_ref().map(|n| n.path.as_path())
+                        != Some(path.as_path())
+                {
+                    return;
+                }
+            } else if !(self.active_display.is_loading()
+                || self.reflow_seq == Some(self.latest_seq))
+            {
+                return;
             }
             self.pending_line_select = Some(self.latest_seq);
         }

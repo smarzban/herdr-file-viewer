@@ -1926,7 +1926,11 @@ impl Controller {
                 self.overrides.insert(path, ViewMode::SyntaxContent);
             }
             self.dispatch_render();
-            self.pending_goto = Some((self.latest_seq, line));
+            if self.active_display.is_loading()
+                && self.tree.selected().as_ref().map(|n| n.path.as_path()) == Some(abs.as_path())
+            {
+                self.pending_goto = Some((self.latest_seq, line));
+            }
         } else {
             self.dispatch_render();
         }

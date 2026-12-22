@@ -5474,6 +5474,50 @@ fn focus_gained_shows_folder_guidance_when_a_folder_replaced_the_previewed_file(
     assert_eq!(flatten(ctrl.content()), "Directory: select a file to view");
 }
 
+#[test]
+fn pressing_line_select_or_goto_after_deleting_the_only_markdown_file_does_not_wedge_refocus() {
+    // Regression guard: deleting the only rendered Markdown file before pressing `L` (or `:N`)
+    // clears the pane to "No files" with no render job in flight. It must not arm a phantom
+    // pending entry that keeps `preview_held()` true forever and blocks later focus-gains.
+    for use_goto in [false, true] {
+        let dir = TempDir::new();
+        let (mut ctrl, _) = file_content_controller(&dir, &[("a.md", "alpha\n")]);
+        await_marker(&mut ctrl, "alpha");
+        std::fs::remove_file(dir.path().join("a.md")).unwrap();
+
+        if use_goto {
+            ctrl.handle(Intent::OpenGoToLine);
+            ctrl.handle_prompt_key(key(KeyCode::Char('1')));
+            ctrl.handle_prompt_key(key(KeyCode::Enter));
+            assert!(ctrl.pending_goto_line().is_none());
+        } else {
+            ctrl.enter_line_select_at_top();
+            assert!(!ctrl.line_select_pending());
+        }
+        assert_eq!(flatten(ctrl.content()), "No files");
+
+        std::fs::write(dir.path().join("b.md"), "bravo\n").unwrap();
+        ctrl.handle_focus_gained();
+        await_marker(&mut ctrl, "bravo");
+    }
+}
+
+#[test]
+fn pressing_line_select_after_deleting_a_markdown_file_renders_fallback_without_opening_l() {
+    // When another file remains, pressing `L` on a deleted rendered Markdown file must drop the
+    // vanished row and render the fallback normally rather than opening `L` on the fallback.
+    let dir = TempDir::new();
+    let (mut ctrl, _) = file_content_controller(&dir, &[("a.md", "alpha\n"), ("b.md", "bravo\n")]);
+    await_marker(&mut ctrl, "alpha");
+    std::fs::remove_file(dir.path().join("a.md")).unwrap();
+
+    ctrl.enter_line_select_at_top();
+    assert!(!ctrl.line_select_pending());
+    assert!(!ctrl.line_select_active());
+    await_marker(&mut ctrl, "bravo");
+    assert!(!ctrl.line_select_active(), "must not open L on fallback");
+}
+
 /// `sub/config` selected in a folder that is then swapped for a symlink to a folder outside the
 /// root, holding its own `config`. Nothing has refreshed, so the cached row is still there.
 #[cfg(unix)]
