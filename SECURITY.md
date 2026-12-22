@@ -37,15 +37,23 @@ assume that this content is hostile.
   hostile, queries disable configured clean, smudge, and process filters, and use `--no-ext-diff` /
   `--no-textconv` to refuse diff/textconv programs. `diff.submodule=short` is forced on the same
   command so Git does not spawn a nested diff that would miss those flags and run a submodule
-  `diff.external` or textconv. Filter neutralization covers only drivers configured for the opened
-  repository: a filter driver configured solely in a populated submodule's own config is not yet
-  neutralized, and can run when Git recurses into that submodule for status or diff. Git 2.40+
+  `diff.external` or textconv. `status` and `diff` also pass `--ignore-submodules=dirty`, which
+  takes precedence over per-submodule `ignore` settings (`submodule.<name>.ignore=none` or `all`),
+  so Git does not hash a populated submodule's worktree and therefore does not run a filter
+  configured only in that submodule. A changed submodule commit is still reported; content-only
+  dirtiness inside a submodule is not (open the submodule directly as the root to review its inner
+  changes). Git 2.40+
   also uses `--attr-source` to read worktree attributes from the empty tree. Concurrent hostile
   changes to Git configuration between filter inspection and query execution are outside this
   protection. `core.fsmonitor` and `core.hooksPath` are neutralized, `GIT_OPTIONAL_LOCKS=0`
-  prevents index writes, and repo-redirecting environment variables (`GIT_DIR`, `GIT_WORK_TREE`,
-  …) are scrubbed. This hardening lives in a single shared builder so it cannot drift between
-  callers.
+  prevents index writes, `GIT_NO_LAZY_FETCH=1`, an empty `GIT_ALLOW_PROTOCOL`, and
+  `GIT_TERMINAL_PROMPT=0` block promisor lazy fetches, remote transports (`uploadpack`, `ssh`,
+  `ext::`, and remote helpers), and interactive prompts (queries needing missing objects in a
+  partial clone degrade to empty results instead of fetching or mutating `.git/objects`), and
+  repo-redirecting
+  environment variables (`GIT_DIR`, `GIT_WORK_TREE`, `GIT_CONFIG`, …) are scrubbed so `git config`
+  and later queries always inspect the same repository configuration. This hardening lives in a
+  single shared builder so it cannot drift between callers.
 
 - **A repository cannot move the viewed root.** Git's reported top-level is accepted only when it is
   the directory whose `.git` entry resolves to the git dir git actually discovered from the opened

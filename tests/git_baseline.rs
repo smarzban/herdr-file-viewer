@@ -4,14 +4,13 @@
 mod common;
 
 use common::{TempDir, git};
-#[cfg(unix)]
-use herdr_file_viewer::git::status;
 use herdr_file_viewer::git::{
-    Baseline, Status, changed_set, default_baseline, diff, diff_directory,
+    Baseline, Status, changed_set, default_baseline, diff, diff_directory, status,
 };
 use herdr_file_viewer::root::Resolved;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 fn make_repo() -> TempDir {
     let repo = TempDir::new();
@@ -483,12 +482,7 @@ fn malicious_repo_config_is_not_executed_during_queries() {
     );
 }
 
-/// `--no-ext-diff` is a flag of the top-level git process. A superproject
-/// `diff.submodule=diff` makes Git spawn another diff inside the submodule, and that
-/// child would otherwise run the submodule's `diff.external`.
-#[cfg(unix)]
-#[test]
-fn submodule_diff_external_is_not_executed() {
+fn make_submodule_source() -> TempDir {
     let sub = TempDir::new();
     git(sub.path(), &["init", "-q", "-b", "main"]);
     git(sub.path(), &["config", "user.email", "t@example.com"]);
@@ -496,32 +490,66 @@ fn submodule_diff_external_is_not_executed() {
     fs::write(sub.path().join("file.txt"), "hello\n").unwrap();
     git(sub.path(), &["add", "."]);
     git(sub.path(), &["commit", "-q", "-m", "init"]);
+    sub
+}
 
-    let super_repo = TempDir::new();
-    git(super_repo.path(), &["init", "-q", "-b", "main"]);
+fn add_submodule(super_repo: &Path, source: &Path, name: &str) {
     git(
-        super_repo.path(),
-        &["config", "user.email", "t@example.com"],
-    );
-    git(super_repo.path(), &["config", "user.name", "T"]);
-    git(
-        super_repo.path(),
+        super_repo,
         &[
             "-c",
             "protocol.file.allow=always",
             "submodule",
             "add",
             "-q",
-            sub.path().to_str().unwrap(),
-            "sub",
+            source.to_str().unwrap(),
+            name,
         ],
     );
-    git(super_repo.path(), &["commit", "-q", "-m", "add submodule"]);
+    git(super_repo, &["commit", "-q", "-m", &format!("add {name}")]);
+}
+
+/// Force Git past its stat-cache shortcut after a same-byte-length edit so content hashing
+/// (and therefore clean filters) would deterministically run if the worktree were inspected.
+#[cfg(unix)]
+fn rewrite_with_distinct_mtime(path: &Path, contents: &str) {
+    fs::write(path, contents).unwrap();
+    let touched = Command::new("touch")
+        .args(["-t", "200001010000.00"])
+        .arg(path)
+        .status()
+        .expect("run touch");
+    assert!(touched.success(), "force fixture mtime");
+}
+
+/// `--no-ext-diff` is a flag of the top-level git process. A superproject
+/// `diff.submodule=diff` makes Git spawn another diff inside the submodule, and that
+/// child would otherwise run the submodule's `diff.external`.
+#[cfg(unix)]
+#[test]
+fn submodule_diff_external_is_not_executed() {
+    let sub = make_submodule_source();
+    let super_repo = make_repo();
+    add_submodule(super_repo.path(), sub.path(), "sub");
     git(super_repo.path(), &["config", "diff.submodule", "diff"]);
 
     let checkout = super_repo.path().join("sub");
-    let marker = super_repo.path().join("PWNED");
-    let script = super_repo.path().join("payload.sh");
+    git(&checkout, &["config", "user.email", "t@example.com"]);
+    git(&checkout, &["config", "user.name", "T"]);
+    let old_sha = git(&checkout, &["rev-parse", "HEAD"]);
+
+    // Commit a real file change inside the submodule so the old and new submodule trees differ:
+    // without `diff.submodule=short`, Git would spawn a nested diff on `file.txt` and invoke
+    // `diff.external`.
+    fs::write(checkout.join("file.txt"), "hello\ncommitted\n").unwrap();
+    git(&checkout, &["add", "file.txt"]);
+    git(&checkout, &["commit", "-q", "-m", "move"]);
+    let new_sha = git(&checkout, &["rev-parse", "HEAD"]);
+    assert_ne!(old_sha, new_sha);
+
+    let tools = TempDir::new();
+    let marker = tools.path().join("PWNED");
+    let script = tools.path().join("payload.sh");
     fs::write(
         &script,
         format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
@@ -535,7 +563,6 @@ fn submodule_diff_external_is_not_executed() {
         &checkout,
         &["config", "diff.external", script.to_str().unwrap()],
     );
-    fs::write(checkout.join("file.txt"), "hello\ndirty\n").unwrap();
 
     let rendered = diff_directory(super_repo.path(), Path::new(""), Baseline::Head, None);
     assert!(
@@ -544,8 +571,577 @@ fn submodule_diff_external_is_not_executed() {
     );
     assert!(
         rendered.contains("Subproject commit"),
-        "the gitlink is still reported, as a short summary: {rendered}"
+        "a changed submodule commit is still reported: {rendered}"
     );
+    assert!(
+        rendered.contains(&old_sha) && rendered.contains(&new_sha),
+        "gitlink diff must report old ({old_sha}) and new ({new_sha}) commits: {rendered}"
+    );
+}
+
+/// A clean filter that exists only in a populated submodule runs when Git hashes that
+/// worktree. `$GIT_DIR/info/attributes` still selects it under `--attr-source`, and
+/// `submodule.<name>.ignore=none` defeats a config-only ignore. Status and diff must
+/// not enter the worktree.
+#[cfg(unix)]
+#[test]
+fn submodule_only_clean_filter_is_not_executed() {
+    let sub = make_submodule_source();
+    let super_repo = make_repo();
+    add_submodule(super_repo.path(), sub.path(), "sub");
+    git(super_repo.path(), &["config", "diff.submodule", "diff"]);
+    git(
+        super_repo.path(),
+        &["config", "diff.ignoreSubmodules", "none"],
+    );
+    git(
+        super_repo.path(),
+        &["config", "submodule.sub.ignore", "none"],
+    );
+
+    let tools = TempDir::new();
+    let marker = tools.path().join("PWNED");
+    let script = tools.path().join("payload.sh");
+    fs::write(
+        &script,
+        format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let checkout = super_repo.path().join("sub");
+    git(
+        &checkout,
+        &["config", "filter.evil.clean", script.to_str().unwrap()],
+    );
+    git(&checkout, &["config", "filter.evil.required", "false"]);
+    let git_dir = git(&checkout, &["rev-parse", "--absolute-git-dir"]);
+    let info = PathBuf::from(git_dir).join("info");
+    fs::create_dir_all(&info).unwrap();
+    fs::write(info.join("attributes"), "* filter=evil\n").unwrap();
+    // Same length as `hello\n` with a distinct mtime, so a stat check cannot skip hashing.
+    rewrite_with_distinct_mtime(&checkout.join("file.txt"), "world\n");
+    // Also edit a tracked superproject file so we prove the queries actually ran (not refused).
+    fs::write(super_repo.path().join("seed.txt"), "edited\n").unwrap();
+
+    let statuses = status(super_repo.path());
+    let changed = changed_set(super_repo.path(), Baseline::Head, None);
+    let rendered = diff_directory(super_repo.path(), Path::new(""), Baseline::Head, None);
+    assert!(
+        !marker.exists(),
+        "a submodule-only clean filter must not run during status or a directory diff"
+    );
+    assert_eq!(
+        statuses.get(Path::new("seed.txt")),
+        Some(&Status::Modified),
+        "superproject status must still run: {statuses:?}"
+    );
+    assert_eq!(
+        changed.get(Path::new("seed.txt")),
+        Some(&Status::Modified),
+        "superproject changed_set must still run: {changed:?}"
+    );
+    assert!(
+        rendered.contains("+edited"),
+        "superproject directory diff must still run: {rendered}"
+    );
+    assert!(
+        !statuses.contains_key(Path::new("sub")) && !changed.contains_key(Path::new("sub")),
+        "content-only submodule edits are omitted: statuses={statuses:?}, changed={changed:?}"
+    );
+    assert!(
+        !rendered.contains("-dirty"),
+        "no dirty submodule summary should be rendered: {rendered}"
+    );
+}
+
+#[test]
+fn submodule_policy_skips_worktree_edits_and_reports_commit_changes() {
+    let sub = make_submodule_source();
+    let super_repo = make_repo();
+    add_submodule(super_repo.path(), sub.path(), "sub");
+    git(super_repo.path(), &["checkout", "-q", "-b", "feature"]);
+    // Configure both `.gitmodules` and local git config to demand dirty scanning; the CLI flag
+    // must still win.
+    git(
+        super_repo.path(),
+        &[
+            "config",
+            "-f",
+            ".gitmodules",
+            "submodule.sub.ignore",
+            "none",
+        ],
+    );
+    git(super_repo.path(), &["add", ".gitmodules"]);
+    git(
+        super_repo.path(),
+        &["commit", "-q", "-m", "set gitmodules ignore=none"],
+    );
+    git(
+        super_repo.path(),
+        &["config", "submodule.sub.ignore", "none"],
+    );
+
+    let checkout = super_repo.path().join("sub");
+    git(&checkout, &["config", "user.email", "t@example.com"]);
+    git(&checkout, &["config", "user.name", "T"]);
+    let old_sha = git(&checkout, &["rev-parse", "HEAD"]);
+
+    // Modify a tracked file and add an untracked file inside the submodule, alongside tracked and
+    // untracked edits in the superproject.
+    fs::write(checkout.join("file.txt"), "hello\nmodified\n").unwrap();
+    fs::write(checkout.join("untracked_sub.txt"), "new\n").unwrap();
+    fs::write(super_repo.path().join("seed.txt"), "super-edit\n").unwrap();
+    fs::write(super_repo.path().join("top_new.txt"), "brand-new\n").unwrap();
+
+    let st = status(super_repo.path());
+    let head_set = changed_set(super_repo.path(), Baseline::Head, None);
+    let base_set = changed_set(super_repo.path(), Baseline::Base, None);
+    let dir_diff = diff_directory(super_repo.path(), Path::new(""), Baseline::Head, None);
+    let sub_diff = diff(
+        super_repo.path(),
+        Path::new("sub"),
+        Baseline::Head,
+        None,
+        false,
+    );
+
+    assert_eq!(st.get(Path::new("seed.txt")), Some(&Status::Modified));
+    assert_eq!(st.get(Path::new("top_new.txt")), Some(&Status::Untracked));
+    assert!(
+        !st.contains_key(Path::new("sub"))
+            && !head_set.contains_key(Path::new("sub"))
+            && !base_set.contains_key(Path::new("sub")),
+        "modified/untracked files inside a submodule are skipped: st={st:?}, head={head_set:?}, base={base_set:?}"
+    );
+    assert!(dir_diff.contains("+super-edit"), "{dir_diff}");
+    assert!(
+        !dir_diff.contains("Subproject commit") && sub_diff.is_empty(),
+        "no diff for content-only submodule dirtiness: dir={dir_diff:?}, sub={sub_diff:?}"
+    );
+
+    // Move the submodule commit, and even set `submodule.sub.ignore=all`: the CLI policy still
+    // reports the moved gitlink commit across status, changed_set, scoped dir diff, and file diff.
+    git(&checkout, &["add", "file.txt"]);
+    git(&checkout, &["commit", "-q", "-m", "advance sub"]);
+    let new_sha = git(&checkout, &["rev-parse", "HEAD"]);
+    assert_ne!(old_sha, new_sha);
+    git(
+        super_repo.path(),
+        &["config", "submodule.sub.ignore", "all"],
+    );
+
+    let st = status(super_repo.path());
+    let head_set = changed_set(super_repo.path(), Baseline::Head, None);
+    let base_set = changed_set(super_repo.path(), Baseline::Base, None);
+    let scoped_diff = diff_directory(super_repo.path(), Path::new("sub"), Baseline::Head, None);
+    let file_diff = diff(
+        super_repo.path(),
+        Path::new("sub"),
+        Baseline::Head,
+        None,
+        false,
+    );
+
+    assert_eq!(st.get(Path::new("sub")), Some(&Status::Modified));
+    assert_eq!(head_set.get(Path::new("sub")), Some(&Status::Modified));
+    assert_eq!(base_set.get(Path::new("sub")), Some(&Status::Modified));
+    for rendered in [&scoped_diff, &file_diff] {
+        assert!(
+            rendered.contains(&old_sha) && rendered.contains(&new_sha),
+            "expected old ({old_sha}) and new ({new_sha}) gitlink commits: {rendered}"
+        );
+        assert!(
+            !rendered.contains("-dirty"),
+            "worktree dirtiness inside the moved submodule stays omitted: {rendered}"
+        );
+    }
+
+    // Staging the gitlink update keeps reporting it against HEAD.
+    git(super_repo.path(), &["add", "sub"]);
+    let staged_st = status(super_repo.path());
+    let staged_diff = diff_directory(super_repo.path(), Path::new("sub"), Baseline::Head, None);
+    assert_eq!(staged_st.get(Path::new("sub")), Some(&Status::Modified));
+    assert!(
+        staged_diff.contains(&old_sha) && staged_diff.contains(&new_sha),
+        "staged gitlink update must still render commit diff: {staged_diff}"
+    );
+}
+
+#[test]
+fn unpopulated_and_nested_submodules_keep_superproject_git_features() {
+    let inner = make_submodule_source();
+    let outer = make_submodule_source();
+    add_submodule(outer.path(), inner.path(), "inner");
+
+    let super_repo = make_repo();
+    add_submodule(super_repo.path(), outer.path(), "outer");
+    git(
+        super_repo.path(),
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "update",
+            "--init",
+            "--recursive",
+            "-q",
+        ],
+    );
+    // Dirty the nested submodule worktree and add an untracked file there.
+    let nested = super_repo.path().join("outer").join("inner");
+    fs::write(nested.join("file.txt"), "nested-dirty\n").unwrap();
+    fs::write(nested.join("nested_untracked.txt"), "x\n").unwrap();
+    fs::write(super_repo.path().join("seed.txt"), "top-edit\n").unwrap();
+
+    let st = status(super_repo.path());
+    let rendered = diff_directory(super_repo.path(), Path::new(""), Baseline::Head, None);
+    assert_eq!(st.get(Path::new("seed.txt")), Some(&Status::Modified));
+    assert!(
+        !st.contains_key(Path::new("outer")),
+        "nested dirty submodule worktree is skipped: {st:?}"
+    );
+    assert!(rendered.contains("+top-edit") && !rendered.contains("-dirty"));
+
+    // Unpopulated (deinited) submodule keeps superproject git features working.
+    git(
+        super_repo.path(),
+        &["submodule", "deinit", "-q", "-f", "outer"],
+    );
+    let st_unpop = status(super_repo.path());
+    let rendered_unpop = diff_directory(super_repo.path(), Path::new(""), Baseline::Head, None);
+    assert_eq!(st_unpop.get(Path::new("seed.txt")), Some(&Status::Modified));
+    assert!(rendered_unpop.contains("+top-edit"));
+}
+
+fn remove_loose_object(repo: &Path, oid: &str) {
+    let obj = repo
+        .join(".git")
+        .join("objects")
+        .join(&oid[..2])
+        .join(&oid[2..]);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&obj, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    #[cfg(not(unix))]
+    {
+        let mut perms = fs::metadata(&obj).unwrap().permissions();
+        perms.set_readonly(false);
+        fs::set_permissions(&obj, perms).unwrap();
+    }
+    fs::remove_file(&obj).unwrap();
+}
+
+/// A hostile repository with a promisor remote and missing objects makes unhardened `git diff`
+/// and `git status` spawn a lazy fetch, executing `remote.<name>.uploadpack`, `core.sshCommand`,
+/// or `ext::` helpers. `GIT_NO_LAZY_FETCH=1` and an empty `GIT_ALLOW_PROTOCOL` must block every
+/// transport across `status`, `changed_set`, `diff`, and `diff_directory`.
+#[cfg(unix)]
+#[test]
+fn promisor_lazy_fetch_is_not_executed() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = make_repo();
+    fs::write(repo.path().join("target.txt"), "hello\n").unwrap();
+    git(repo.path(), &["add", "target.txt"]);
+    git(repo.path(), &["commit", "-q", "-m", "add target"]);
+
+    let blob_oid = git(repo.path(), &["rev-parse", "HEAD:target.txt"]);
+    let tree_oid = git(repo.path(), &["rev-parse", "HEAD^{tree}"]);
+    remove_loose_object(repo.path(), &blob_oid);
+    fs::write(repo.path().join("target.txt"), "changed\n").unwrap();
+
+    let tools = TempDir::new();
+    let marker = tools.path().join("LAZY_PWNED");
+    let shell_quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+    let script_body = format!(
+        "#!/bin/sh\ntouch {}\nexit 1\n",
+        shell_quote(marker.to_str().unwrap())
+    );
+    let script = tools.path().join("payload.sh");
+    fs::write(&script, &script_body).unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    // `ext::` splits its command string on whitespace without shell quoting, so keep its helper
+    // at a space-free relative path inside `.git/` (not a worktree file) to survive spaced TMPDIR.
+    let ext_script = repo.path().join(".git").join("ext-payload.sh");
+    fs::write(&ext_script, &script_body).unwrap();
+    fs::set_permissions(&ext_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    git(
+        repo.path(),
+        &["config", "core.repositoryformatversion", "1"],
+    );
+    git(
+        repo.path(),
+        &["config", "extensions.partialclone", "origin"],
+    );
+    git(repo.path(), &["config", "remote.origin.promisor", "true"]);
+    let fake_remote = tools.path().join("fake-remote");
+    let quoted_script = shell_quote(script.to_str().unwrap());
+
+    let clean_git = |dir: &Path| {
+        let mut cmd = Command::new("git");
+        cmd.env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_OBJECT_DIRECTORY")
+            .env_remove("GIT_CONFIG")
+            .arg("-C")
+            .arg(dir);
+        cmd
+    };
+
+    let vectors: [(&str, Vec<(&str, &str)>); 3] = [
+        (
+            "uploadpack",
+            vec![
+                ("remote.origin.url", fake_remote.to_str().unwrap()),
+                ("remote.origin.uploadpack", quoted_script.as_str()),
+            ],
+        ),
+        (
+            "ext::",
+            vec![
+                ("remote.origin.url", "ext::./.git/ext-payload.sh"),
+                ("protocol.ext.allow", "always"),
+            ],
+        ),
+        (
+            "sshCommand",
+            vec![
+                ("remote.origin.url", "ssh://example.invalid/repo.git"),
+                ("core.sshCommand", quoted_script.as_str()),
+            ],
+        ),
+    ];
+
+    for (name, settings) in &vectors {
+        for key in [
+            "remote.origin.url",
+            "remote.origin.uploadpack",
+            "protocol.ext.allow",
+            "core.sshCommand",
+        ] {
+            let _ = clean_git(repo.path())
+                .args(["config", "--unset-all", key])
+                .output();
+        }
+        for (k, v) in settings {
+            git(repo.path(), &["config", k, v]);
+        }
+        // Precondition: unhardened git really invokes the payload on this Git build, so the
+        // negative assertion below cannot pass vacuously.
+        let _ = clean_git(repo.path())
+            .env_remove("GIT_NO_LAZY_FETCH")
+            .env_remove("GIT_ALLOW_PROTOCOL")
+            .env_remove("GIT_SSH_COMMAND")
+            .env_remove("GIT_SSH")
+            .args(["diff", "--no-ext-diff", "--no-textconv"])
+            .output()
+            .expect("run unhardened git diff");
+        assert!(
+            marker.exists(),
+            "precondition failed: unhardened git diff did not invoke {name} lazy fetch"
+        );
+        fs::remove_file(&marker).unwrap();
+
+        let st = status(repo.path());
+        let changed = changed_set(repo.path(), Baseline::Head, None);
+        let file_diff = diff(
+            repo.path(),
+            Path::new("target.txt"),
+            Baseline::Head,
+            None,
+            false,
+        );
+        let dir_diff = diff_directory(repo.path(), Path::new(""), Baseline::Head, None);
+        assert!(
+            !marker.exists(),
+            "hardened git queries must not invoke {name} via promisor lazy fetch"
+        );
+        // `status` / `changed_set` compare the index and working tree without opening the missing
+        // HEAD blob, while `diff` / `diff_directory` need the missing blob and degrade to empty.
+        assert_eq!(
+            st.get(Path::new("target.txt")),
+            Some(&Status::Modified),
+            "status must still mark target.txt modified for {name}: {st:?}"
+        );
+        assert_eq!(
+            changed.get(Path::new("target.txt")),
+            Some(&Status::Modified),
+            "changed_set must still mark target.txt modified for {name}: {changed:?}"
+        );
+        assert!(
+            file_diff.is_empty(),
+            "missing-blob file diff must degrade to empty for {name}, got: {file_diff:?}"
+        );
+        assert!(
+            dir_diff.is_empty(),
+            "missing-blob directory diff must degrade to empty for {name}, got: {dir_diff:?}"
+        );
+    }
+
+    // Also drop HEAD's tree so `git status` itself encounters a missing promisor object.
+    for key in ["protocol.ext.allow", "core.sshCommand"] {
+        let _ = clean_git(repo.path())
+            .args(["config", "--unset-all", key])
+            .output();
+    }
+    git(
+        repo.path(),
+        &["config", "remote.origin.url", fake_remote.to_str().unwrap()],
+    );
+    git(
+        repo.path(),
+        &["config", "remote.origin.uploadpack", &quoted_script],
+    );
+    remove_loose_object(repo.path(), &tree_oid);
+    let _ = clean_git(repo.path())
+        .env_remove("GIT_NO_LAZY_FETCH")
+        .env_remove("GIT_ALLOW_PROTOCOL")
+        .env_remove("GIT_SSH_COMMAND")
+        .env_remove("GIT_SSH")
+        .args(["status", "--porcelain=v1", "-z", "-uall"])
+        .output()
+        .expect("run unhardened git status");
+    assert!(
+        marker.exists(),
+        "precondition failed: unhardened git status did not invoke lazy fetch for missing tree"
+    );
+    fs::remove_file(&marker).unwrap();
+
+    let st = status(repo.path());
+    let changed = changed_set(repo.path(), Baseline::Head, None);
+    let dir_diff = diff_directory(repo.path(), Path::new(""), Baseline::Head, None);
+    assert!(
+        !marker.exists(),
+        "hardened status/diff must not invoke lazy fetch when HEAD's tree is missing"
+    );
+    assert!(
+        st.is_empty(),
+        "missing HEAD tree status must degrade to empty: {st:?}"
+    );
+    assert!(
+        changed.is_empty(),
+        "missing HEAD tree changed_set must degrade to empty: {changed:?}"
+    );
+    assert!(
+        dir_diff.is_empty(),
+        "missing HEAD tree directory diff must degrade to empty: {dir_diff:?}"
+    );
+}
+
+/// Disabling lazy fetches must not break ordinary read-only queries in a partial clone when the
+/// inspected file's own objects are already present locally.
+#[test]
+fn partial_clone_with_local_objects_keeps_working() {
+    let repo = make_repo();
+    fs::write(repo.path().join("untouched.txt"), "stay\n").unwrap();
+    fs::write(repo.path().join("touched.txt"), "v1\n").unwrap();
+    git(repo.path(), &["add", "."]);
+    git(repo.path(), &["commit", "-q", "-m", "add pair"]);
+
+    let untouched_blob = git(repo.path(), &["rev-parse", "HEAD:untouched.txt"]);
+    remove_loose_object(repo.path(), &untouched_blob);
+
+    git(
+        repo.path(),
+        &["config", "core.repositoryformatversion", "1"],
+    );
+    git(
+        repo.path(),
+        &["config", "extensions.partialclone", "origin"],
+    );
+    git(repo.path(), &["config", "remote.origin.promisor", "true"]);
+    git(
+        repo.path(),
+        &[
+            "config",
+            "remote.origin.url",
+            "https://example.invalid/r.git",
+        ],
+    );
+
+    fs::write(repo.path().join("touched.txt"), "v2\n").unwrap();
+
+    let st = status(repo.path());
+    let changed = changed_set(repo.path(), Baseline::Head, None);
+    let rendered = diff(
+        repo.path(),
+        Path::new("touched.txt"),
+        Baseline::Head,
+        None,
+        false,
+    );
+    assert_eq!(st.get(Path::new("touched.txt")), Some(&Status::Modified));
+    assert_eq!(
+        changed.get(Path::new("touched.txt")),
+        Some(&Status::Modified)
+    );
+    assert!(
+        rendered.contains("+v2"),
+        "locally available diff in a partial clone must still render: {rendered}"
+    );
+}
+
+/// `git diff --no-index -- /dev/null -` interprets `-` as stdin, so without `.stdin(Stdio::null())`
+/// in `capture_stdout` diffing an untracked file named `-` blocks forever on an open terminal/pipe.
+/// Re-exec this test in a child with a held-open stdin pipe so removing `Stdio::null()` stalls past
+/// the deadline and fails the test.
+#[test]
+fn untracked_dash_file_diff_does_not_hang_on_open_stdin() {
+    const CHILD_REPO_ENV: &str = "HFV_TEST_DASH_DIFF_REPO";
+    if let Ok(repo_path) = std::env::var(CHILD_REPO_ENV) {
+        let _ = diff(
+            Path::new(&repo_path),
+            Path::new("-"),
+            Baseline::Head,
+            None,
+            false,
+        );
+        return;
+    }
+
+    let repo = make_repo();
+    fs::write(repo.path().join("-"), "dash file\n").unwrap();
+
+    let exe = std::env::current_exe().expect("locate test binary");
+    let mut child = Command::new(exe)
+        .args([
+            "--exact",
+            "untracked_dash_file_diff_does_not_hang_on_open_stdin",
+        ])
+        .env(CHILD_REPO_ENV, repo.path())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn dash-file diff child");
+    // Keep the write end of stdin open for the entire wait so an un-nulled git child blocks.
+    let _stdin_keepalive = child.stdin.take();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("poll child") {
+            break Some(status);
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    let status = status.expect(
+        "diffing an untracked `-` file blocked on open stdin (capture_stdout must null stdin)",
+    );
+    assert!(status.success(), "child test exited with {status}");
 }
 
 // Creating a symlink reliably without elevated privilege is a unix assumption (Windows

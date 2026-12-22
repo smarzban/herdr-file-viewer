@@ -320,6 +320,10 @@ The tree includes git status:
   waits while an `L` line selection (or the note being added to it) is open. There is no
   background watcher: focus is the refresh point. `r` forces a full refresh on demand, which also
   returns the preview to the top.
+- **Submodules**: in a superproject, git status and diffs report changes to submodule commits and
+  skip modified or untracked files inside submodule worktrees (this command-line policy also takes
+  precedence over per-submodule `submodule.<name>.ignore` settings). Open a submodule directly as
+  the viewer root to review changes inside it.
 
 Git is read through the system `git` CLI (read-only subcommands only). Without git on `PATH`, the
 viewer still opens, but the status markers, filter, baseline, and diffs are degraded. See
