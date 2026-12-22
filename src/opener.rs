@@ -11,7 +11,8 @@
 //! [`windows_explorer_program`]).
 
 use crate::editor::{SpawnError, Spawner};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
+use std::io;
 use std::path::{Path, PathBuf};
 
 /// The target operating system whose opener convention to build for. An explicit parameter
@@ -35,10 +36,13 @@ pub enum OpenAction {
 /// The path is always placed as ONE argv element, never shell-split, so spaces and shell
 /// metacharacters stay literal (AC-9). `OsString`s are built directly so non-UTF-8 paths are
 /// preserved. On Linux, "reveal" opens the containing folder (there is no universal
-/// select-in-file-manager); a path with no parent (e.g. `/`) falls back to itself. On Windows
-/// the Explorer program is resolved to its **absolute** `%SystemRoot%\explorer.exe` (not a
-/// hijackable bare name — see [`windows_explorer_program`]); this is the one non-pure input
-/// (reading `%SystemRoot%`), unset on unix so the mapping stays host-testable.
+/// select-in-file-manager); a path with no parent (e.g. `/`) falls back to itself. On Windows,
+/// absolute drive and UNC paths are normalized to backslashes (since `git rev-parse --show-toplevel`
+/// prints `/`), and the Explorer program is resolved to its **absolute** `%SystemRoot%\explorer.exe`
+/// (not a hijackable bare name — see [`windows_explorer_program`]); this is the one non-pure input
+/// (reading `%SystemRoot%`), unset on unix so the mapping stays host-testable. Actual Windows
+/// default launches use [`windows_explorer_raw_arg`] so Explorer's `/select,"<path>"` syntax is not
+/// corrupted by Rust's standard argument quoting.
 pub fn opener_argv(os: OsKind, action: OpenAction, path: &Path) -> Vec<OsString> {
     match (os, action) {
         (OsKind::Mac, OpenAction::Open) => {
@@ -59,12 +63,12 @@ pub fn opener_argv(os: OsKind, action: OpenAction, path: &Path) -> Vec<OsString>
         (OsKind::Windows, OpenAction::Open) => {
             vec![
                 windows_explorer_program(system_root().as_deref()),
-                path.as_os_str().to_owned(),
+                windows_backslashes(path),
             ]
         }
         (OsKind::Windows, OpenAction::Reveal) => {
             let mut s = OsString::from("/select,");
-            s.push(path);
+            s.push(windows_backslashes(path));
             vec![windows_explorer_program(system_root().as_deref()), s]
         }
     }
@@ -108,6 +112,163 @@ fn windows_explorer_program(system_root: Option<&Path>) -> OsString {
         Some(root) if !root.as_os_str().is_empty() => root.join("explorer.exe").into_os_string(),
         _ => OsString::from("explorer"),
     }
+}
+
+/// Normalize `/` separators to `\` on Windows absolute (drive or UNC) paths.
+///
+/// `git rev-parse --show-toplevel` prints forward slashes on Windows (`C:/Users/me/My Repo`),
+/// and joining tree entries yields mixed separators (`C:/Users/me/My Repo\docs\example.pdf`),
+/// which `explorer.exe` rejects by falling back to Documents. Both platforms run the same
+/// UTF-16 code-unit core ([`normalize_windows_backslashes_units`]) so required Unix CI tests
+/// the exact normalization logic that ships on Windows.
+fn windows_backslashes(path: &Path) -> OsString {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        match normalize_windows_backslashes_units(&wide) {
+            Some(normalized) => OsString::from_wide(&normalized),
+            None => path.as_os_str().to_owned(),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let Some(text) = path.to_str() else {
+            return path.as_os_str().to_owned();
+        };
+        let units: Vec<u16> = text.encode_utf16().collect();
+        match normalize_windows_backslashes_units(&units) {
+            Some(normalized) => OsString::from(
+                String::from_utf16(&normalized)
+                    .expect("replacing ASCII '/' with '\\' preserves valid UTF-16"),
+            ),
+            None => path.as_os_str().to_owned(),
+        }
+    }
+}
+
+fn is_windows_absolute_units(units: &[u16]) -> bool {
+    let drive = units.len() >= 3
+        && units[0] <= 0x7f
+        && (units[0] as u8).is_ascii_alphabetic()
+        && units[1] == b':' as u16
+        && (units[2] == b'/' as u16 || units[2] == b'\\' as u16);
+    let unc = units.len() >= 2
+        && ((units[0] == b'\\' as u16 && units[1] == b'\\' as u16)
+            || (units[0] == b'/' as u16 && units[1] == b'/' as u16));
+    drive || unc
+}
+
+fn normalize_windows_backslashes_units(units: &[u16]) -> Option<Vec<u16>> {
+    if !is_windows_absolute_units(units) {
+        return None;
+    }
+    Some(
+        units
+            .iter()
+            .map(|&unit| {
+                if unit == b'/' as u16 {
+                    b'\\' as u16
+                } else {
+                    unit
+                }
+            })
+            .collect(),
+    )
+}
+
+/// Format the single raw Windows command-line argument passed to `explorer.exe` via
+/// `CommandExt::raw_arg`.
+///
+/// Rust's `Command::args` wraps any argument containing spaces in outer quotes, turning
+/// `/select,C:\My Repo\a.pdf` into `"/select,C:\My Repo\a.pdf"` — a form `explorer.exe` rejects
+/// (opening Documents instead). It also leaves paths containing `,` or `=` unquoted, which
+/// Explorer splits as delimiters. Quoting only the path (`"<path>"` for Open, `/select,"<path>"`
+/// for Reveal) matches Explorer's parser. Paths containing `"`, `\0`, `\r`, or `\n` are rejected
+/// because `raw_arg` does no escaping (and those characters are illegal in Windows filenames).
+pub fn windows_explorer_raw_arg(action: OpenAction, path: &Path) -> io::Result<OsString> {
+    let normalized = windows_backslashes(path);
+    if normalized
+        .as_encoded_bytes()
+        .iter()
+        .any(|&b| matches!(b, b'"' | b'\0' | b'\r' | b'\n'))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Windows Explorer path cannot contain quotes or control characters",
+        ));
+    }
+
+    let trimmed = strip_non_root_trailing_backslashes(&normalized);
+    // Avoid `\"` directly before a closing quote (e.g. a drive root like `C:\` or `\\?\C:\`),
+    // which needs no quotes anyway unless it contains an Explorer delimiter.
+    let ends_with_backslash = trimmed.as_encoded_bytes().ends_with(b"\\");
+    let has_delimiter = trimmed
+        .as_encoded_bytes()
+        .iter()
+        .any(|&b| matches!(b, b' ' | b'\t' | b',' | b'='));
+    let quote_path = !ends_with_backslash || has_delimiter;
+
+    let mut out = match action {
+        OpenAction::Open => OsString::new(),
+        OpenAction::Reveal => OsString::from("/select,"),
+    };
+    if quote_path {
+        out.push("\"");
+        out.push(&trimmed);
+        out.push("\"");
+    } else {
+        out.push(&trimmed);
+    }
+    Ok(out)
+}
+
+/// Trim trailing backslashes on non-root Windows paths so quoting never places `\` immediately
+/// before `"`. Keeps a drive root (`C:\`) and extended drive root (`\\?\C:\`) intact.
+fn strip_non_root_trailing_backslashes(path: &OsStr) -> OsString {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        let mut units: Vec<u16> = path.encode_wide().collect();
+        strip_non_root_trailing_backslashes_units(&mut units);
+        OsString::from_wide(&units)
+    }
+    #[cfg(not(windows))]
+    {
+        let Some(text) = path.to_str() else {
+            return path.to_os_string();
+        };
+        let mut units: Vec<u16> = text.encode_utf16().collect();
+        strip_non_root_trailing_backslashes_units(&mut units);
+        OsString::from(
+            String::from_utf16(&units).expect("trimming ASCII '\\' preserves valid UTF-16"),
+        )
+    }
+}
+
+fn strip_non_root_trailing_backslashes_units(units: &mut Vec<u16>) {
+    while units.ends_with(&[b'\\' as u16]) && !is_windows_root_units(units) {
+        units.pop();
+    }
+}
+
+fn is_windows_root_units(units: &[u16]) -> bool {
+    let drive_root = units.len() == 3
+        && units[0] <= 0x7f
+        && (units[0] as u8).is_ascii_alphabetic()
+        && units[1] == b':' as u16
+        && units[2] == b'\\' as u16;
+    let ext_drive_root = units.len() == 7
+        && units[0] == b'\\' as u16
+        && units[1] == b'\\' as u16
+        && units[2] == b'?' as u16
+        && units[3] == b'\\' as u16
+        && units[4] <= 0x7f
+        && (units[4] as u8).is_ascii_alphabetic()
+        && units[5] == b':' as u16
+        && units[6] == b'\\' as u16;
+    let unc_prefix = units.len() == 2 && units[0] == b'\\' as u16 && units[1] == b'\\' as u16;
+    drive_root || ext_drive_root || unc_prefix
 }
 
 /// The result of an OS hand-off attempt through the [`Opener`] seam. Mirrors the editor's
@@ -159,7 +320,8 @@ impl CommandOpener {
 
     /// Configure optional per-action override argv (e.g. from user config). When `Some(prefix)`,
     /// the corresponding action spawns `prefix` with `path` appended as one trailing argv
-    /// element instead of the per-OS default from [`opener_argv`] (AC-8). `None` leaves that
+    /// element instead of the per-OS default from [`opener_argv`] (AC-8); on Windows, absolute
+    /// drive/UNC paths have `/` normalized to `\` before being appended. `None` leaves that
     /// action's default behavior unchanged (AC-12: no shell — the path is never concatenated).
     pub fn with_overrides(
         mut self,
@@ -173,25 +335,40 @@ impl CommandOpener {
 
     /// Build the argv for `action`/`path` — the configured override (with `path` appended as
     /// one trailing element) if set, else the per-OS default — spawn it, and map the spawn
-    /// result onto an [`OpenerOutcome`]. The only external effect goes through the injected
-    /// [`Spawner`].
+    /// result onto an [`OpenerOutcome`]. Default Windows Explorer launches use
+    /// [`Spawner::spawn_raw_arg`] with [`windows_explorer_raw_arg`] so Explorer receives
+    /// `"<path>"` / `/select,"<path>"` without CRT outer quoting. The only external effect goes
+    /// through the injected [`Spawner`].
     fn run(&mut self, action: OpenAction, path: &Path) -> OpenerOutcome {
         let override_prefix = match action {
             OpenAction::Open => &self.open_override,
             OpenAction::Reveal => &self.reveal_override,
         };
-        let argv = match override_prefix {
+        let result = match override_prefix {
             Some(prefix) if !prefix.is_empty() => {
                 let mut argv = prefix.clone();
-                argv.push(path.as_os_str().to_os_string());
-                argv
+                argv.push(match self.os {
+                    OsKind::Windows => windows_backslashes(path),
+                    OsKind::Mac | OsKind::Linux => path.as_os_str().to_owned(),
+                });
+                self.spawner.spawn(&argv)
             }
             // An empty override (e.g. `open = ""`, or whitespace-only, tokenizes to no args) is
             // meaningless — building `argv = [path]` would spawn the SELECTED FILE itself as a
             // program. Fall through to the per-OS default instead of executing repo content.
-            _ => opener_argv(self.os, action, path),
+            _ if self.os == OsKind::Windows => {
+                let program = windows_explorer_program(system_root().as_deref());
+                match windows_explorer_raw_arg(action, path) {
+                    Ok(raw_arg) => self.spawner.spawn_raw_arg(&program, &raw_arg),
+                    Err(e) => Err(SpawnError::NotLaunched(e)),
+                }
+            }
+            _ => {
+                let argv = opener_argv(self.os, action, path);
+                self.spawner.spawn(&argv)
+            }
         };
-        match self.spawner.spawn(&argv) {
+        match result {
             Ok(()) => OpenerOutcome::Launched,
             Err(SpawnError::NotLaunched(e)) => OpenerOutcome::NotLaunched(e.to_string()),
             Err(SpawnError::NonZeroExit(d)) => OpenerOutcome::NonZeroExit(d),
@@ -230,25 +407,38 @@ mod tests {
     /// spawn path, so no real process is ever launched (AC-13 hermeticity).
     struct RecordingSpawner {
         calls: Rc<RefCell<Vec<Vec<OsString>>>>,
+        raw_calls: Rc<RefCell<Vec<(OsString, OsString)>>>,
         result: SpawnResult,
     }
 
     impl RecordingSpawner {
         fn new(result: SpawnResult) -> (Self, Rc<RefCell<Vec<Vec<OsString>>>>) {
+            let (spawner, calls, _) = Self::new_with_raw(result);
+            (spawner, calls)
+        }
+
+        #[allow(clippy::type_complexity)]
+        fn new_with_raw(
+            result: SpawnResult,
+        ) -> (
+            Self,
+            Rc<RefCell<Vec<Vec<OsString>>>>,
+            Rc<RefCell<Vec<(OsString, OsString)>>>,
+        ) {
             let calls = Rc::new(RefCell::new(Vec::new()));
+            let raw_calls = Rc::new(RefCell::new(Vec::new()));
             (
                 Self {
                     calls: Rc::clone(&calls),
+                    raw_calls: Rc::clone(&raw_calls),
                     result,
                 },
                 calls,
+                raw_calls,
             )
         }
-    }
 
-    impl Spawner for RecordingSpawner {
-        fn spawn(&mut self, argv: &[OsString]) -> Result<(), SpawnError> {
-            self.calls.borrow_mut().push(argv.to_vec());
+        fn outcome(&self) -> Result<(), SpawnError> {
             match self.result {
                 SpawnResult::Ok => Ok(()),
                 SpawnResult::NotLaunched => {
@@ -256,6 +446,20 @@ mod tests {
                 }
                 SpawnResult::NonZeroExit => Err(SpawnError::NonZeroExit("code 1".into())),
             }
+        }
+    }
+
+    impl Spawner for RecordingSpawner {
+        fn spawn(&mut self, argv: &[OsString]) -> Result<(), SpawnError> {
+            self.calls.borrow_mut().push(argv.to_vec());
+            self.outcome()
+        }
+
+        fn spawn_raw_arg(&mut self, program: &OsStr, raw_arg: &OsStr) -> Result<(), SpawnError> {
+            self.raw_calls
+                .borrow_mut()
+                .push((program.to_os_string(), raw_arg.to_os_string()));
+            self.outcome()
         }
     }
 
@@ -436,13 +640,14 @@ mod tests {
     }
 
     #[test]
-    fn path_is_single_unmodified_element_open() {
+    fn path_is_single_unmodified_element_open_on_unix() {
         // Spaces, a leading-dash-looking component, and a shell metacharacter must stay
-        // literal and un-split (AC-9). The path is absolute.
+        // literal and un-split (AC-9). On Windows, absolute drive/UNC paths normalize `/` → `\`,
+        // which is tested separately below.
         let path = Path::new("/tmp/a dir/-weird;name.txt");
         let expected = path.as_os_str().to_owned();
 
-        for os in [OsKind::Mac, OsKind::Linux, OsKind::Windows] {
+        for os in [OsKind::Mac, OsKind::Linux] {
             let argv = opener_argv(os, OpenAction::Open, path);
             assert_eq!(argv.len(), 2, "{os:?} Open argv should be [prog, path]");
             assert_eq!(
@@ -461,6 +666,195 @@ mod tests {
             argv[1],
             OsString::from("/select,/tmp/a dir/-weird;name.txt")
         );
+    }
+
+    fn windows_path_push(base: &str, child: &str) -> String {
+        let mut out = base.to_string();
+        if !out.is_empty() && !out.ends_with(['\\', '/']) {
+            out.push('\\');
+        }
+        out.push_str(child);
+        out
+    }
+
+    #[test]
+    fn windows_custom_open_receives_native_separators() {
+        let mixed = Path::new(r"C:/Users/me/My Repo\docs\example.pdf");
+        let (recorder, calls, raw_calls) = RecordingSpawner::new_with_raw(SpawnResult::Ok);
+        let mut opener = CommandOpener::new(OsKind::Windows, Box::new(recorder)).with_overrides(
+            Some(vec![OsString::from("myopen")]),
+            Some(vec![OsString::from("myreveal")]),
+        );
+        let native = OsString::from(r"C:\Users\me\My Repo\docs\example.pdf");
+        assert_eq!(opener.open(mixed), OpenerOutcome::Launched);
+        assert_eq!(
+            calls.borrow()[0],
+            vec![OsString::from("myopen"), native.clone()]
+        );
+        assert_eq!(opener.reveal(mixed), OpenerOutcome::Launched);
+        assert_eq!(calls.borrow()[1], vec![OsString::from("myreveal"), native]);
+        assert!(
+            raw_calls.borrow().is_empty(),
+            "custom Windows overrides must use standard argv, not Explorer raw_arg"
+        );
+    }
+
+    #[test]
+    fn windows_default_explorer_normalizes_mixed_unc_native_and_delimiter_paths_via_raw_arg() {
+        let prog = windows_explorer_program(system_root().as_deref());
+        let mixed_git = windows_path_push(
+            &windows_path_push("C:/Users/me/My Repo", "docs"),
+            "example.pdf",
+        );
+        assert_eq!(mixed_git, r"C:/Users/me/My Repo\docs\example.pdf");
+        let native_git = windows_path_push(
+            &windows_path_push(r"C:\Users\me\My Repo", "docs"),
+            "example.pdf",
+        );
+        let unc_forward = windows_path_push(
+            &windows_path_push("//server/share/repo", "docs"),
+            "example.pdf",
+        );
+        let unc_mixed = windows_path_push(
+            &windows_path_push(r"\\server\share/repo", "docs"),
+            "example.pdf",
+        );
+
+        for (input, expected_native) in [
+            (mixed_git.as_str(), r"C:\Users\me\My Repo\docs\example.pdf"),
+            (native_git.as_str(), r"C:\Users\me\My Repo\docs\example.pdf"),
+            (
+                unc_forward.as_str(),
+                r"\\server\share\repo\docs\example.pdf",
+            ),
+            (unc_mixed.as_str(), r"\\server\share\repo\docs\example.pdf"),
+            (
+                r"C:/Users/me/repo\docs\report,final.pdf",
+                r"C:\Users\me\repo\docs\report,final.pdf",
+            ),
+            (
+                r"C:/Users/me/repo\docs\a=b&c.txt",
+                r"C:\Users\me\repo\docs\a=b&c.txt",
+            ),
+            (
+                r"//server/share/My Repo\docs\a,b & c.pdf",
+                r"\\server\share\My Repo\docs\a,b & c.pdf",
+            ),
+        ] {
+            let (recorder, calls, raw_calls) = RecordingSpawner::new_with_raw(SpawnResult::Ok);
+            let mut opener = CommandOpener::new(OsKind::Windows, Box::new(recorder));
+            let path = Path::new(input);
+            assert_eq!(opener.open(path), OpenerOutcome::Launched);
+            assert_eq!(opener.reveal(path), OpenerOutcome::Launched);
+            assert!(
+                calls.borrow().is_empty(),
+                "default Windows Explorer must spawn via raw_arg, not CRT-quoted args"
+            );
+            let recorded = raw_calls.borrow();
+            assert_eq!(recorded.len(), 2);
+            assert_eq!(
+                recorded[0],
+                (
+                    prog.clone(),
+                    OsString::from(format!("\"{expected_native}\""))
+                ),
+                "open raw arg for {input}"
+            );
+            assert_eq!(
+                recorded[1],
+                (
+                    prog.clone(),
+                    OsString::from(format!("/select,\"{expected_native}\""))
+                ),
+                "reveal raw arg for {input}"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_explorer_raw_arg_handles_drive_roots_and_trailing_backslashes() {
+        assert_eq!(
+            windows_explorer_raw_arg(OpenAction::Open, Path::new("C:/")).unwrap(),
+            OsString::from(r"C:\")
+        );
+        assert_eq!(
+            windows_explorer_raw_arg(OpenAction::Reveal, Path::new("C:/")).unwrap(),
+            OsString::from(r"/select,C:\")
+        );
+        assert_eq!(
+            windows_explorer_raw_arg(OpenAction::Open, Path::new(r"\\?\C:\")).unwrap(),
+            OsString::from(r"\\?\C:\")
+        );
+        assert_eq!(
+            windows_explorer_raw_arg(OpenAction::Open, Path::new(r"C:/Users/me/My Repo\")).unwrap(),
+            OsString::from(r#""C:\Users\me\My Repo""#)
+        );
+        assert_eq!(
+            windows_explorer_raw_arg(OpenAction::Reveal, Path::new(r"C:/Users/me/My Repo\"))
+                .unwrap(),
+            OsString::from(r#"/select,"C:\Users\me\My Repo""#)
+        );
+    }
+
+    #[test]
+    fn windows_explorer_rejects_embedded_quotes_and_newlines() {
+        for bad in [
+            r#"C:\Users\me\bad"file.txt"#,
+            "C:\\Users\\me\\bad\nfile.txt",
+            "C:\\Users\\me\\bad\rfile.txt",
+        ] {
+            let (recorder, calls, raw_calls) = RecordingSpawner::new_with_raw(SpawnResult::Ok);
+            let mut opener = CommandOpener::new(OsKind::Windows, Box::new(recorder));
+            assert!(
+                matches!(opener.reveal(Path::new(bad)), OpenerOutcome::NotLaunched(_)),
+                "path {bad:?} must be rejected instead of breaking out of quotes"
+            );
+            assert!(calls.borrow().is_empty() && raw_calls.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn windows_backslashes_units_normalizes_and_preserves_unpaired_utf16_surrogates() {
+        let mut units: Vec<u16> = "C:/Users/me/My Repo\\docs\\".encode_utf16().collect();
+        units.push(0xD800); // unpaired UTF-16 surrogate
+        units.extend(".txt".encode_utf16());
+        let got = normalize_windows_backslashes_units(&units).expect("drive path normalizes");
+        let mut expected: Vec<u16> = r"C:\Users\me\My Repo\docs\".encode_utf16().collect();
+        expected.push(0xD800);
+        expected.extend(".txt".encode_utf16());
+        assert_eq!(got, expected);
+
+        let unix: Vec<u16> = "/tmp/a/b".encode_utf16().collect();
+        assert_eq!(normalize_windows_backslashes_units(&unix), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_backslashes_preserves_unpaired_utf16_surrogates() {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        let mut units: Vec<u16> = "C:/Users/me/My Repo\\docs\\".encode_utf16().collect();
+        units.push(0xD800); // unpaired surrogate
+        units.extend(".txt".encode_utf16());
+        let path = PathBuf::from(OsString::from_wide(&units));
+        let normalized = windows_backslashes(&path);
+        let got: Vec<u16> = normalized.encode_wide().collect();
+        let mut expected: Vec<u16> = r"C:\Users\me\My Repo\docs\".encode_utf16().collect();
+        expected.push(0xD800);
+        expected.extend(".txt".encode_utf16());
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn unix_open_leaves_a_windows_looking_path_unchanged() {
+        let path = Path::new(r"C:/Users/me/My Repo\docs\example.pdf");
+        for os in [OsKind::Mac, OsKind::Linux] {
+            let argv = opener_argv(os, OpenAction::Open, path);
+            assert_eq!(
+                argv[1],
+                path.as_os_str(),
+                "{os:?} must not rewrite separators"
+            );
+        }
     }
 
     #[test]

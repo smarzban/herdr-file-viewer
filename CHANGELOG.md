@@ -8,6 +8,7 @@ All notable changes to this project are documented here. The format is based on
 ## [Unreleased]
 
 ### Fixed
+- On Windows, `O` and `R` pass native backslash paths and quote the path for Explorer (`/select,"<path>"`), so files in folders with spaces, commas, or `=` open and reveal instead of falling back to Documents. Thanks @oakbal (#227) → [usage](docs/usage.md#handing-a-file-off)
 - A repository can no longer run a program through a submodule `diff.external` (or, on older git, a submodule textconv) while a diff is shown. Nested submodule diffs stay a one-line gitlink summary. → [security](SECURITY.md)
 - A filter configured only inside a populated submodule no longer runs when the viewer reads status or a diff. Submodule worktrees are skipped during status and diff; changed submodule commits are still shown, and opening a submodule as the root inspects its files as usual. → [security](SECURITY.md) · [usage](docs/usage.md#git-awareness)
 - The `?` Keybindings list and the remappable-actions table now describe `L` as tree-scroll or line-select, and `Tab` as cycling tree, active preview, and pinned preview. → [keys](docs/keys.md) · [configuration](docs/configuration.md#keybindings)

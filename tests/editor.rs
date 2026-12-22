@@ -6,7 +6,7 @@ mod common;
 
 use common::TempDir;
 use herdr_file_viewer::editor::{EditorLauncher, SpawnError, Spawner};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
 
@@ -31,6 +31,13 @@ impl Spawner for FakeSpawner {
             return Err(SpawnError::NonZeroExit(detail));
         }
         Ok(())
+    }
+
+    fn spawn_raw_arg(&mut self, _program: &OsStr, _raw_arg: &OsStr) -> Result<(), SpawnError> {
+        Err(SpawnError::NotLaunched(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "editor fake spawner does not use raw args",
+        )))
     }
 }
 

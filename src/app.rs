@@ -812,6 +812,13 @@ impl Spawner for ProcessSpawner {
             Err(SpawnError::NonZeroExit(format!("{status}")))
         }
     }
+
+    fn spawn_raw_arg(&mut self, _program: &OsStr, _raw_arg: &OsStr) -> Result<(), SpawnError> {
+        Err(SpawnError::NotLaunched(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "raw-arg spawn is only supported by the OS opener",
+        )))
+    }
 }
 
 /// Spawns the OS opener **fire-and-forget**: the child is launched with stdio redirected to null
@@ -828,30 +835,59 @@ impl Spawner for ProcessSpawner {
 /// without waiting leaves the exited launcher as a **zombie** until the viewer itself exits, so a
 /// long session with many `O`/`R` presses would accumulate defunct processes (constitution §5,
 /// good plugin citizen). `wait()` runs off the input thread, so this stays non-blocking.
+fn spawn_opener_command(cmd: &mut Command) -> Result<(), SpawnError> {
+    // `spawn` (not `status`): launch and return immediately, never blocking the event loop.
+    let mut child = crate::proc::in_launch_dir(cmd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(SpawnError::NotLaunched)?;
+    // Reap the short-lived launcher off the input thread so it doesn't linger as a zombie.
+    // The thread ends as soon as the child exits (~immediately); its status is discarded
+    // (fire-and-forget). A failed reaper thread-spawn is non-fatal — worst case is the same
+    // zombie we accept today, never a blocked or crashed viewer.
+    let _ = std::thread::Builder::new()
+        .name("opener-reaper".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    Ok(())
+}
+
+#[cfg(windows)]
+fn opener_raw_command(program: &OsStr, raw_arg: &OsStr) -> Command {
+    use std::os::windows::process::CommandExt;
+    let mut cmd = Command::new(program);
+    cmd.raw_arg(raw_arg);
+    cmd
+}
+
 struct OpenerSpawner;
 impl Spawner for OpenerSpawner {
     fn spawn(&mut self, argv: &[OsString]) -> Result<(), SpawnError> {
         let (prog, args) = argv
             .split_first()
             .ok_or_else(|| SpawnError::NotLaunched(io::Error::other("empty opener command")))?;
-        // `spawn` (not `status`): launch and return immediately, never blocking the event loop.
-        let mut child = crate::proc::in_launch_dir(&mut Command::new(prog))
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(SpawnError::NotLaunched)?;
-        // Reap the short-lived launcher off the input thread so it doesn't linger as a zombie.
-        // The thread ends as soon as the child exits (~immediately); its status is discarded
-        // (fire-and-forget). A failed reaper thread-spawn is non-fatal — worst case is the same
-        // zombie we accept today, never a blocked or crashed viewer.
-        let _ = std::thread::Builder::new()
-            .name("opener-reaper".into())
-            .spawn(move || {
-                let _ = child.wait();
-            });
-        Ok(())
+        let mut cmd = Command::new(prog);
+        cmd.args(args);
+        spawn_opener_command(&mut cmd)
+    }
+
+    fn spawn_raw_arg(&mut self, program: &OsStr, raw_arg: &OsStr) -> Result<(), SpawnError> {
+        #[cfg(windows)]
+        {
+            let mut cmd = opener_raw_command(program, raw_arg);
+            spawn_opener_command(&mut cmd)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (program, raw_arg);
+            Err(SpawnError::NotLaunched(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Windows raw-arg spawn is only supported on Windows",
+            )))
+        }
     }
 }
 
@@ -1747,5 +1783,54 @@ mod tests {
             "the compact diff does NOT add line numbers: {:?}",
             r.diff
         );
+    }
+
+    /// Exercises the real Windows `OpenerSpawner::spawn_raw_arg` hand-off end to end: if
+    /// `raw_arg` were replaced with `.arg()`, Rust would CRT-quote the entire command line,
+    /// PowerShell would not execute `-Command`, and `/select,"<path>"` would not arrive unescaped.
+    #[cfg(windows)]
+    #[test]
+    fn opener_spawner_raw_arg_preserves_explorer_select_quoting_on_windows() {
+        let dir = tmp("win-raw-arg");
+        let part = dir.join("cmdline.part");
+        let out = dir.join("cmdline.txt");
+        let probe_path = Path::new(r"C:/Users/me/My Repo\docs\a,b=c.pdf");
+        let explorer_arg =
+            crate::opener::windows_explorer_raw_arg(crate::opener::OpenAction::Reveal, probe_path)
+                .unwrap();
+        let explorer_text = explorer_arg.to_str().unwrap();
+        assert_eq!(
+            explorer_text,
+            r#"/select,"C:\Users\me\My Repo\docs\a,b=c.pdf""#
+        );
+
+        let ps_escape = |p: &Path| p.display().to_string().replace('\'', "''");
+        let part_ps = ps_escape(&part);
+        let out_ps = ps_escape(&out);
+        let raw = OsString::from(format!(
+            "-NoProfile -NonInteractive -Command [IO.File]::WriteAllText('{part_ps}',[Environment]::CommandLine);Move-Item -LiteralPath '{part_ps}' -Destination '{out_ps}' # {explorer_text}"
+        ));
+        OpenerSpawner
+            .spawn_raw_arg(OsStr::new("powershell.exe"), &raw)
+            .expect("spawn powershell via OpenerSpawner::spawn_raw_arg");
+
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !out.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "powershell via OpenerSpawner::spawn_raw_arg did not write {out:?}"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let cmdline = std::fs::read_to_string(&out).unwrap();
+        assert!(
+            cmdline.contains(explorer_text),
+            "expected verbatim {explorer_text:?} in Win32 command line, got: {cmdline:?}"
+        );
+        assert!(
+            !cmdline.contains(r#""/select,"#),
+            "CRT outer quoting must not wrap /select,: {cmdline:?}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
