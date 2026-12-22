@@ -5152,6 +5152,217 @@ fn focus_gained_defers_the_reload_while_a_line_selection_is_open() {
     await_marker(&mut ctrl, "new0");
 }
 
+/// A non-git viewer over `files`, showing the first one's real bytes, with a recorded clipboard.
+fn file_content_controller(
+    dir: &TempDir,
+    files: &[(&str, &str)],
+) -> (Controller, Recorder<String>) {
+    for (name, body) in files {
+        std::fs::write(dir.path().join(name), body).unwrap();
+    }
+    let clipboard = common::RecordingClipboard::default();
+    let copied = clipboard.copied.clone();
+    let components = Components {
+        providers: Box::new(|_resolved| RootProviders {
+            git: Arc::new(StubGit::default()),
+            content: Box::new(FileContent),
+        }),
+        editor: Box::new(StubEditor::default()),
+        clipboard: Box::new(clipboard),
+        renderers: None,
+    };
+    let ctrl = Controller::new(
+        common::resolved(dir.path().to_path_buf(), false),
+        Baseline::Head,
+        components,
+    );
+    (ctrl, copied)
+}
+
+/// Open `L` on `a.txt`, then delete it elsewhere and regain focus. The document under the marker
+/// must stay, though the tree has moved on.
+fn delete_a_txt_under_line_select(dir: &TempDir, ctrl: &mut Controller) {
+    await_marker(ctrl, "alpha");
+    ctrl.enter_line_select_at_top();
+    assert!(ctrl.line_select_active(), "precondition: `L` is open");
+    std::fs::remove_file(dir.path().join("a.txt")).unwrap();
+    let seq = ctrl.render_seq();
+    ctrl.handle_focus_gained();
+    assert_eq!(ctrl.render_seq(), seq, "nothing renders under the marker");
+    assert!(flatten(ctrl.content()).contains("alpha"));
+    assert!(ctrl.line_select_active(), "the selection is not cancelled");
+}
+
+#[test]
+fn deleting_the_file_under_a_line_selection_keeps_what_y_and_enter_copy() {
+    // The confirm keys act on the lines on screen, not on the row the tree fell back to.
+    for (confirm, expected) in [('y', "alpha one"), ('\n', "a.txt:1")] {
+        let dir = TempDir::new();
+        let (mut ctrl, copied) = file_content_controller(
+            &dir,
+            &[("a.txt", "alpha one\nalpha two\n"), ("b.txt", "bravo\n")],
+        );
+        delete_a_txt_under_line_select(&dir, &mut ctrl);
+        assert_eq!(
+            ctrl.tree().selected().unwrap().path,
+            dir.path().join("b.txt"),
+            "the tree shows the deletion"
+        );
+
+        ctrl.handle_line_select_key(key(match confirm {
+            '\n' => KeyCode::Enter,
+            c => KeyCode::Char(c),
+        }));
+        assert_eq!(*copied.lock().unwrap(), [expected]);
+
+        // Closed now, so the next focus-gain catches up, although the selection no longer moves.
+        ctrl.handle_focus_gained();
+        await_marker(&mut ctrl, "bravo");
+        let seq = ctrl.render_seq();
+        ctrl.handle_focus_gained();
+        assert_eq!(ctrl.render_seq(), seq, "caught up once, not on every focus");
+    }
+}
+
+#[test]
+fn deleting_the_only_file_under_a_line_selection_keeps_its_lines() {
+    // The fallback is an empty tree, whose "No files" guidance must not replace the document.
+    let dir = TempDir::new();
+    let (mut ctrl, copied) = file_content_controller(&dir, &[("a.txt", "alpha one\n")]);
+    delete_a_txt_under_line_select(&dir, &mut ctrl);
+    assert!(ctrl.tree().selected().is_none());
+
+    ctrl.handle_line_select_key(key(KeyCode::Char('y')));
+    assert_eq!(*copied.lock().unwrap(), ["alpha one"]);
+    ctrl.handle_focus_gained();
+    assert_eq!(flatten(ctrl.content()), "No files");
+}
+
+#[test]
+fn deleting_the_file_under_an_annotation_editor_annotates_the_file_that_was_selected() {
+    // Both orders: the editor already open when focus returns, and opened from `L` afterwards.
+    for editor_first in [true, false] {
+        let dir = TempDir::new();
+        let (mut ctrl, _) =
+            file_content_controller(&dir, &[("a.txt", "alpha one\n"), ("b.txt", "bravo\n")]);
+        if editor_first {
+            await_marker(&mut ctrl, "alpha");
+            ctrl.enter_line_select_at_top();
+            ctrl.handle_line_select_key(key(KeyCode::Char('a')));
+            std::fs::remove_file(dir.path().join("a.txt")).unwrap();
+            let seq = ctrl.render_seq();
+            ctrl.handle_focus_gained();
+            assert_eq!(ctrl.render_seq(), seq, "nothing renders under the editor");
+        } else {
+            delete_a_txt_under_line_select(&dir, &mut ctrl);
+            ctrl.handle_line_select_key(key(KeyCode::Char('a')));
+        }
+        assert!(ctrl.annotation_editor().is_some());
+        assert!(flatten(ctrl.content()).contains("alpha"));
+
+        ctrl.handle_annotation_editor_key(key(KeyCode::Char('n')));
+        ctrl.handle_annotation_editor_key(key(KeyCode::Enter));
+        let notes = ctrl.annotations().ordered();
+        assert_eq!(notes.len(), 1, "editor_first={editor_first}");
+        assert_eq!(notes[0].target().path(), Path::new("a.txt"));
+
+        ctrl.handle_focus_gained();
+        await_marker(&mut ctrl, "bravo");
+    }
+}
+
+#[test]
+fn a_tree_wheel_at_the_edge_catches_up_a_render_deferred_under_a_line_selection() {
+    // The fallback row is the only one, so the wheel cannot move and would otherwise skip the
+    // render the pane is still owed.
+    let dir = TempDir::new();
+    let (mut ctrl, _) =
+        file_content_controller(&dir, &[("a.txt", "alpha one\n"), ("b.txt", "bravo\n")]);
+    ctrl.set_pane_geometry(wide_geometry());
+    delete_a_txt_under_line_select(&dir, &mut ctrl);
+    ctrl.handle_line_select_key(key(KeyCode::Esc));
+
+    ctrl.handle_mouse(mouse(MouseEventKind::ScrollDown, 5, 2));
+    await_marker(&mut ctrl, "bravo");
+    let seq = ctrl.render_seq();
+    ctrl.handle_mouse(mouse(MouseEventKind::ScrollDown, 5, 2));
+    assert_eq!(ctrl.render_seq(), seq, "the edge skip applies again");
+}
+
+#[test]
+fn a_resize_under_a_line_selection_does_not_swap_in_the_fallback_file() {
+    // The tree fell back to a markdown file, which reflows on a width change. The pane shows
+    // `a.txt` under an open marker, so the resize must not render the markdown into it.
+    let dir = TempDir::new();
+    let (mut ctrl, copied) =
+        file_content_controller(&dir, &[("a.txt", "alpha one\n"), ("b.md", "bravo\n")]);
+    ctrl.set_content_viewport(40, 10);
+    delete_a_txt_under_line_select(&dir, &mut ctrl);
+
+    let seq = ctrl.render_seq();
+    ctrl.set_content_viewport(60, 10);
+    assert_eq!(ctrl.render_seq(), seq, "no reflow under the marker");
+    ctrl.handle_line_select_key(key(KeyCode::Char('y')));
+    assert_eq!(*copied.lock().unwrap(), ["alpha one"]);
+
+    ctrl.set_content_viewport(50, 10);
+    await_marker(&mut ctrl, "bravo");
+}
+
+#[test]
+fn baseline_toggle_then_jump_reaches_a_file_created_since() {
+    // `b` recomputes the changed-set, which can name a file the cached listing predates. It has to
+    // re-read the tree too, or `]` finds no row for it. At the root, so no folder opens (which
+    // would re-read by itself).
+    let dir = TempDir::new();
+    std::fs::write(dir.path().join("a.rs"), "x\n").unwrap();
+    let git = StubGit {
+        changed: BTreeMap::from([(PathBuf::from("new.rs"), Status::Untracked)]),
+        ..Default::default()
+    };
+    let (mut ctrl, _, _) = controller(dir.path(), true, git, false);
+    assert_eq!(visible_names(&ctrl), ["a.rs"], "the listing is cached");
+    std::fs::write(dir.path().join("new.rs"), "x\n").unwrap();
+    assert_eq!(visible_names(&ctrl), ["a.rs"], "precondition: still cached");
+
+    ctrl.handle(Intent::ToggleBaseline);
+    ctrl.handle(Intent::NextChanged);
+    assert_eq!(
+        ctrl.tree().selected().unwrap().path,
+        dir.path().join("new.rs")
+    );
+}
+
+#[test]
+fn a_plain_directory_outside_a_repo_re_reads_on_each_refresh_point() {
+    type Refresh = fn(&mut Controller);
+    let points: [(&str, Refresh); 3] = [
+        ("r", |c| {
+            c.handle(Intent::Refresh);
+        }),
+        ("focus-gain", |c| {
+            c.handle_focus_gained();
+        }),
+        ("editor return", |c| {
+            c.handle(Intent::OpenInEditor);
+        }),
+    ];
+    for (name, refresh) in points {
+        let dir = TempDir::new();
+        std::fs::write(dir.path().join("a.txt"), "x").unwrap();
+        std::fs::write(dir.path().join("z.txt"), "x").unwrap();
+        let (mut ctrl, changed_calls, _) = controller(dir.path(), false, StubGit::default(), false);
+        assert_eq!(visible_names(&ctrl), ["a.txt", "z.txt"]);
+
+        std::fs::write(dir.path().join("new.txt"), "x").unwrap();
+        std::fs::remove_file(dir.path().join("z.txt")).unwrap();
+        assert_eq!(visible_names(&ctrl), ["a.txt", "z.txt"], "{name}: cached");
+        refresh(&mut ctrl);
+        assert_eq!(visible_names(&ctrl), ["a.txt", "new.txt"], "{name}");
+        assert!(changed_calls.lock().unwrap().is_empty(), "{name}: no git");
+    }
+}
+
 #[test]
 fn focus_gained_reload_keeps_a_committed_search() {
     // A reload is not a navigation: the committed search survives, recomputed on the new body.

@@ -569,8 +569,8 @@ where
 }
 
 /// Draw (only when something changed), read one input (or time out), drain renders; repeat
-/// until the Close intent. Drawing only when `dirty` avoids re-walking the filesystem (the
-/// tree enumeration in `view_state`) on every idle tick. Backend size reconciliation also catches
+/// until the Close intent. Drawing only when `dirty` avoids rebuilding every visible
+/// tree row in `view_state` on every idle tick. Backend size reconciliation also catches
 /// a startup resize whose notification arrived before input polling was initialized.
 fn event_loop(terminal: &mut DefaultTerminal, controller: &mut Controller) -> io::Result<()> {
     let mut cwd_root = PathBuf::new();

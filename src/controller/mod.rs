@@ -1005,6 +1005,12 @@ pub struct Controller {
     /// [`dispatch_render`]: Controller::dispatch_render
     /// [`dispatch_reflow`]: Controller::dispatch_reflow
     preview_stamp: Option<PreviewStamp>,
+    /// A focus-gain moved the selection while the displayed document was held
+    /// ([`preview_held`](Self::preview_held)), so the pane still shows the previous file. The next
+    /// focus-gain, tree move or reflow renders the selection; [`dispatch_render`] clears it.
+    ///
+    /// [`dispatch_render`]: Controller::dispatch_render
+    render_deferred: bool,
     /// HEAD's commit id, read with the branch at launch, re-root and every git refresh. `None`
     /// outside a repo or before the first commit. Stamped onto a diff preview so focus-gain can
     /// tell that HEAD moved under it.
@@ -1227,6 +1233,7 @@ impl Controller {
             project_search_latest,
             reflow_seq: None,
             preview_stamp: None,
+            render_deferred: false,
             head_oid,
             geom: PaneGeometry::default(),
             last_click: None,
@@ -2141,12 +2148,12 @@ impl Controller {
     /// Presenter's, from the live frame width.
     pub fn view_state(&self) -> ViewState {
         // Build the visible node list once and read the selection from it, rather than calling
-        // `tree.selected()` (which re-runs the gitignore-aware filesystem walk) a second time
+        // `tree.selected()` (which builds the whole list again) a second time
         // for the wrap decision — `visible_nodes()` is the hot, per-frame path.
         let nodes = self.tree.visible_nodes();
         let selected = self.tree.cursor_in(&nodes);
         // Active wrapping follows the settled display's captured presentation (so layout and
-        // scrolling stay in lockstep without re-walking the filesystem on every scroll), and falls
+        // scrolling stay in lockstep without rebuilding the rows on every scroll), and falls
         // back to the selected node while a render is still in flight or no file is loaded.
         let wrap = self.active_wrap_with(nodes.get(selected));
         // The wrapped-aware content row total, so the content vertical scrollbar sizes/positions
@@ -3891,7 +3898,17 @@ impl Controller {
     /// doesn't flash; the worker collapses the backlog so only the final state renders. [`poll`]
     /// applies the result by `seq` and, seeing it flagged in `reflow_seq`, keeps the scroll and
     /// recomputes an active search.
+    ///
+    /// A held document ([`preview_held`](Self::preview_held)) is left alone. An unheld one that
+    /// focus-gain left on another file than the selection gets the fresh render it is owed, since
+    /// its scroll and search mean nothing on the selected file.
     fn dispatch_reflow(&mut self, path: PathBuf, mode: ViewMode) {
+        if self.preview_held() {
+            return;
+        }
+        if self.render_deferred {
+            return self.dispatch_render();
+        }
         self.latest_seq += 1;
         let seq = self.latest_seq;
         self.reflow_seq = Some(seq);
@@ -3962,6 +3979,7 @@ impl Controller {
         // range painted. (apply_open_target re-arms it after its own dispatch.)
         self.open_range_flash = None;
         self.preview_stamp = None;
+        self.render_deferred = false;
 
         let Some(node) = self.tree.selected() else {
             // No visible node: an empty tree or a filter (changed-only, gitignore, etc.)
@@ -4736,6 +4754,76 @@ mod tests {
         };
         ctrl.apply_open_target(&target);
         assert!(ctrl.open_range_flash_lines().is_none());
+    }
+
+    /// The wrap state and scroll extent follow the settled document, not the tree's selection. The
+    /// integration test (`external_file_replacement_keeps_wrap_and_scroll_extent_consistent`)
+    /// replaces the file on disk, but the tree caches its listing, so its selection no longer moves
+    /// there. Dropping the cache directly puts the tree on the replacement, of the other wrap
+    /// default, while the old document is still up. Verified to fail with `active_wrap` reading
+    /// `effective_wrap()` for a document.
+    #[test]
+    fn wrap_and_extent_follow_the_document_when_the_tree_already_sees_its_replacement() {
+        struct LongLines;
+        impl ContentProvider for LongLines {
+            fn render(&self, _p: &Path, _m: ViewMode, _d: Option<&str>) -> RenderResult {
+                RenderResult {
+                    content: Text::raw(format!("{}\n", "w".repeat(180)).repeat(50)),
+                    notices: Vec::new(),
+                    source: None,
+                }
+            }
+        }
+        for (initial, replacement, wrap) in [("a.md", "b.rs", true), ("a.rs", "b.md", false)] {
+            let root = std::env::temp_dir().join(format!(
+                "hfv-wrap-{}-{:?}-{initial}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(root.join(initial), "x").unwrap();
+            let resolved = Resolved {
+                repo_root: None,
+                root: root.clone(),
+                is_git_repo: false,
+                is_worktree: false,
+                base_branch: None,
+            };
+            let components = Components {
+                providers: Box::new(|_r: &Resolved| RootProviders {
+                    git: Arc::new(StubGit),
+                    content: Box::new(LongLines),
+                }),
+                editor: Box::new(StubEditor),
+                clipboard: Box::new(StubClipboard),
+                renderers: None,
+            };
+            let mut ctrl = Controller::new(resolved, Baseline::Head, components);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while ctrl.active_document().is_none() {
+                ctrl.poll();
+                assert!(Instant::now() < deadline, "{initial} never rendered");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            ctrl.active_interaction.viewport_width = 30;
+            ctrl.active_interaction.viewport_height = 12;
+            let extent = ctrl.content_v_max();
+            assert_eq!(ctrl.view_state().active.wrap, wrap);
+
+            std::fs::remove_file(root.join(initial)).unwrap();
+            std::fs::write(root.join(replacement), "x").unwrap();
+            ctrl.tree.invalidate_disk_cache();
+            assert_eq!(
+                ctrl.tree.selected().unwrap().path,
+                root.join(replacement),
+                "precondition: the tree is on the replacement"
+            );
+
+            assert_eq!(ctrl.view_state().active.wrap, wrap, "{initial}: drawn wrap");
+            assert_eq!(ctrl.active_wrap(), wrap, "{initial}: scroll wrap");
+            assert_eq!(ctrl.content_v_max(), extent, "{initial}: extent");
+            let _ = std::fs::remove_dir_all(&root);
+        }
     }
 
     /// Open-target with `:line` must queue goto and, after the render lands, scroll past the top.

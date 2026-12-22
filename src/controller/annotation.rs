@@ -278,14 +278,7 @@ impl Controller {
         let Some(snapshot) = self.modal.line_select().copied() else {
             return Effects::noop();
         };
-        let Some(node) = self
-            .tree
-            .selected()
-            .filter(|node| node.kind == NodeKind::File)
-        else {
-            return Effects::noop();
-        };
-        let Some(rel) = self.rel(&node.path) else {
+        let Some(rel) = self.displayed_file() else {
             return Effects::noop();
         };
         let (start, end) = snapshot.selection();

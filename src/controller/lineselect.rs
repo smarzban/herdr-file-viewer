@@ -409,7 +409,15 @@ impl Controller {
             .join("\n")
     }
 
-    /// Copy the current line reference for the selected file to the clipboard and close the mode
+    /// The root-relative path of the file whose lines are on screen: what a line selection's
+    /// numbers index. Not the tree's selection, which a focus-gain can move under an open
+    /// selection when the file is deleted elsewhere. `None` when no file preview is displayed.
+    pub(super) fn displayed_file(&self) -> Option<PathBuf> {
+        self.active_document()
+            .map(|doc| doc.origin().root_relative_path().to_path_buf())
+    }
+
+    /// Copy the current line reference for the displayed file to the clipboard and close the mode
     /// (the `Enter` confirm; `y`/`Y` copy the CONTENT instead, see
     /// [`copy_line_content`](Self::copy_line_content)). Mirrors [`copy_path`](Controller::copy_path):
     /// build the `path:line` / `path:start-end` reference, run it through
@@ -420,31 +428,21 @@ impl Controller {
     /// the drag's line range is exactly [`line_selection`](Self::line_selection).
     ///
     /// Guards the no-real-file case exactly as [`copy_line_content`](Self::copy_line_content)
-    /// does: no active selection or a non-file node ⇒ copy nothing, [`Effects::noop`] — never
+    /// does: no active selection or no displayed file ⇒ copy nothing, [`Effects::noop`] — never
     /// fabricate a reference. Read-only (AC-17): touches only the clipboard and in-memory
     /// notice / modal state. The mode closes on **both** `Ok` and `Err` (via
     /// [`exit_line_select`](Self::exit_line_select)) so `Enter` is a completed action.
     pub fn copy_line_reference(&mut self) -> Effects {
-        // Both an active selection AND a selected file node are required; otherwise there is no
+        // Both an active selection AND a displayed file are required; otherwise there is no
         // reference to copy — do not fabricate one.
         let Some((start, end)) = self.line_selection() else {
             return Effects::noop();
         };
-        let Some(rel_path) = self
-            .tree
-            .selected()
-            .filter(|node| node.kind == NodeKind::File)
-            .map(|node| {
-                self.rel(&node.path)
-                    .unwrap_or_else(|| node.path.clone())
-                    .to_string_lossy()
-                    .into_owned()
-            })
-        else {
+        let Some(rel_path) = self.displayed_file() else {
             return Effects::noop();
         };
 
-        let raw = format_line_reference(&rel_path, start, end);
+        let raw = format_line_reference(&rel_path.to_string_lossy(), start, end);
         // Sanitize the WHOLE reference before it reaches the clipboard OR the notice (AC-16) — the
         // path segment is untrusted, exactly as in `copy_path`.
         let text = crate::text_layout::sanitize_control(&raw);
@@ -465,25 +463,20 @@ impl Controller {
     /// ("Copied line 5" / "Copied lines 5-8" / "Copied selection" on `Ok`; a failure message on
     /// `Err`, AC-10/AC-11).
     ///
-    /// Guards the no-real-file case: the mode can be open without a selected *file* node (the
-    /// guidance screen is non-empty), so if there is no active selection or the selected node is
-    /// not a file, copy nothing and return [`Effects::noop`] rather than copy the guidance text.
+    /// Guards the no-real-file case: the mode can be open without a displayed file (the guidance
+    /// screen is non-empty), so if there is no active selection or no file preview is up, copy nothing and return [`Effects::noop`] rather than copy the guidance text.
     /// Read-only (AC-17): touches only the clipboard and in-memory notice / modal state.
     ///
     /// The mode closes on **both** `Ok` and `Err` (via [`exit_line_select`](Self::exit_line_select))
     /// so the confirm is a completed action that returns to normal navigation — consistent with the
     /// finder/picker/prompt confirm paths; the notice conveys the outcome.
     pub fn copy_line_content(&mut self) -> Effects {
-        // Both an active selection AND a selected file node are required; otherwise there is no
+        // Both an active selection AND a displayed file are required; otherwise there is no
         // file content to copy: do not copy the non-file guidance screen.
         let Some((start, end)) = self.line_selection() else {
             return Effects::noop();
         };
-        let is_file = self
-            .tree
-            .selected()
-            .is_some_and(|node| node.kind == NodeKind::File);
-        if !is_file {
+        if self.active_document().is_none() {
             return Effects::noop();
         }
 
