@@ -598,19 +598,24 @@ mod tests {
         assert!(scattered.len() * query.len() > MAX_DP_CELLS);
         assert_eq!(match_and_rank(&query, &[scattered, tight]), vec![1, 0]);
 
-        // Prove the `MAX_DP_CELLS` fallback actually ran (not the optimal DP): on a long path with
-        // an early scattered `t...n` followed by a later consecutive `_tn`, greedy locks onto the
-        // first `t...n` window while full DP would jump to `_tn`.
-        let mut early_and_late = format!("{}t_x_x_x_x_n", "a".repeat(2_500));
-        early_and_late.push_str("_".repeat(100).as_str());
-        early_and_late.push_str("tn.rs");
-        let early_only = format!("{}t_x_x_x_x_n.rs", "a".repeat(2_500));
+        // Prove the `MAX_DP_CELLS` fallback actually ran (not the optimal DP): `early_and_late`
+        // starts with a 2,200-char gap between `t` and `n` (which greedy locks onto because
+        // `first_pos[n - 1]` lands at the first `n`), followed by a zero-gap `_<30 a's>tn` copy
+        // at the tail. Greedy scores the early 2,200-char gap identically to `early_only` (< 0),
+        // whereas deleting the fallback lets optimal DP pick the tail copy (score > 0) and fails.
+        let early_only = format!("{}t{}n", "a".repeat(30), "x".repeat(2_200));
+        let early_and_late = format!("{early_only}_{}tn", "a".repeat(30));
+        assert!(early_and_late.len() * query.len() > MAX_DP_CELLS);
         let mut scorer = Scorer::new(&query);
         let score_both = scorer.score_str(&early_and_late).unwrap();
         let score_early = scorer.score_str(&early_only).unwrap();
         assert_eq!(
             score_both, score_early,
             "oversized path must take the linear-time greedy fallback over the early window"
+        );
+        assert!(
+            score_both < 0,
+            "greedy fallback must score the early 2,200-char gap, not the zero-gap tail: {score_both}"
         );
     }
 
