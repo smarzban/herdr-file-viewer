@@ -60,7 +60,9 @@ a file or a second entry.
 
 Press `f` to open a **fuzzy finder** over every file in the tree (`.gitignore`-aware). Type to
 filter, `↑`/`↓` to move, `Enter` to open, and `Esc` to cancel. This is faster than scrolling the
-tree in a large repo. Confirming from a pinned preview moves focus to the active preview where the
+tree in a large repo. Results use fzf-style scoring: a match inside the file name comes before a
+match that needs folder names, and consecutive letters or word starts rank higher (with shorter
+paths breaking ties). Confirming from a pinned preview moves focus to the active preview where the
 chosen file opens.
 
 The prompt opens immediately while a fresh index is built in the background, so you can type,

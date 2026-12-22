@@ -90,3 +90,87 @@ fn result_is_deterministic() {
     let b = match_and_rank("app", &candidates);
     assert_eq!(a, b, "result must be deterministic");
 }
+
+// fzf-style scoring: letters typed in a row outrank a shorter path whose letters are scattered.
+#[test]
+fn consecutive_letters_outrank_a_shorter_scattered_match() {
+    let candidates = vec!["sweet.rs".to_string(), "settings.rs".to_string()];
+    let result = match_and_rank("set", &candidates);
+    assert_eq!(result, vec![1, 0], "settings.rs must rank above sweet.rs");
+}
+
+// fzf-style scoring: a word-start hit outranks a mid-word hit of the same length.
+#[test]
+fn word_start_letters_outrank_mid_word_letters() {
+    let candidates = vec!["oxfvx.rs".to_string(), "file_view.rs".to_string()];
+    let result = match_and_rank("fv", &candidates);
+    assert_eq!(result, vec![1, 0], "file_view.rs must rank above oxfvx.rs");
+}
+
+// fzf-style scoring: camelCase word starts outrank scattered/mid-word hits, and word-start
+// prefixes outrank embedded substrings (e.g. `src/config.rs` over `.editorconfig`).
+#[test]
+fn word_start_and_camel_case_outrank_mid_word_substrings() {
+    let candidates = vec![".editorconfig".to_string(), "src/config.rs".to_string()];
+    assert_eq!(
+        match_and_rank("conf", &candidates),
+        vec![1, 0],
+        "src/config.rs must rank above .editorconfig"
+    );
+
+    let camel = vec!["oxfvx.rs".to_string(), "FileView.rs".to_string()];
+    assert_eq!(
+        match_and_rank("fv", &camel),
+        vec![1, 0],
+        "FileView.rs camelCase start must rank above oxfvx.rs"
+    );
+}
+
+// Case folding covers non-ASCII letters too without normalizing accents (`a` never matches `ä`).
+#[test]
+fn non_ascii_letters_match_case_insensitively() {
+    let candidates = vec!["docs/ÉTÉ.md".to_string(), "docs/äpfel.md".to_string()];
+    assert_eq!(match_and_rank("été", &candidates), vec![0]);
+    assert!(
+        match_and_rank("a", &candidates).is_empty(),
+        "normalization stays off: ASCII `a` must not match `ä`"
+    );
+}
+
+// "settings" must put settings.json above a script whose path only scatters those letters.
+#[test]
+fn settings_query_ranks_settings_json_above_git_init_gate_script() {
+    let candidates = vec![
+        "hooks/tests/test_git_init_gate.sh".to_string(),
+        "settings.json".to_string(),
+        "hooks/settings.json".to_string(),
+    ];
+    let result = match_and_rank("settings", &candidates);
+    assert_eq!(result, vec![1, 2, 0]);
+}
+
+// Equal scores break ties by shorter total path length, regardless of candidate order.
+#[test]
+fn equal_score_ties_break_by_shorter_path() {
+    let candidates = vec![
+        "deep/nested/dir/settings.json".to_string(),
+        "a/settings.json".to_string(),
+        "settings.json".to_string(),
+    ];
+    assert_eq!(
+        match_and_rank("settings", &candidates),
+        vec![2, 1, 0],
+        "shorter path must win when basename scores are identical"
+    );
+}
+
+// Distinct paths with identical tier, score, and path length keep their input order.
+#[test]
+fn equal_score_and_length_ties_preserve_input_order() {
+    let candidates = vec!["beta/config.rs".to_string(), "alfa/config.rs".to_string()];
+    assert_eq!(
+        match_and_rank("conf", &candidates),
+        vec![0, 1],
+        "equal score and equal length must preserve input order"
+    );
+}

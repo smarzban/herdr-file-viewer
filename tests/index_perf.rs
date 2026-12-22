@@ -100,14 +100,17 @@ fn fuzzy_match_scales_linearly() {
     let candidates_2n = index::build(dir_2n.path());
     assert!(candidates_2n.len() >= DIRS * 2 * FILES_PER_DIR);
 
-    // "apprs" exercises the subsequence path on realistic filenames.
+    // "mdrs" matches every `pkgNNN/module_NNN.rs` path, exercising full scoring and ranking (not
+    // only the rejection prefilter).
     let t = Instant::now();
-    let _ = fuzzy::match_and_rank("apprs", &candidates_n);
+    let matched_n = fuzzy::match_and_rank("mdrs", &candidates_n);
     let elapsed_n = t.elapsed();
+    assert_eq!(matched_n.len(), candidates_n.len());
 
     let t = Instant::now();
-    let _ = fuzzy::match_and_rank("apprs", &candidates_2n);
+    let matched_2n = fuzzy::match_and_rank("mdrs", &candidates_2n);
     let elapsed_2n = t.elapsed();
+    assert_eq!(matched_2n.len(), candidates_2n.len());
 
     let bound = scaled(elapsed_n.max(MIN_BASE), RATIO_SLACK);
     assert!(
