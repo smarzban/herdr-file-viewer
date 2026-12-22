@@ -1804,12 +1804,11 @@ mod tests {
             r#"/select,"C:\Users\me\My Repo\docs\a,b=c.pdf""#
         );
 
+        let ps_escape = |p: &Path| p.display().to_string().replace('\'', "''");
+        let part_ps = ps_escape(&part);
+        let out_ps = ps_escape(&out);
         let raw = OsString::from(format!(
-            "-NoProfile -NonInteractive -Command [IO.File]::WriteAllText('{}',[Environment]::CommandLine);Move-Item -LiteralPath '{}' -Destination '{}' # {}",
-            part.display(),
-            part.display(),
-            out.display(),
-            explorer_text,
+            "-NoProfile -NonInteractive -Command [IO.File]::WriteAllText('{part_ps}',[Environment]::CommandLine);Move-Item -LiteralPath '{part_ps}' -Destination '{out_ps}' # {explorer_text}"
         ));
         OpenerSpawner
             .spawn_raw_arg(OsStr::new("powershell.exe"), &raw)
