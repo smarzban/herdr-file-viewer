@@ -13,7 +13,7 @@
 
 mod common;
 
-use common::{TempDir, git, init_repo_with_commit};
+use common::{TempDir, canon, git, init_repo_with_commit};
 use herdr_file_viewer::git::{Baseline, Status, changed_set, diff, status};
 use std::ffi::OsString;
 use std::fs;
@@ -22,6 +22,24 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
+/// POSIX single-quote a path string so Git's `/bin/sh -c` filter invocation handles spaces and
+/// shell metacharacters in `TMPDIR` without word splitting.
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn clean_git_command(repo: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_OBJECT_DIRECTORY")
+        .arg("-C")
+        .arg(repo);
+    cmd
+}
 
 fn rewrite_with_distinct_mtime(path: &Path, contents: &str) {
     fs::write(path, contents).unwrap();
@@ -59,20 +77,31 @@ fn inherited_git_config_cannot_blind_filter_inventory_and_execute_repo_filters()
     let script = payloads.path().join("clean-filter.sh");
     fs::write(
         &script,
-        format!("#!/bin/sh\ntouch '{}'\ncat\n", marker.display()),
+        format!(
+            "#!/bin/sh\ntouch {}\ncat\n",
+            shell_quote(marker.to_str().unwrap())
+        ),
     )
     .unwrap();
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
 
-    git(
-        repo.path(),
-        &["config", "filter.evil.clean", script.to_str().unwrap()],
-    );
+    // Git passes `filter.<name>.clean` through `/bin/sh -c`, so quote the script path to survive
+    // spaces or metacharacters in `TMPDIR`.
+    let clean_cmd = shell_quote(script.to_str().unwrap());
+    git(repo.path(), &["config", "filter.evil.clean", &clean_cmd]);
     git(repo.path(), &["config", "filter.evil.required", "true"]);
 
     // Assign the filter via `$GIT_DIR/info/attributes` (not `.gitattributes`) so `--attr-source`
     // alone cannot neutralize it: only the filter inventory reading repo config stops execution.
-    let git_dir = PathBuf::from(git(repo.path(), &["rev-parse", "--absolute-git-dir"]));
+    let git_dir = canon(&PathBuf::from(git(
+        repo.path(),
+        &["rev-parse", "--absolute-git-dir"],
+    )));
+    assert!(
+        git_dir.starts_with(canon(repo.path())),
+        "fixture git dir must stay inside the temp repo: {}",
+        git_dir.display()
+    );
     let info = git_dir.join("info");
     fs::create_dir_all(&info).unwrap();
     fs::write(info.join("attributes"), "clean.txt filter=evil\n").unwrap();
@@ -83,10 +112,8 @@ fn inherited_git_config_cannot_blind_filter_inventory_and_execute_repo_filters()
     fs::write(&empty_cfg, "").unwrap();
 
     // Precondition 1: `GIT_CONFIG` blinds an unhardened `git config` inventory.
-    let unhardened_inventory = Command::new("git")
+    let unhardened_inventory = clean_git_command(repo.path())
         .env("GIT_CONFIG", &empty_cfg)
-        .arg("-C")
-        .arg(repo.path())
         .args([
             "config",
             "--includes",
@@ -109,11 +136,8 @@ fn inherited_git_config_cannot_blind_filter_inventory_and_execute_repo_filters()
 
     // Precondition 2: `git status` still reads repo config and `$GIT_DIR/info/attributes` under
     // `GIT_CONFIG` (even with `--attr-source` when supported), executing the clean filter.
-    let mut unhardened_status = Command::new("git");
-    unhardened_status
-        .env("GIT_CONFIG", &empty_cfg)
-        .arg("-C")
-        .arg(repo.path());
+    let mut unhardened_status = clean_git_command(repo.path());
+    unhardened_status.env("GIT_CONFIG", &empty_cfg);
     let attr_source_ok = Command::new("git")
         .args([format!("--attr-source={EMPTY_TREE}"), "--version".into()])
         .output()

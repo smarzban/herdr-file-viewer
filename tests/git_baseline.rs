@@ -859,13 +859,19 @@ fn promisor_lazy_fetch_is_not_executed() {
 
     let tools = TempDir::new();
     let marker = tools.path().join("LAZY_PWNED");
+    let shell_quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+    let script_body = format!(
+        "#!/bin/sh\ntouch {}\nexit 1\n",
+        shell_quote(marker.to_str().unwrap())
+    );
     let script = tools.path().join("payload.sh");
-    fs::write(
-        &script,
-        format!("#!/bin/sh\ntouch '{}'\nexit 1\n", marker.display()),
-    )
-    .unwrap();
+    fs::write(&script, &script_body).unwrap();
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    // `ext::` splits its command string on whitespace without shell quoting, so keep its helper
+    // at a space-free relative path inside `.git/` (not a worktree file) to survive spaced TMPDIR.
+    let ext_script = repo.path().join(".git").join("ext-payload.sh");
+    fs::write(&ext_script, &script_body).unwrap();
+    fs::set_permissions(&ext_script, fs::Permissions::from_mode(0o755)).unwrap();
 
     git(
         repo.path(),
@@ -877,20 +883,33 @@ fn promisor_lazy_fetch_is_not_executed() {
     );
     git(repo.path(), &["config", "remote.origin.promisor", "true"]);
     let fake_remote = tools.path().join("fake-remote");
-    let ext_url = format!("ext::{}", script.display());
+    let quoted_script = shell_quote(script.to_str().unwrap());
+
+    let clean_git = |dir: &Path| {
+        let mut cmd = Command::new("git");
+        cmd.env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_OBJECT_DIRECTORY")
+            .env_remove("GIT_CONFIG")
+            .arg("-C")
+            .arg(dir);
+        cmd
+    };
 
     let vectors: [(&str, Vec<(&str, &str)>); 3] = [
         (
             "uploadpack",
             vec![
                 ("remote.origin.url", fake_remote.to_str().unwrap()),
-                ("remote.origin.uploadpack", script.to_str().unwrap()),
+                ("remote.origin.uploadpack", quoted_script.as_str()),
             ],
         ),
         (
             "ext::",
             vec![
-                ("remote.origin.url", ext_url.as_str()),
+                ("remote.origin.url", "ext::./.git/ext-payload.sh"),
                 ("protocol.ext.allow", "always"),
             ],
         ),
@@ -898,7 +917,7 @@ fn promisor_lazy_fetch_is_not_executed() {
             "sshCommand",
             vec![
                 ("remote.origin.url", "ssh://example.invalid/repo.git"),
-                ("core.sshCommand", script.to_str().unwrap()),
+                ("core.sshCommand", quoted_script.as_str()),
             ],
         ),
     ];
@@ -910,10 +929,7 @@ fn promisor_lazy_fetch_is_not_executed() {
             "protocol.ext.allow",
             "core.sshCommand",
         ] {
-            let _ = Command::new("git")
-                .env_remove("GIT_CONFIG")
-                .arg("-C")
-                .arg(repo.path())
+            let _ = clean_git(repo.path())
                 .args(["config", "--unset-all", key])
                 .output();
         }
@@ -922,14 +938,11 @@ fn promisor_lazy_fetch_is_not_executed() {
         }
         // Precondition: unhardened git really invokes the payload on this Git build, so the
         // negative assertion below cannot pass vacuously.
-        let _ = Command::new("git")
-            .env_remove("GIT_CONFIG")
+        let _ = clean_git(repo.path())
             .env_remove("GIT_NO_LAZY_FETCH")
             .env_remove("GIT_ALLOW_PROTOCOL")
             .env_remove("GIT_SSH_COMMAND")
             .env_remove("GIT_SSH")
-            .arg("-C")
-            .arg(repo.path())
             .args(["diff", "--no-ext-diff", "--no-textconv"])
             .output()
             .expect("run unhardened git diff");
@@ -977,10 +990,7 @@ fn promisor_lazy_fetch_is_not_executed() {
 
     // Also drop HEAD's tree so `git status` itself encounters a missing promisor object.
     for key in ["protocol.ext.allow", "core.sshCommand"] {
-        let _ = Command::new("git")
-            .env_remove("GIT_CONFIG")
-            .arg("-C")
-            .arg(repo.path())
+        let _ = clean_git(repo.path())
             .args(["config", "--unset-all", key])
             .output();
     }
@@ -990,21 +1000,14 @@ fn promisor_lazy_fetch_is_not_executed() {
     );
     git(
         repo.path(),
-        &[
-            "config",
-            "remote.origin.uploadpack",
-            script.to_str().unwrap(),
-        ],
+        &["config", "remote.origin.uploadpack", &quoted_script],
     );
     remove_loose_object(repo.path(), &tree_oid);
-    let _ = Command::new("git")
-        .env_remove("GIT_CONFIG")
+    let _ = clean_git(repo.path())
         .env_remove("GIT_NO_LAZY_FETCH")
         .env_remove("GIT_ALLOW_PROTOCOL")
         .env_remove("GIT_SSH_COMMAND")
         .env_remove("GIT_SSH")
-        .arg("-C")
-        .arg(repo.path())
         .args(["status", "--porcelain=v1", "-z", "-uall"])
         .output()
         .expect("run unhardened git status");
