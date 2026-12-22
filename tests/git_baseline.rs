@@ -818,6 +818,236 @@ fn unpopulated_and_nested_submodules_keep_superproject_git_features() {
     assert!(rendered_unpop.contains("+top-edit"));
 }
 
+fn remove_loose_object(repo: &Path, oid: &str) {
+    let obj = repo
+        .join(".git")
+        .join("objects")
+        .join(&oid[..2])
+        .join(&oid[2..]);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&obj, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    #[cfg(not(unix))]
+    {
+        let mut perms = fs::metadata(&obj).unwrap().permissions();
+        perms.set_readonly(false);
+        fs::set_permissions(&obj, perms).unwrap();
+    }
+    fs::remove_file(&obj).unwrap();
+}
+
+/// A hostile repository with a promisor remote and missing objects makes unhardened `git diff`
+/// and `git status` spawn a lazy fetch, executing `remote.<name>.uploadpack`, `core.sshCommand`,
+/// or `ext::` helpers. `GIT_NO_LAZY_FETCH=1` and an empty `GIT_ALLOW_PROTOCOL` must block every
+/// transport across `status`, `changed_set`, `diff`, and `diff_directory`.
+#[cfg(unix)]
+#[test]
+fn promisor_lazy_fetch_is_not_executed() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = make_repo();
+    fs::write(repo.path().join("target.txt"), "hello\n").unwrap();
+    git(repo.path(), &["add", "target.txt"]);
+    git(repo.path(), &["commit", "-q", "-m", "add target"]);
+
+    let blob_oid = git(repo.path(), &["rev-parse", "HEAD:target.txt"]);
+    let tree_oid = git(repo.path(), &["rev-parse", "HEAD^{tree}"]);
+    remove_loose_object(repo.path(), &blob_oid);
+    fs::write(repo.path().join("target.txt"), "changed\n").unwrap();
+
+    let tools = TempDir::new();
+    let marker = tools.path().join("LAZY_PWNED");
+    let script = tools.path().join("payload.sh");
+    fs::write(
+        &script,
+        format!("#!/bin/sh\ntouch '{}'\nexit 1\n", marker.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    git(
+        repo.path(),
+        &["config", "core.repositoryformatversion", "1"],
+    );
+    git(
+        repo.path(),
+        &["config", "extensions.partialclone", "origin"],
+    );
+    git(repo.path(), &["config", "remote.origin.promisor", "true"]);
+    let fake_remote = tools.path().join("fake-remote");
+    let ext_url = format!("ext::{}", script.display());
+
+    let vectors: [(&str, Vec<(&str, &str)>); 3] = [
+        (
+            "uploadpack",
+            vec![
+                ("remote.origin.url", fake_remote.to_str().unwrap()),
+                ("remote.origin.uploadpack", script.to_str().unwrap()),
+            ],
+        ),
+        (
+            "ext::",
+            vec![
+                ("remote.origin.url", ext_url.as_str()),
+                ("protocol.ext.allow", "always"),
+            ],
+        ),
+        (
+            "sshCommand",
+            vec![
+                ("remote.origin.url", "ssh://example.invalid/repo.git"),
+                ("core.sshCommand", script.to_str().unwrap()),
+            ],
+        ),
+    ];
+
+    for (name, settings) in &vectors {
+        for key in [
+            "remote.origin.url",
+            "remote.origin.uploadpack",
+            "protocol.ext.allow",
+            "core.sshCommand",
+        ] {
+            let _ = Command::new("git")
+                .arg("-C")
+                .arg(repo.path())
+                .args(["config", "--unset-all", key])
+                .output();
+        }
+        for (k, v) in settings {
+            git(repo.path(), &["config", k, v]);
+        }
+        // Precondition: unhardened git really invokes the payload on this Git build, so the
+        // negative assertion below cannot pass vacuously.
+        let _ = Command::new("git")
+            .env_remove("GIT_NO_LAZY_FETCH")
+            .env_remove("GIT_ALLOW_PROTOCOL")
+            .arg("-C")
+            .arg(repo.path())
+            .args(["diff", "--no-ext-diff", "--no-textconv"])
+            .output()
+            .expect("run unhardened git diff");
+        assert!(
+            marker.exists(),
+            "precondition failed: unhardened git diff did not invoke {name} lazy fetch"
+        );
+        fs::remove_file(&marker).unwrap();
+
+        let _ = status(repo.path());
+        let _ = changed_set(repo.path(), Baseline::Head, None);
+        let _ = diff(
+            repo.path(),
+            Path::new("target.txt"),
+            Baseline::Head,
+            None,
+            false,
+        );
+        let _ = diff_directory(repo.path(), Path::new(""), Baseline::Head, None);
+        assert!(
+            !marker.exists(),
+            "hardened git queries must not invoke {name} via promisor lazy fetch"
+        );
+    }
+
+    // Also drop HEAD's tree so `git status` itself encounters a missing promisor object.
+    for key in ["protocol.ext.allow", "core.sshCommand"] {
+        let _ = Command::new("git")
+            .arg("-C")
+            .arg(repo.path())
+            .args(["config", "--unset-all", key])
+            .output();
+    }
+    git(
+        repo.path(),
+        &["config", "remote.origin.url", fake_remote.to_str().unwrap()],
+    );
+    git(
+        repo.path(),
+        &[
+            "config",
+            "remote.origin.uploadpack",
+            script.to_str().unwrap(),
+        ],
+    );
+    remove_loose_object(repo.path(), &tree_oid);
+    let _ = Command::new("git")
+        .env_remove("GIT_NO_LAZY_FETCH")
+        .env_remove("GIT_ALLOW_PROTOCOL")
+        .arg("-C")
+        .arg(repo.path())
+        .args(["status", "--porcelain=v1", "-z", "-uall"])
+        .output()
+        .expect("run unhardened git status");
+    assert!(
+        marker.exists(),
+        "precondition failed: unhardened git status did not invoke lazy fetch for missing tree"
+    );
+    fs::remove_file(&marker).unwrap();
+
+    let _ = status(repo.path());
+    let _ = changed_set(repo.path(), Baseline::Head, None);
+    let _ = diff_directory(repo.path(), Path::new(""), Baseline::Head, None);
+    assert!(
+        !marker.exists(),
+        "hardened status/diff must not invoke lazy fetch when HEAD's tree is missing"
+    );
+}
+
+/// Disabling lazy fetches must not break ordinary read-only queries in a partial clone when the
+/// inspected file's own objects are already present locally.
+#[test]
+fn partial_clone_with_local_objects_keeps_working_without_fetching() {
+    let repo = make_repo();
+    fs::write(repo.path().join("untouched.txt"), "stay\n").unwrap();
+    fs::write(repo.path().join("touched.txt"), "v1\n").unwrap();
+    git(repo.path(), &["add", "."]);
+    git(repo.path(), &["commit", "-q", "-m", "add pair"]);
+
+    let untouched_blob = git(repo.path(), &["rev-parse", "HEAD:untouched.txt"]);
+    remove_loose_object(repo.path(), &untouched_blob);
+
+    git(
+        repo.path(),
+        &["config", "core.repositoryformatversion", "1"],
+    );
+    git(
+        repo.path(),
+        &["config", "extensions.partialclone", "origin"],
+    );
+    git(repo.path(), &["config", "remote.origin.promisor", "true"]);
+    git(
+        repo.path(),
+        &[
+            "config",
+            "remote.origin.url",
+            "https://example.invalid/r.git",
+        ],
+    );
+
+    fs::write(repo.path().join("touched.txt"), "v2\n").unwrap();
+
+    let st = status(repo.path());
+    let changed = changed_set(repo.path(), Baseline::Head, None);
+    let rendered = diff(
+        repo.path(),
+        Path::new("touched.txt"),
+        Baseline::Head,
+        None,
+        false,
+    );
+    assert_eq!(st.get(Path::new("touched.txt")), Some(&Status::Modified));
+    assert_eq!(
+        changed.get(Path::new("touched.txt")),
+        Some(&Status::Modified)
+    );
+    assert!(
+        rendered.contains("+v2"),
+        "locally available diff in a partial clone must still render: {rendered}"
+    );
+}
+
 // Creating a symlink reliably without elevated privilege is a unix assumption (Windows
 // symlink creation needs Developer Mode or admin rights, not guaranteed on a CI runner); the
 // escape-via-symlink guard itself (`is_within_root`'s canonicalize check) is platform-agnostic.
