@@ -1906,16 +1906,24 @@ fn focus_gained_after_a_deletion_keeps_a_queued_go_to_line_or_line_select() {
         assert_eq!(ctrl.focus(), Focus::Tree, "the wheel reached the tree");
         assert_eq!(ctrl.render_seq(), seq, "the wheel kept the queued entry");
 
-        land(&mut ctrl);
+        // Once the entry is used up, nothing holds the preview and the pane follows the tree: when
+        // `L` closes, or in the same poll that applied the jump.
         if line_select {
+            land(&mut ctrl);
             assert!(ctrl.line_select_active(), "the queued `L` opened");
+            assert_eq!(ctrl.render_seq(), seq, "and holds the preview itself");
             ctrl.exit_line_select();
         } else {
-            assert_eq!(ctrl.view_state().active.scroll, 2, "the jump applied");
+            assert_eq!(ctrl.pending_goto_line(), Some(3), "the jump is queued");
+            release_tx.send(()).expect("release");
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while ctrl.pending_goto_line().is_some() {
+                ctrl.poll();
+                assert!(Instant::now() < deadline, "the jump never applied");
+                std::thread::sleep(Duration::from_millis(5));
+            }
         }
-
-        ctrl.handle_focus_gained();
-        assert_eq!(ctrl.render_seq(), seq + 1, "then the pane catches up");
+        assert_eq!(ctrl.render_seq(), seq + 1, "the pane catches up");
         started_rx.recv().expect("the catch-up render starts");
         release_tx.send(()).expect("release the catch-up");
     }

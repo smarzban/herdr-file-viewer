@@ -272,29 +272,77 @@ impl TreeModel {
             .retain(|d, _| d == dir || !d.starts_with(dir));
     }
 
-    /// If the selected row is gone from disk, drop the cached reads that still show it, so the next
-    /// listing falls back to a real row. One `stat`, and no directory read, while it is still there.
+    /// The directories strictly between the root and `path`, nearest first.
+    fn folders_above<'a>(&'a self, path: &'a Path) -> impl Iterator<Item = &'a Path> {
+        path.ancestors()
+            .skip(1)
+            .take_while(|d| *d != self.root && d.starts_with(&self.root))
+    }
+
+    /// Whether a row listed as `path` no longer belongs to the tree: it is gone itself, or a folder
+    /// above it is. Every folder is checked, not just `path`, because the system follows a link in
+    /// the middle of a path: once `sub` is replaced by a symlink, `sub/config` still stats fine,
+    /// but as a file outside the root (AC-N5). The root itself may be a symlink.
+    fn row_is_gone(&self, path: &Path, kind: NodeKind) -> bool {
+        path != self.root
+            && (is_gone(path, kind) || self.folders_above(path).any(|d| is_gone(d, NodeKind::Dir)))
+    }
+
+    /// Whether `path` is reached through a symlinked folder, so opening it would leave the root.
+    /// For changed-only rows, which come from the changed-set and so need not exist on disk.
+    pub(crate) fn is_behind_symlink(&self, path: &Path) -> bool {
+        self.folders_above(path)
+            .any(|d| std::fs::symlink_metadata(d).is_ok_and(|m| m.is_symlink()))
+    }
+
+    /// If the row `path` is gone, drop the cached reads that still show it and return `true`. A few
+    /// `stat`s, and no directory read, while it is still there.
     ///
-    /// Climbs to the nearest directory that still exists: deleting a whole folder leaves the
-    /// folder's own row stale in its parent, not just the selected child's.
-    fn forget_vanished_selection(&mut self) {
-        let Some((path, kind)) = self.anchor.get_mut().clone() else {
-            return;
-        };
-        if !is_gone(&path, kind) {
-            return;
+    /// Climbs to the nearest folder that is still in the tree: deleting a whole folder leaves the
+    /// folder's own row stale in its parent, not just the row below it.
+    fn forget_if_gone(&mut self, path: &Path, kind: NodeKind) -> bool {
+        if !self.row_is_gone(path, kind) {
+            return false;
         }
-        self.forget_subtree(&path);
+        self.forget_subtree(path);
         for dir in path.ancestors().skip(1) {
             if !dir.starts_with(&self.root) {
                 break;
             }
+            let gone = self.row_is_gone(dir, NodeKind::Dir);
+            if gone {
+                self.forget_subtree(dir);
+            }
             self.listings.get_mut().remove(dir);
             self.folds.get_mut().remove(dir);
-            if !is_gone(dir, NodeKind::Dir) {
+            if !gone {
                 break;
             }
         }
+        true
+    }
+
+    fn forget_vanished_selection(&mut self) -> bool {
+        let Some((path, kind)) = self.anchor.get_mut().clone() else {
+            return false;
+        };
+        self.forget_if_gone(&path, kind)
+    }
+
+    /// Make sure the selected full-tree row is really there, falling back to one that is. Returns
+    /// whether it had to. Changed-only rows come from the changed-set, where a deleted file
+    /// belongs, so they are left alone.
+    pub(crate) fn drop_vanished_selection(&mut self) -> bool {
+        if self.changed_only || !self.forget_vanished_selection() {
+            return false;
+        }
+        self.clamp_cursor();
+        // The fallback can be a stale row of another folder. Read everything afresh then.
+        if self.forget_vanished_selection() {
+            self.invalidate_disk_cache();
+            self.clamp_cursor();
+        }
+        true
     }
 
     /// Every filesystem read this tree has made, as `(full listings, foldability probes)`.
@@ -665,10 +713,12 @@ impl TreeModel {
     }
 
     /// Expand a directory (no-op for a path outside the root — AC-N5). Opening a closed one reads
-    /// it afresh.
+    /// it afresh, unless it has gone: a stale folder row that is now a symlink must not list what
+    /// the link points at.
     pub fn expand(&mut self, path: &Path) {
         if path.starts_with(&self.root) && self.expanded.insert(path.to_path_buf()) {
             self.forget_subtree(path);
+            self.forget_if_gone(path, NodeKind::Dir);
         }
     }
 
@@ -928,16 +978,17 @@ impl TreeModel {
             if let Some(pos) = file_row(&rows, &abs) {
                 // A cached full-tree row can outlive its file; skip it like any other deletion. In
                 // changed-only mode a deleted file's row is synthesized on purpose.
-                if !self.changed_only && is_gone(&abs, NodeKind::File) {
+                if !self.changed_only && self.row_is_gone(&abs, NodeKind::File) {
                     continue;
                 }
                 self.place(&rows, pos);
                 return Some(wrapped);
             }
             // No file on disk (a deletion, or a path now taken by a directory) can gain a row
-            // outside changed-only mode, which the lookup above already covers. Skipping on a
-            // cheap `stat` keeps a run of deleted candidates off the walk path entirely.
-            if !abs.is_file() {
+            // outside changed-only mode, which the lookup above already covers; nor can one that
+            // is only reachable through a symlinked folder. Skipping on a cheap `stat` keeps a run
+            // of deleted candidates off the walk path entirely.
+            if !abs.is_file() || self.row_is_gone(&abs, NodeKind::File) {
                 continue;
             }
             // Buried under collapsed directories: expanding is the one mutation the jump is

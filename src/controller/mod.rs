@@ -62,7 +62,7 @@ use crate::view_policy::{
 };
 use annotation::{AnnotationEditorState, AnnotationListState};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
-use git_apply::PreviewStamp;
+use git_apply::{DeferredPreview, PreviewStamp};
 use pinned::PinnedSnapshot;
 use ratatui::layout::Position;
 use ratatui::text::{Line, Text};
@@ -1005,13 +1005,10 @@ pub struct Controller {
     /// [`dispatch_render`]: Controller::dispatch_render
     /// [`dispatch_reflow`]: Controller::dispatch_reflow
     preview_stamp: Option<PreviewStamp>,
-    /// A focus-gain moved the selection while the displayed document was held
-    /// ([`preview_held`](Self::preview_held)), so the pane still shows the previous file. The next
-    /// focus-gain, tree move, `Enter` or reflow renders the selection; [`dispatch_render`] clears
-    /// it.
-    ///
-    /// [`dispatch_render`]: Controller::dispatch_render
-    render_deferred: bool,
+    /// The re-render put off while the displayed document is held
+    /// ([`preview_held`](Self::preview_held)), done when the hold ends
+    /// ([`reconcile_deferred_preview`](Self::reconcile_deferred_preview)).
+    deferred_preview: DeferredPreview,
     /// HEAD's commit id, read with the branch at launch, re-root and every git refresh. `None`
     /// outside a repo or before the first commit. Stamped onto a diff preview so focus-gain can
     /// tell that HEAD moved under it.
@@ -1234,7 +1231,7 @@ impl Controller {
             project_search_latest,
             reflow_seq: None,
             preview_stamp: None,
-            render_deferred: false,
+            deferred_preview: DeferredPreview::None,
             head_oid,
             geom: PaneGeometry::default(),
             last_click: None,
@@ -2980,10 +2977,20 @@ impl Controller {
         if let Some(node) = self.tree.selected()
             && node.kind == NodeKind::Dir
         {
-            self.tree.expand(&node.path);
+            self.expand_selected(&node.path);
             return Effects::redraw();
         }
         Effects::noop()
+    }
+
+    /// Open the selected folder. If it is no longer one on disk, the selection falls back to
+    /// another row instead, and the pane follows it.
+    fn expand_selected(&mut self, path: &Path) {
+        if self.tree.drop_vanished_selection() {
+            self.dispatch_render();
+        } else {
+            self.tree.expand(path);
+        }
     }
 
     /// Left (←/h): collapse the selected directory when the tree is focused, or scroll the
@@ -3052,8 +3059,7 @@ impl Controller {
     /// a file opens in **zoom mode** — the content pane fills the frame (focused), so the file
     /// is read full-screen. Read-only: opening in an external editor stays on `e`
     /// ([`Intent::OpenInEditor`]). The content was already rendered when the file was selected,
-    /// so this only flips the layout/focus — no re-render is dispatched, unless the pane is still
-    /// owed one ([`render_owed`](Self::render_owed)).
+    /// so this only flips the layout/focus — no re-render is dispatched.
     fn activate(&mut self) -> Effects {
         let Some(node) = self.tree.selected() else {
             return Effects::noop();
@@ -3063,14 +3069,11 @@ impl Controller {
                 if node.expanded {
                     self.tree.collapse(&node.path);
                 } else {
-                    self.tree.expand(&node.path);
+                    self.expand_selected(&node.path);
                 }
                 Effects::redraw()
             }
             NodeKind::File => {
-                if self.render_owed() {
-                    self.dispatch_render();
-                }
                 self.zoomed = true;
                 self.focus = Focus::Content;
                 Effects::redraw()
@@ -3259,6 +3262,28 @@ impl Controller {
         self.hand_off_to_opener(true)
     }
 
+    /// The selected entry, checked against the disk before its path leaves the viewer (`e`, `O`,
+    /// `R`): a cached row can outlive its file, and once a folder above it became a symlink its path
+    /// opens a file outside the root (AC-N5). `Err` holds the effects when there is nothing to hand
+    /// off. The row the selection falls back to is not opened instead; the user did not pick it.
+    fn hand_off_target(&mut self) -> Result<Node, Effects> {
+        let Some(node) = self.tree.selected() else {
+            return Err(Effects::noop());
+        };
+        let problem = if self.tree.drop_vanished_selection() {
+            self.dispatch_render();
+            "is no longer in the tree"
+        } else if self.tree.is_behind_symlink(&node.path) {
+            "is behind a symlinked folder"
+        } else {
+            return Ok(node);
+        };
+        let shown = self.rel(&node.path).unwrap_or(node.path);
+        let shown = crate::text_layout::sanitize_control(&shown.to_string_lossy());
+        self.action_notice = Some(format!("{shown} {problem}"));
+        Err(Effects::redraw())
+    }
+
     /// Hand the selected entry off to the OS opener (open-with-default-app or reveal-in-file-
     /// manager). Read-only: resolves the tree selection (file OR directory, focus-independent) and
     /// launches an external process via the injected opener — never reads or writes the file
@@ -3266,10 +3291,9 @@ impl Controller {
     /// `clear`), unlike the editor path (AC-6). A missing selection or absent opener is an inert
     /// no-op (AC-5).
     fn hand_off_to_opener(&mut self, reveal: bool) -> Effects {
-        // Resolve the selection FIRST and clone its path, so the immutable tree borrow is released
-        // before we take a mutable borrow of self.opener (borrow-checker).
-        let Some(path) = self.tree.selected().map(|n| n.path.clone()) else {
-            return Effects::noop(); // AC-5: nothing selected
+        let path = match self.hand_off_target() {
+            Ok(node) => node.path,
+            Err(effects) => return effects, // AC-5: nothing selected, or it is gone
         };
         let Some(opener) = self.opener.as_mut() else {
             return Effects::noop(); // no opener injected (defensive; production always injects one)
@@ -3301,8 +3325,9 @@ impl Controller {
     }
 
     fn open_in_editor(&mut self) -> Effects {
-        let Some(node) = self.tree.selected() else {
-            return Effects::noop();
+        let node = match self.hand_off_target() {
+            Ok(node) => node,
+            Err(effects) => return effects,
         };
         if node.kind != NodeKind::File {
             return Effects::noop();
@@ -3904,14 +3929,13 @@ impl Controller {
     /// applies the result by `seq` and, seeing it flagged in `reflow_seq`, keeps the scroll and
     /// recomputes an active search.
     ///
-    /// A held document ([`preview_held`](Self::preview_held)) is left alone. An unheld one that
-    /// focus-gain left on another file than the selection gets the fresh render it is owed, since
-    /// its scroll and search mean nothing on the selected file.
+    /// A held document ([`preview_held`](Self::preview_held)) is reflowed when the hold ends. A
+    /// selection that is gone from disk is replaced, so its fallback gets a fresh render.
     fn dispatch_reflow(&mut self, path: PathBuf, mode: ViewMode) {
         if self.preview_held() {
-            return;
+            return self.defer_reflow(&path, mode);
         }
-        if self.render_owed() {
+        if self.tree.drop_vanished_selection() {
             return self.dispatch_render();
         }
         self.latest_seq += 1;
@@ -3984,9 +4008,15 @@ impl Controller {
         // range painted. (apply_open_target re-arms it after its own dispatch.)
         self.open_range_flash = None;
         self.preview_stamp = None;
-        self.render_deferred = false;
+        self.deferred_preview = DeferredPreview::None;
 
-        let Some(node) = self.tree.selected() else {
+        let mut selected = self.tree.selected();
+        // A cached row can outlive its file, or lead outside the root once a folder above it became
+        // a symlink (AC-N5). Never render one.
+        if self.tree.drop_vanished_selection() {
+            selected = self.tree.selected();
+        }
+        let Some(node) = selected else {
             // No visible node: an empty tree or a filter (changed-only, gitignore, etc.)
             // that matched nothing. Show guidance instead of a blank pane.
             return self.clear_content(EmptyReason::NoFiles);
@@ -4182,6 +4212,10 @@ impl Controller {
             }
             // else: a superseded selection's render — drop it.
         }
+        // A queued go-to-line or line-select that just landed no longer holds the preview.
+        let seq = self.latest_seq;
+        self.reconcile_deferred_preview();
+        applied |= self.latest_seq != seq;
         // Apply only the newest project-search completion while that exact modal instance remains
         // open. Query edits and close/reopen both bump the sequence synchronously, so an older scan
         // can never overwrite newer rows or resurrect a closed search.
@@ -4761,14 +4795,13 @@ mod tests {
         assert!(ctrl.open_range_flash_lines().is_none());
     }
 
-    /// The wrap state and scroll extent follow the settled document, not the tree's selection. The
-    /// integration test (`external_file_replacement_keeps_wrap_and_scroll_extent_consistent`)
-    /// replaces the file on disk, but the tree caches its listing, so its selection no longer moves
-    /// there. Dropping the cache directly puts the tree on the replacement, of the other wrap
-    /// default, while the old document is still up. Verified to fail with `active_wrap` reading
-    /// `effective_wrap()` for a document.
+    /// The wrap state and scroll extent follow the settled document, not the tree's selection: the
+    /// wrapped-document half of `external_file_replacement_keeps_wrap_and_scroll_extent_consistent`
+    /// (`tests/controller.rs`). No key gets the tree off a wrapped document while it stays up (`L`,
+    /// which holds one, shows source, and source does not wrap), so this drops the tree's cache
+    /// directly. Verified to fail with `active_wrap` reading `effective_wrap()` for a document.
     #[test]
-    fn wrap_and_extent_follow_the_document_when_the_tree_already_sees_its_replacement() {
+    fn a_wrapped_document_keeps_its_extent_when_the_tree_moves_to_code() {
         struct LongLines;
         impl ContentProvider for LongLines {
             fn render(&self, _p: &Path, _m: ViewMode, _d: Option<&str>) -> RenderResult {
@@ -4779,56 +4812,55 @@ mod tests {
                 }
             }
         }
-        for (initial, replacement, wrap) in [("a.md", "b.rs", true), ("a.rs", "b.md", false)] {
-            let root = std::env::temp_dir().join(format!(
-                "hfv-wrap-{}-{:?}-{initial}",
-                std::process::id(),
-                std::thread::current().id()
-            ));
-            std::fs::create_dir_all(&root).unwrap();
-            std::fs::write(root.join(initial), "x").unwrap();
-            let resolved = Resolved {
-                repo_root: None,
-                root: root.clone(),
-                is_git_repo: false,
-                is_worktree: false,
-                base_branch: None,
-            };
-            let components = Components {
-                providers: Box::new(|_r: &Resolved| RootProviders {
-                    git: Arc::new(StubGit),
-                    content: Box::new(LongLines),
-                }),
-                editor: Box::new(StubEditor),
-                clipboard: Box::new(StubClipboard),
-                renderers: None,
-            };
-            let mut ctrl = Controller::new(resolved, Baseline::Head, components);
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while ctrl.active_document().is_none() {
-                ctrl.poll();
-                assert!(Instant::now() < deadline, "{initial} never rendered");
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            ctrl.active_interaction.viewport_width = 30;
-            ctrl.active_interaction.viewport_height = 12;
-            let extent = ctrl.content_v_max();
-            assert_eq!(ctrl.view_state().active.wrap, wrap);
-
-            std::fs::remove_file(root.join(initial)).unwrap();
-            std::fs::write(root.join(replacement), "x").unwrap();
-            ctrl.tree.invalidate_disk_cache();
-            assert_eq!(
-                ctrl.tree.selected().unwrap().path,
-                root.join(replacement),
-                "precondition: the tree is on the replacement"
-            );
-
-            assert_eq!(ctrl.view_state().active.wrap, wrap, "{initial}: drawn wrap");
-            assert_eq!(ctrl.active_wrap(), wrap, "{initial}: scroll wrap");
-            assert_eq!(ctrl.content_v_max(), extent, "{initial}: extent");
-            let _ = std::fs::remove_dir_all(&root);
+        let (initial, replacement) = ("a.md", "b.rs");
+        let root = std::env::temp_dir().join(format!(
+            "hfv-wrap-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join(initial), "x").unwrap();
+        let resolved = Resolved {
+            repo_root: None,
+            root: root.clone(),
+            is_git_repo: false,
+            is_worktree: false,
+            base_branch: None,
+        };
+        let components = Components {
+            providers: Box::new(|_r: &Resolved| RootProviders {
+                git: Arc::new(StubGit),
+                content: Box::new(LongLines),
+            }),
+            editor: Box::new(StubEditor),
+            clipboard: Box::new(StubClipboard),
+            renderers: None,
+        };
+        let mut ctrl = Controller::new(resolved, Baseline::Head, components);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while ctrl.active_document().is_none() {
+            ctrl.poll();
+            assert!(Instant::now() < deadline, "{initial} never rendered");
+            std::thread::sleep(Duration::from_millis(5));
         }
+        ctrl.active_interaction.viewport_width = 30;
+        ctrl.active_interaction.viewport_height = 12;
+        let extent = ctrl.content_v_max();
+        assert!(ctrl.view_state().active.wrap);
+
+        std::fs::remove_file(root.join(initial)).unwrap();
+        std::fs::write(root.join(replacement), "x").unwrap();
+        ctrl.tree.invalidate_disk_cache();
+        assert_eq!(
+            ctrl.tree.selected().unwrap().path,
+            root.join(replacement),
+            "precondition: the tree is on the replacement"
+        );
+
+        assert!(ctrl.view_state().active.wrap, "drawn wrap");
+        assert!(ctrl.active_wrap(), "scroll wrap");
+        assert_eq!(ctrl.content_v_max(), extent, "scroll extent");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Open-target with `:line` must queue goto and, after the render lands, scroll past the top.

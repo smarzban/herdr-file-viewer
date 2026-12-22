@@ -416,12 +416,18 @@ fn a_rebuild_re_probes_nothing_and_lists_only_what_the_uncompacted_tree_lists() 
     for sub in ["src", "src/main", "src/main/java"] {
         plain.expand(&dir.path().join(sub));
     }
+    let _ = rows(&plain); // warm, as the compacted tree was
     let (plain_full, _) = plain.walk_counts();
     for _ in 0..5 {
         let _ = plain.visible_nodes();
     }
     let (plain_full_after, plain_probes) = plain.walk_counts();
     assert_eq!(plain_probes, 0, "compaction off probes nothing, ever");
+    assert_eq!(
+        plain_full_after - plain_full,
+        0,
+        "an uncompacted frame reads no directory either"
+    );
     assert!(
         full_after - full <= plain_full_after - plain_full,
         "a compacted frame reads no more than an uncompacted one ({} vs {})",

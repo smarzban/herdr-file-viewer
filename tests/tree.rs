@@ -609,3 +609,55 @@ fn moving_over_symlinks_reads_no_directory() {
     }
     assert_eq!(model.walk_counts().0, before);
 }
+
+// ── a folder swapped for a symlink ──────────────────────────────────────
+
+/// Replace the folder `dir/sub` with a symlink to a folder outside the root that holds the same
+/// names, so every path below `sub` still resolves, but to a file the tree must never reach.
+#[cfg(unix)]
+fn swap_sub_for_an_outside_symlink(dir: &TempDir) -> TempDir {
+    let outside = TempDir::new();
+    fs::create_dir_all(outside.path().join("deep")).unwrap();
+    fs::write(outside.path().join("config"), "outside").unwrap();
+    fs::write(outside.path().join("deep/config"), "outside").unwrap();
+    fs::remove_dir_all(dir.path().join("sub")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), dir.path().join("sub")).unwrap();
+    outside
+}
+
+#[cfg(unix)]
+#[test]
+fn moving_off_a_row_whose_folder_became_a_symlink_drops_it() {
+    // AC-N5. `sub/deep/config` still stats fine through the link, and so does `sub/deep`, so only
+    // a check of every folder down from the root sees that the row left it.
+    for selected in ["sub/config", "sub/deep/config"] {
+        let dir = TempDir::new();
+        fs::create_dir_all(dir.path().join("sub/deep")).unwrap();
+        fs::write(dir.path().join("sub/config"), "in").unwrap();
+        fs::write(dir.path().join("sub/deep/config"), "in").unwrap();
+        fs::write(dir.path().join("z.txt"), "z").unwrap();
+        let mut model = TreeModel::new(dir.path());
+        assert!(model.reveal(&dir.path().join("sub/deep/config")));
+        assert!(model.reveal(&dir.path().join(selected)));
+
+        let _outside = swap_sub_for_an_outside_symlink(&dir);
+        model.move_cursor(1);
+        assert_eq!(names(&model), ["sub", "z.txt"], "{selected}");
+        assert_eq!(model.visible_nodes()[0].kind, NodeKind::File, "{selected}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn expanding_a_folder_that_became_a_symlink_lists_nothing_outside() {
+    let dir = TempDir::new();
+    fs::create_dir_all(dir.path().join("sub")).unwrap();
+    fs::write(dir.path().join("sub/config"), "in").unwrap();
+    let mut model = TreeModel::new(dir.path());
+    assert_eq!(names(&model), ["sub"], "the closed folder is cached");
+
+    let _outside = swap_sub_for_an_outside_symlink(&dir);
+    model.expand(&dir.path().join("sub"));
+    assert_eq!(names(&model), ["sub"]);
+    assert_eq!(model.visible_nodes()[0].kind, NodeKind::File);
+}

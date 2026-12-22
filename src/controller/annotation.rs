@@ -459,6 +459,7 @@ impl Controller {
                 self.annotations.len(),
             )),
         };
+        self.reconcile_deferred_preview(); // a restored line selection still holds it
         Effects::redraw()
     }
 
@@ -499,6 +500,7 @@ impl Controller {
                 return Effects::redraw();
             }
         }
+        self.reconcile_deferred_preview();
         Effects::redraw()
     }
 }

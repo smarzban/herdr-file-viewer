@@ -522,10 +522,12 @@ impl Controller {
     /// Leave line-select mode without copying (AC-4): close the modal, touching no clipboard and
     /// leaving the content scroll unchanged. Mirrors the finder/prompt cancel path. Also drops any
     /// still-queued deferred entry (AC-15), so a superseded/abandoned auto-switch can't reopen the
-    /// modal when its render lands.
+    /// modal when its render lands. The document was held for the selection, so a render or reflow
+    /// put off meanwhile happens now.
     pub fn exit_line_select(&mut self) {
         self.modal = Modal::None;
         self.pending_line_select = None;
+        self.reconcile_deferred_preview();
     }
 
     /// Whether line-select mode is currently active. Exposed for the Presenter and tests.

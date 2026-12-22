@@ -563,3 +563,30 @@ fn jump_reaches_a_changed_symlink_whatever_it_points_at() {
     assert_eq!(model.select_changed(true, &set), Some(false));
     assert_eq!(selected(&model).as_deref(), Some("to_dir"));
 }
+
+#[cfg(unix)]
+#[test]
+fn jump_skips_a_file_whose_folder_became_a_symlink() {
+    // AC-N5: the path still resolves, but outside the root. Both ways a candidate is found: by its
+    // cached row in an open folder, and by opening a closed one.
+    for open in [true, false] {
+        let dir = TempDir::new();
+        let outside = TempDir::new();
+        fs::create_dir(dir.path().join("sub")).unwrap();
+        fs::write(dir.path().join("sub/config"), "in").unwrap();
+        fs::write(dir.path().join("a.rs"), "x").unwrap();
+        fs::write(outside.path().join("config"), "outside").unwrap();
+        let set = changed(&["sub/config", "a.rs"]);
+        let mut model = TreeModel::new(dir.path());
+        model.set_status(&set);
+        if open {
+            model.expand(&dir.path().join("sub"));
+        }
+        assert!(rows(&model).contains(&"sub".to_string()));
+
+        fs::remove_dir_all(dir.path().join("sub")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("sub")).unwrap();
+        assert!(model.select_changed(true, &set).is_some(), "open={open}");
+        assert_eq!(selected(&model).as_deref(), Some("a.rs"), "open={open}");
+    }
+}

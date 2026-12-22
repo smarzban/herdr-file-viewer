@@ -21,8 +21,9 @@ impl Controller {
     /// - Otherwise nothing is dispatched, the common case.
     ///
     /// While the preview is held ([`preview_held`](Self::preview_held)) neither render happens. A
-    /// moved selection is remembered in `render_deferred`, since the next focus-gain would see an
-    /// unmoved one; a stale file is caught by its stamp, which is kept.
+    /// moved selection is rendered as soon as the hold ends
+    /// ([`reconcile_deferred_preview`](Self::reconcile_deferred_preview)); an edit to the same file
+    /// is caught by its stamp, which is kept, at the next focus-gain.
     pub fn handle_focus_gained(&mut self) -> Effects {
         let row = |node: &Node| (node.path.clone(), node.kind);
         let before = self.tree.selected().as_ref().map(row);
@@ -30,10 +31,12 @@ impl Controller {
         let selected = self.tree.selected();
         let moved = selected.as_ref().map(row) != before;
         if self.preview_held() {
-            self.render_deferred |= moved;
+            if moved {
+                self.deferred_preview = DeferredPreview::Render;
+            }
             return Effects::redraw();
         }
-        if moved || self.render_owed() {
+        if moved {
             self.dispatch_render();
         } else if let Some(node) = selected.filter(|n| n.kind == NodeKind::File) {
             match self.preview_refresh(&node.path) {
@@ -61,10 +64,34 @@ impl Controller {
                 .is_some_and(AnnotationEditorState::holds_line_selection)
     }
 
-    /// Whether the pane still shows the file before the selection moved under a held preview, and
-    /// nothing holds it any longer, so the next chance to render the selection should take it.
-    pub(super) fn render_owed(&self) -> bool {
-        self.render_deferred && !self.preview_held()
+    /// Do what was put off while the preview was held, once nothing holds it. Called wherever a hold
+    /// ends, so the pane never lags behind the tree with no selection open to explain it: the keys
+    /// that act on the tree's file (`e`, `y`, `a`) and the document on screen agree again.
+    pub(super) fn reconcile_deferred_preview(&mut self) {
+        if self.preview_held() {
+            return;
+        }
+        match std::mem::take(&mut self.deferred_preview) {
+            DeferredPreview::None => {}
+            DeferredPreview::Reflow => self.rerender_after_resize(),
+            DeferredPreview::Render => self.dispatch_render(),
+        }
+    }
+
+    /// Put off a reflow of `path` at `mode` until the hold ends. A reflow keeps the scroll, so it
+    /// only fits the view that was dispatched; if that has changed since (the file gained a git
+    /// status), it takes a fresh render.
+    pub(super) fn defer_reflow(&mut self, path: &Path, mode: ViewMode) {
+        let same_view = self
+            .preview_stamp
+            .as_ref()
+            .is_some_and(|s| s.path == path && s.mode == mode);
+        let wanted = if same_view {
+            DeferredPreview::Reflow
+        } else {
+            DeferredPreview::Render
+        };
+        self.deferred_preview = self.deferred_preview.max(wanted);
     }
 
     /// How the settled preview of `path` must re-render, if at all: it is stale when the file's
@@ -202,6 +229,18 @@ impl Controller {
     pub(super) fn drop_pending_status(&mut self) {
         self.status_rx = None;
     }
+}
+
+/// What a held preview ([`Controller::preview_held`]) still has to do once released. Ordered: a
+/// render also lays the document out afresh, so it covers a reflow and is never downgraded to one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum DeferredPreview {
+    #[default]
+    None,
+    /// The pane was resized: lay the same document out at the new width.
+    Reflow,
+    /// The selection moved, so the pane shows another file than the tree.
+    Render,
 }
 
 /// How a stale preview re-renders on focus-gain.
