@@ -26,7 +26,7 @@ crossterm = "0.29.0"
 ansi-to-tui = "8.0.1"
 ignore = "0.4.26"
 serde = { version = "1.0.228", features = ["derive"] }
-serde_json = "1.0.150"
+serde_json = "1.0.157"
 toml = { version = "1.1", default-features = false, features = ["parse", "serde"] }
 
 [features]
