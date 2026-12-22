@@ -394,13 +394,13 @@ impl EventLoopState {
 }
 
 /// Run one iteration of the event loop. Returns `Ok(true)` when the user requested quit.
-/// Generic over backend and event source so tests can exercise wheel coalescing and
+/// Generic over backend, clock, and event source so tests can exercise wheel coalescing and
 /// `pending_event` hand-off directly against a `TestBackend`.
 fn run_event_loop_step<B: Backend>(
     terminal: &mut Terminal<B>,
     controller: &mut Controller,
     state: &mut EventLoopState,
-    now: Instant,
+    mut clock: impl FnMut() -> Instant,
     mut poll_event: impl FnMut(Duration) -> io::Result<bool>,
     mut read_event: impl FnMut() -> io::Result<Event>,
 ) -> io::Result<bool>
@@ -410,7 +410,7 @@ where
     let deferring = defer_draw_for_queued_wheel(
         state.dirty,
         state.last_was_wheel,
-        now.saturating_duration_since(state.last_draw),
+        clock().saturating_duration_since(state.last_draw),
         &mut state.pending_event,
         || poll_event(Duration::ZERO),
         &mut read_event,
@@ -419,7 +419,9 @@ where
         && draw_if_needed(terminal, controller, &mut state.dirty)
             .map_err(|e| io::Error::other(e.to_string()))?
     {
-        state.last_draw = now;
+        // Stamp AFTER the draw finishes so a slow frame (>= WHEEL_COALESCE_MAX_GAP) does not
+        // consume its own coalescing budget before the next queued wheel event is checked.
+        state.last_draw = clock();
     }
 
     let next_event = if let Some(ev) = state.pending_event.take() {
@@ -555,11 +557,12 @@ where
     }
     // Advance the self-expiring status flash; it redraws once per phase change (dim / gone),
     // never on every idle tick, so a quiet screen stays quiet after it fades.
-    if controller.tick_flash(now) {
+    let tick_now = clock();
+    if controller.tick_flash(tick_now) {
         state.dirty = true;
     }
     // Launch open-range passive highlight (1s); redraw once when it expires.
-    if controller.tick_open_range_flash(now) {
+    if controller.tick_open_range_flash(tick_now) {
         state.dirty = true;
     }
     Ok(false)
@@ -578,7 +581,7 @@ fn event_loop(terminal: &mut DefaultTerminal, controller: &mut Controller) -> io
             terminal,
             controller,
             &mut state,
-            Instant::now(),
+            Instant::now,
             event::poll,
             event::read,
         )? {
@@ -1476,22 +1479,38 @@ mod tests {
         let mut state = EventLoopState::new(t0);
 
         // Initial paint populates geometry so content-pane wheel events hit-test into Content.
+        // Simulate a slow initial paint (80 ms > WHEEL_COALESCE_MAX_GAP): `last_draw` must be
+        // stamped AFTER the draw finishes so the queued wheel burst right after still coalesces.
         let queue = std::cell::RefCell::new(VecDeque::new());
+        let mut init_calls = 0usize;
         assert!(
             !run_event_loop_step(
                 &mut terminal,
                 &mut controller,
                 &mut state,
-                t0,
+                || {
+                    init_calls += 1;
+                    if init_calls == 1 {
+                        t0
+                    } else {
+                        t0 + Duration::from_millis(80)
+                    }
+                },
                 |_| Ok(!queue.borrow().is_empty()),
                 || Ok(queue.borrow_mut().pop_front().unwrap()),
             )
             .unwrap()
         );
+        assert_eq!(
+            state.last_draw,
+            t0 + Duration::from_millis(80),
+            "last_draw must record post-draw completion time, not pre-draw time"
+        );
         let draws_after_init = terminal.get_frame().count();
         assert_eq!(controller.content_scroll(), 0);
 
-        // Queue 5 wheel-downs followed immediately by `q` (quit) inside the 50ms coalesce gap.
+        // Queue 5 wheel-downs followed immediately by `q` (quit) inside the 50ms coalesce gap
+        // following the slow draw.
         let wheel_down = Event::Mouse(MouseEvent {
             kind: MouseEventKind::ScrollDown,
             column: 60,
@@ -1506,15 +1525,16 @@ mod tests {
             KeyModifiers::NONE,
         )));
 
-        let mut now = t0 + Duration::from_millis(5);
+        let mut now = t0 + Duration::from_millis(85);
         let mut quit_seen = false;
         let mut draws_before_quit = 0;
         for _ in 0..10 {
+            let step_now = now;
             let quit = run_event_loop_step(
                 &mut terminal,
                 &mut controller,
                 &mut state,
-                now,
+                || step_now,
                 |_| Ok(!queue.borrow().is_empty()),
                 || Ok(queue.borrow_mut().pop_front().unwrap()),
             )
