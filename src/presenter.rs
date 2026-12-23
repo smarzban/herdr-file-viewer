@@ -3210,13 +3210,14 @@ mod tests {
         for width in 1..20 {
             for start in 1..=lines.len() {
                 for end in start..=lines.len() {
-                    for marker in [start, end] {
+                    // A passive range is only marked by its colors and draws no column.
+                    for (marker, passive) in [(start, false), (end, false), (start, true)] {
                         let select = LineSelectView {
                             marker,
                             start,
                             end,
                             char_sel: None,
-                            passive: false,
+                            passive,
                         };
                         let index = WrapIndex::new(&lines, width, select.marked_lines());
                         let rows = RowMap::Wrapped(std::sync::Arc::new(index));
@@ -3224,7 +3225,8 @@ mod tests {
                             assert_eq!(
                                 rows.row_of(at + 1) - rows.row_of(at),
                                 line_wrapped_rows(drawn, width.into()),
-                                "line {at} at {width} columns, {start}..={end} from {marker}"
+                                "line {at} at {width} columns, {start}..={end} from {marker}, \
+                                 passive {passive}"
                             );
                         }
                     }
