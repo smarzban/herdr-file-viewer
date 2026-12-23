@@ -1230,6 +1230,11 @@ impl FrameLoop {
     fn width(&self) -> u16 {
         self.ctrl.active_interaction().viewport_width
     }
+
+    fn has_scrollbar(&self) -> bool {
+        let buffer = self.terminal.backend().buffer();
+        buffer.content().iter().any(|cell| cell.symbol() == "▐")
+    }
 }
 
 /// `Rendering…` is one line, so between two long files the scrollbar goes and comes back. That is
@@ -1387,18 +1392,14 @@ fn a_reload_keeps_the_place_at_the_end_of_a_long_file() {
 #[test]
 fn a_narrower_pane_does_not_give_a_short_file_a_scrollbar() {
     let mut frames = FrameLoop::new(&["fill.md"], 130);
-    let has_scrollbar = |frames: &FrameLoop| {
-        let buffer = frames.terminal.backend().buffer();
-        buffer.content().iter().any(|cell| cell.symbol() == "▐")
-    };
-    assert!(!has_scrollbar(&frames));
+    assert!(!frames.has_scrollbar());
     let mut flashed = false;
     let (renders, _) = frames.cost(|frames| {
         frames.terminal = FrameLoop::terminal(120);
         while frames.frame() {
-            flashed |= has_scrollbar(frames);
+            flashed |= frames.has_scrollbar();
         }
-        flashed |= has_scrollbar(frames);
+        flashed |= frames.has_scrollbar();
     });
     assert!(!flashed);
     assert_eq!(renders, 1);
@@ -1413,11 +1414,7 @@ fn a_wrapped_file_has_its_scrollbar_whatever_the_pane_was_before() {
     let mut frames = FrameLoop::new(&["wrap.rs"], 100);
     frames.ctrl.handle(Intent::ToggleWrap);
     frames.settle();
-    let has_scrollbar = |frames: &FrameLoop| {
-        let buffer = frames.terminal.backend().buffer();
-        buffer.content().iter().any(|cell| cell.symbol() == "▐")
-    };
-    assert!(!has_scrollbar(&frames), "at first");
+    assert!(!frames.has_scrollbar(), "at first");
     // At 30 columns only the tree shows.
     for (columns, scrollbar) in [
         (85, true),
@@ -1428,18 +1425,18 @@ fn a_wrapped_file_has_its_scrollbar_whatever_the_pane_was_before() {
     ] {
         frames.terminal = FrameLoop::terminal(columns);
         frames.settle();
-        assert_eq!(has_scrollbar(&frames), scrollbar, "{columns} columns");
+        assert_eq!(frames.has_scrollbar(), scrollbar, "{columns} columns");
     }
     frames.terminal = FrameLoop::terminal(100);
     frames.settle();
-    assert!(!has_scrollbar(&frames), "shown again");
+    assert!(!frames.has_scrollbar(), "shown again");
 
     // A pane with more rows than a long file has lines, which wrap to twice as many.
     let mut frames = FrameLoop::new(&["thou.rs"], 100);
     frames.ctrl.handle(Intent::ToggleWrap);
     frames.terminal = FrameLoop::terminal_of(100, 1_100);
     frames.settle();
-    assert!(has_scrollbar(&frames));
+    assert!(frames.has_scrollbar());
 }
 
 /// A folder's diff is not rendered again for its width, so it gets that of the last frame.
@@ -1456,6 +1453,16 @@ fn a_folders_diff_goes_by_the_width_of_the_text_before_it() {
     assert_eq!((renders, runs), (1, 1));
     let shown = frames.ctrl.content().lines[0].to_string();
     assert_eq!(shown, format!("w=Some({beside_bar}):dir"));
+
+    // So in a narrower pane its lines go on taking two rows each, and need a scrollbar.
+    let mut frames = FrameLoop::launch(&["fill/a.rs"], 130, true);
+    frames.ctrl.handle(Intent::NavUp);
+    frames.ctrl.handle(Intent::ToggleWrap);
+    frames.settle();
+    assert!(!frames.has_scrollbar());
+    let narrower = |frames: &mut FrameLoop| frames.terminal = FrameLoop::terminal(100);
+    assert_eq!(frames.cost(narrower), (0, 0));
+    assert!(frames.has_scrollbar());
 }
 
 /// Wrapping changes how many rows a diff takes without rendering it again.
