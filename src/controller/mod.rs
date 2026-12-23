@@ -5310,178 +5310,8 @@ mod tests {
         let md = (ViewMode::RenderedMarkdown, DiffRenderMode::Delta, true);
         let side = (ViewMode::Diff, DiffRenderMode::DeltaSideBySide, true);
         let unified = (ViewMode::Diff, DiffRenderMode::Delta, false);
-        let long_diff = "line\n".repeat(21);
-        let short_diff = "line\n".repeat(20);
-        for (case, outcome, view, first, raw_diff, superseded, tried, settled, too_long) in [
-            (
-                "short",
-                &fits,
-                md,
-                Some(FULL),
-                None,
-                false,
-                vec![FULL],
-                FULL,
-                false,
-            ),
-            (
-                "too long",
-                &long,
-                md,
-                Some(FULL),
-                None,
-                false,
-                vec![FULL, NARROW],
-                NARROW,
-                true,
-            ),
-            (
-                "fits after all",
-                &fits,
-                md,
-                Some(NARROW),
-                None,
-                false,
-                vec![NARROW, FULL],
-                FULL,
-                false,
-            ),
-            (
-                "too long both",
-                &long,
-                md,
-                Some(NARROW),
-                None,
-                false,
-                vec![NARROW, FULL],
-                NARROW,
-                true,
-            ),
-            (
-                "endless",
-                &endless,
-                md,
-                Some(NARROW),
-                None,
-                false,
-                vec![NARROW],
-                NARROW,
-                true,
-            ),
-            // Nobody waits for the second run any more.
-            (
-                "left",
-                &long,
-                md,
-                Some(FULL),
-                None,
-                true,
-                vec![FULL],
-                FULL,
-                false,
-            ),
-            (
-                "left too",
-                &fits,
-                md,
-                Some(NARROW),
-                None,
-                true,
-                vec![NARROW],
-                NARROW,
-                true,
-            ),
-            // A failed run is neither repeated nor put in the place of a good one.
-            (
-                "failed",
-                &failing(true, true),
-                md,
-                Some(FULL),
-                None,
-                false,
-                vec![FULL],
-                FULL,
-                false,
-            ),
-            (
-                "failed narrow",
-                &failing(true, true),
-                md,
-                Some(NARROW),
-                None,
-                false,
-                vec![NARROW],
-                NARROW,
-                false,
-            ),
-            (
-                "fails second",
-                &failing(false, true),
-                md,
-                Some(FULL),
-                None,
-                false,
-                vec![FULL, NARROW],
-                FULL,
-                false,
-            ),
-            (
-                "fails second narrow",
-                &failing(true, false),
-                md,
-                Some(NARROW),
-                None,
-                false,
-                vec![NARROW, FULL],
-                NARROW,
-                true,
-            ),
-            // By the length of the raw diff. A unified one is as long at both widths.
-            (
-                "long diff",
-                &long,
-                unified,
-                None,
-                Some(&long_diff),
-                false,
-                vec![NARROW],
-                NARROW,
-                true,
-            ),
-            (
-                "short diff",
-                &fits,
-                unified,
-                None,
-                Some(&short_diff),
-                false,
-                vec![FULL],
-                FULL,
-                false,
-            ),
-            (
-                "side by side",
-                &long,
-                side,
-                None,
-                Some(&long_diff),
-                false,
-                vec![NARROW, FULL],
-                NARROW,
-                true,
-            ),
-            (
-                "wide diff",
-                &wide,
-                unified,
-                None,
-                Some(&short_diff),
-                false,
-                vec![FULL, NARROW],
-                NARROW,
-                true,
-            ),
-        ] {
+        // The widths tried in order, the one it settles on, and what it learnt.
+        let find = |outcome: &Outcome, view, first, raw_diff: Option<&String>, superseded: bool| {
             let (mode, diff_render_mode, wrap) = view;
             let job = RenderJob {
                 seq: 1,
@@ -5505,17 +5335,75 @@ mod tests {
             let content = Recorded(outcome, RefCell::default());
             let raw_diff = raw_diff.map(String::as_str);
             let laid_out = job.render(&content, raw_diff, &|| superseded);
-            assert_eq!(content.1.into_inner(), tried, "{case}");
-            assert_eq!(laid_out.width, Some(settled), "{case}");
-            let known = laid_out.too_long_for.is_some();
-            assert_eq!(known, too_long, "{case}: known to be too long");
-            let failed = !laid_out.result.notices.is_empty();
-            assert_eq!(
-                failed,
-                tried.len() == 1 && case.starts_with("failed"),
-                "{case}"
+            let mut found = format!(
+                "{:?} -> {}",
+                content.1.into_inner(),
+                laid_out.width.unwrap()
             );
-        }
+            if laid_out.too_long_for.is_some() {
+                found += ", too long";
+            }
+            if !laid_out.result.notices.is_empty() {
+                found += ", failed";
+            }
+            found
+        };
+        let (full, narrow) = (Some(FULL), Some(NARROW));
+
+        assert_eq!(find(&fits, md, full, None, false), "[80] -> 80");
+        assert_eq!(
+            find(&long, md, full, None, false),
+            "[80, 78] -> 78, too long"
+        );
+        assert_eq!(find(&fits, md, narrow, None, false), "[78, 80] -> 80");
+        assert_eq!(
+            find(&long, md, narrow, None, false),
+            "[78, 80] -> 78, too long"
+        );
+        assert_eq!(
+            find(&endless, md, narrow, None, false),
+            "[78] -> 78, too long"
+        );
+
+        // Nobody waits for the second run any more.
+        assert_eq!(find(&long, md, full, None, true), "[80] -> 80");
+        assert_eq!(find(&fits, md, narrow, None, true), "[78] -> 78, too long");
+
+        // A failed run is neither repeated nor put in the place of a good one.
+        assert_eq!(
+            find(&failing(true, true), md, full, None, false),
+            "[80] -> 80, failed"
+        );
+        assert_eq!(
+            find(&failing(true, true), md, narrow, None, false),
+            "[78] -> 78, failed"
+        );
+        assert_eq!(
+            find(&failing(false, true), md, full, None, false),
+            "[80, 78] -> 80"
+        );
+        assert_eq!(
+            find(&failing(true, false), md, narrow, None, false),
+            "[78, 80] -> 78, too long"
+        );
+
+        // With no width to start from, by the length of the raw diff. A unified diff is as long at
+        // both widths.
+        let (short_diff, long_diff) = (Some("line\n".repeat(20)), Some("line\n".repeat(21)));
+        let (short_diff, long_diff) = (short_diff.as_ref(), long_diff.as_ref());
+        assert_eq!(find(&fits, unified, None, short_diff, false), "[80] -> 80");
+        assert_eq!(
+            find(&long, unified, None, long_diff, false),
+            "[78] -> 78, too long"
+        );
+        assert_eq!(
+            find(&long, side, None, long_diff, false),
+            "[78, 80] -> 78, too long"
+        );
+        assert_eq!(
+            find(&wide, unified, None, short_diff, false),
+            "[80, 78] -> 78, too long"
+        );
     }
 
     #[test]
