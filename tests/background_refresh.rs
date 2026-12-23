@@ -672,26 +672,30 @@ fn a_file_the_checkout_did_not_touch_gets_the_new_branch_with_the_answer() {
 /// A file still waiting for its turn when the checkout and the refresh happen is read after them.
 #[test]
 fn a_file_queued_before_the_checkout_names_the_branch_it_is_read_on() {
-    struct Slow(Arc<AtomicBool>);
-    impl ContentProvider for Slow {
+    /// Holds the worker on `b.rs` until released.
+    struct HeldOnB(mpsc::Sender<()>, Mutex<mpsc::Receiver<()>>);
+    impl ContentProvider for HeldOnB {
         fn render(&self, path: &Path, mode: ViewMode, diff: Option<&str>) -> RenderResult {
-            let deadline = Instant::now() + PATIENCE;
-            while self.0.load(Ordering::SeqCst) && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(1));
+            if path.ends_with("b.rs") {
+                self.0.send(()).expect("the test watches");
+                let _ = self.1.lock().unwrap().recv();
             }
             Lines.render(path, mode, diff)
         }
     }
-    let slow = Arc::<AtomicBool>::default();
-    let mut repo = OnBranches::new(MAIN, None, Box::new(Slow(Arc::clone(&slow))));
-    slow.store(true, Ordering::SeqCst);
-    repo.ctrl.handle(Intent::NavDown); // keeps the worker busy
+    let (entered, rendering_b) = mpsc::channel();
+    let (finish_b, finished) = mpsc::channel();
+    let content = Box::new(HeldOnB(entered, Mutex::new(finished)));
+    let mut repo = OnBranches::new(MAIN, None, content);
+    repo.ctrl.handle(Intent::NavDown);
+    let busy = rendering_b.recv_timeout(PATIENCE);
+    busy.expect("the worker is on `b.rs`");
     repo.ctrl.handle(Intent::NavUp);
     common::git(repo.dir.path(), &["checkout", "-q", "feature"]);
     let renders = repo.ctrl.render_seq();
     repo.refocus_with_git_held();
     assert_eq!(repo.ctrl.render_seq(), renders, "`a.rs` is still to come");
-    slow.store(false, Ordering::SeqCst);
+    finish_b.send(()).unwrap();
     repo.until_the_file_is_from("feature");
     assert!(repo.ctrl.status_refresh_pending());
     repo.release.send(()).unwrap();
