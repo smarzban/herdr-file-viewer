@@ -1329,6 +1329,13 @@ mod tests {
         let pinned = controller.view_state().pinned.expect("the pin is shown");
         let text_rows = terminal.backend().buffer().area.height - 2;
         assert_eq!(usize::from(pinned.scroll + text_rows), LINES);
+
+        // Too narrow for both: the pin that had focus is hidden, and the next frame has to show that.
+        terminal.backend_mut().resize(100, 30);
+        let mut dirty = false;
+        draw_if_needed(&mut terminal, &mut controller, &mut dirty).unwrap();
+        assert_eq!(controller.view_state().focus, presenter::Focus::Content);
+        assert!(dirty);
         std::fs::remove_dir_all(root).unwrap();
     }
 
