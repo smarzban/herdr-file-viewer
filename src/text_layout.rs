@@ -205,7 +205,7 @@ impl RowBreaker {
 }
 
 /// Widen each of `ranges` (byte ranges of a line's text) to whole graphemes, as ratatui divides the
-/// line's `spans` into them.
+/// line's `spans` into them. An empty range marks nothing and stays empty.
 ///
 /// An overlay splits a span where its range begins and ends, and ratatui divides every span on its
 /// own. A cut inside an emoji that is made of several characters (a skin tone, a joined family) would
@@ -244,7 +244,7 @@ pub(crate) fn widen_to_graphemes(spans: &[Span<'_>], ranges: &mut [Range<usize>]
         let next = split.partition_point(|whole| whole.end <= cut);
         split.get(next).filter(|whole| whole.start < cut)
     };
-    for range in ranges {
+    for range in ranges.iter_mut().filter(|range| !range.is_empty()) {
         range.start = around(range.start).map_or(range.start, |whole| whole.start);
         range.end = around(range.end).map_or(range.end, |whole| whole.end);
     }

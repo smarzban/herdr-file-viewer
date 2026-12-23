@@ -3472,6 +3472,11 @@ mod tests {
     fn a_selection_of_part_of_an_emoji_does_not_change_the_rows_of_its_line() {
         for line in clustered_lines() {
             let chars = plain(&line.spans).chars().count();
+            for caret in 0..=chars {
+                let style = crate::highlight::HIGHLIGHT;
+                let nothing = patch_char_range(&line.spans, caret, caret, style);
+                assert_eq!(selected_text(&nothing, style), "", "{line:?} at {caret}");
+            }
             for lo in 0..chars {
                 for hi in lo + 1..=chars {
                     let style = crate::highlight::HIGHLIGHT;

@@ -744,12 +744,12 @@ mod tests {
             for col in 0..20 {
                 let caret = char_index_at_col(&text, col);
                 let at = text.char_indices().nth(caret).map_or(text.len(), |c| c.0);
-                let mut range = at..at;
+                let mut range = at..text.len();
                 crate::text_layout::widen_to_graphemes(
                     &raw.spans,
                     std::slice::from_mut(&mut range),
                 );
-                assert_eq!(range, at..at, "{text:?} at column {col}");
+                assert_eq!(range, at..text.len(), "{text:?} at column {col}");
             }
         }
     }
