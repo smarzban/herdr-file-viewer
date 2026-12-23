@@ -12719,6 +12719,7 @@ fn open_help_orders_optional_sections_after_whats_new_and_keeps_independent_scro
         update_check: true,
         confirm_discard: true,
         scroll_lines: 3,
+        double_click_file: herdr_file_viewer::config::DoubleClickFile::Activate,
         tree_width: 30,
         tree_position: herdr_file_viewer::config::TreePosition::Left,
         tree_max_cols: 45,
@@ -13573,4 +13574,289 @@ fn close_all_is_a_noop_in_status_mode() {
 
     assert!(!fx.redraw);
     assert_eq!(visible_names(&ctrl), ["src", "x.rs"]);
+}
+
+#[test]
+fn double_click_file_open_with_app_opens_file_without_zooming_and_consumes_pair() {
+    let dir = TempDir::new();
+    let file = dir.path().join("a.txt");
+    std::fs::write(&file, "x\n").unwrap();
+    let (mut ctrl, _, edited) = controller(dir.path(), false, StubGit::default(), false);
+    let (opener, log) = FakeOpener::new(OutcomeKind::Launched);
+    ctrl.set_opener(Box::new(opener));
+    ctrl.apply_double_click_file(herdr_file_viewer::config::DoubleClickFile::OpenWithApp);
+    ctrl.set_pane_geometry(wide_geometry());
+
+    // Single click selects only.
+    ctrl.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 6, 1));
+    assert!(log.borrow().opened.is_empty());
+    assert!(!ctrl.zoomed());
+
+    // Second click opens with the OS app, without zooming or taking over the terminal.
+    let fx = ctrl.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 6, 1));
+    assert!(fx.redraw);
+    assert!(!fx.clear, "opener hand-off does not take over the terminal");
+    assert_eq!(log.borrow().opened, vec![file]);
+    assert!(log.borrow().revealed.is_empty());
+    assert!(edited.lock().unwrap().is_empty());
+    assert!(!ctrl.zoomed(), "open_with_app must not zoom");
+    assert_eq!(ctrl.focus(), Focus::Tree);
+
+    // A rapid third click starts a new sequence instead of launching the app a second time.
+    ctrl.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 6, 1));
+    assert_eq!(
+        log.borrow().opened.len(),
+        1,
+        "triple-click must not re-fire open_with_app"
+    );
+}
+
+#[test]
+fn double_click_file_open_in_editor_opens_file_without_zooming_and_consumes_pair() {
+    let dir = TempDir::new();
+    let file = dir.path().join("a.txt");
+    std::fs::write(&file, "x\n").unwrap();
+    let (mut ctrl, _, edited) = controller(dir.path(), false, StubGit::default(), false);
+    let (opener, log) = FakeOpener::new(OutcomeKind::Launched);
+    ctrl.set_opener(Box::new(opener));
+    ctrl.apply_double_click_file(herdr_file_viewer::config::DoubleClickFile::OpenInEditor);
+    ctrl.set_pane_geometry(wide_geometry());
+
+    // Single click selects only.
+    ctrl.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 6, 1));
+    assert!(edited.lock().unwrap().is_empty());
+
+    // Second click hands off to the editor without zooming.
+    let fx = ctrl.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 6, 1));
+    assert!(fx.redraw);
+    assert!(fx.clear, "editor takeover requires full repaint");
+    assert_eq!(*edited.lock().unwrap(), vec![file]);
+    assert!(log.borrow().opened.is_empty());
+    assert!(!ctrl.zoomed(), "open_in_editor must not zoom");
+    assert_eq!(ctrl.focus(), Focus::Tree);
+
+    // A rapid third click must not launch the editor a second time.
+    ctrl.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 6, 1));
+    assert_eq!(
+        edited.lock().unwrap().len(),
+        1,
+        "triple-click must not re-fire open_in_editor"
+    );
+}
+
+#[test]
+fn double_click_folder_keeps_expand_collapse_under_file_hand_off_modes() {
+    for mode in [
+        herdr_file_viewer::config::DoubleClickFile::OpenWithApp,
+        herdr_file_viewer::config::DoubleClickFile::OpenInEditor,
+    ] {
+        let dir = TempDir::new();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        std::fs::write(dir.path().join("sub/inner.txt"), "x\n").unwrap();
+        let (mut ctrl, _, edited) = controller(dir.path(), false, StubGit::default(), false);
+        let (opener, log) = FakeOpener::new(OutcomeKind::Launched);
+        ctrl.set_opener(Box::new(opener));
+        ctrl.apply_double_click_file(mode);
+        ctrl.set_pane_geometry(wide_geometry());
+
+        // Double-click expands the folder and invokes neither opener nor editor.
+        ctrl.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 6, 1));
+        ctrl.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 6, 1));
+        assert_eq!(
+            ctrl.tree().visible_nodes().len(),
+            2,
+            "folder must expand under {mode:?}"
+        );
+        assert!(log.borrow().opened.is_empty());
+        assert!(edited.lock().unwrap().is_empty());
+
+        // Another double-click collapses it again (pair was consumed after expand).
+        ctrl.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 6, 1));
+        assert_eq!(
+            ctrl.tree().visible_nodes().len(),
+            2,
+            "a third click must not immediately re-collapse the folder"
+        );
+        ctrl.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 6, 1));
+        assert_eq!(
+            ctrl.tree().visible_nodes().len(),
+            1,
+            "a fresh double-click collapses the folder under {mode:?}"
+        );
+        assert!(log.borrow().opened.is_empty());
+        assert!(edited.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn double_click_file_hand_off_does_not_open_fallback_when_clicked_file_vanished() {
+    // Regression guard: if the clicked file disappears between click 1 and click 2, double-click
+    // must report a notice and never fall through to opening the next row in the tree.
+    for mode in [
+        herdr_file_viewer::config::DoubleClickFile::OpenWithApp,
+        herdr_file_viewer::config::DoubleClickFile::OpenInEditor,
+    ] {
+        let dir = TempDir::new();
+        let a = dir.path().join("a.txt");
+        std::fs::write(&a, "a\n").unwrap();
+        std::fs::write(dir.path().join("b.txt"), "b\n").unwrap();
+        let (mut ctrl, _, edited) = controller(dir.path(), false, StubGit::default(), false);
+        let (opener, log) = FakeOpener::new(OutcomeKind::Launched);
+        ctrl.set_opener(Box::new(opener));
+        ctrl.apply_double_click_file(mode);
+        ctrl.set_pane_geometry(wide_geometry());
+
+        // Click 1 selects a.txt (row 1).
+        ctrl.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 6, 1));
+        assert_eq!(
+            ctrl.tree().selected().unwrap().path.file_name().unwrap(),
+            "a.txt"
+        );
+
+        // Delete a.txt externally without refreshing; the cached tree still shows a.txt at row 1.
+        std::fs::remove_file(&a).unwrap();
+
+        // Click 2 lands on row 1 within the double-click window.
+        let fx = ctrl.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 6, 1));
+        assert!(fx.redraw);
+        assert!(
+            log.borrow().opened.is_empty(),
+            "opener must not open fallback b.txt when a.txt vanished ({mode:?})"
+        );
+        assert!(
+            edited.lock().unwrap().is_empty(),
+            "editor must not open fallback b.txt when a.txt vanished ({mode:?})"
+        );
+        let notice = ctrl
+            .action_notice()
+            .expect("vanished double-click target must report a notice");
+        assert!(
+            notice.contains("a.txt") && notice.contains("no longer in the tree"),
+            "unexpected notice for {mode:?}: {notice}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn double_click_file_hand_off_refuses_file_behind_symlinked_folder() {
+    use std::os::unix::fs::symlink;
+
+    for mode in [
+        herdr_file_viewer::config::DoubleClickFile::OpenWithApp,
+        herdr_file_viewer::config::DoubleClickFile::OpenInEditor,
+    ] {
+        let dir = TempDir::new();
+        let outside = TempDir::new();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        std::fs::write(dir.path().join("sub/secret.txt"), "inside\n").unwrap();
+        std::fs::write(outside.path().join("secret.txt"), "outside\n").unwrap();
+
+        let (mut ctrl, _, edited) = controller(dir.path(), false, StubGit::default(), false);
+        let (opener, log) = FakeOpener::new(OutcomeKind::Launched);
+        ctrl.set_opener(Box::new(opener));
+        ctrl.apply_double_click_file(mode);
+        ctrl.set_pane_geometry(wide_geometry());
+
+        // Expand `sub` so `sub/secret.txt` is cached at row 2 (index 1).
+        ctrl.handle(Intent::Expand);
+        assert_eq!(visible_names(&ctrl), ["sub", "secret.txt"]);
+
+        // Click 1 selects `sub/secret.txt` (screen row 2).
+        ctrl.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 6, 2));
+
+        // Swap `sub` for a symlink pointing outside the root while cached rows remain.
+        std::fs::remove_dir_all(dir.path().join("sub")).unwrap();
+        symlink(outside.path(), dir.path().join("sub")).unwrap();
+
+        // Click 2 completes the double-click: hand_off_target must refuse the escaped path.
+        ctrl.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 6, 2));
+        assert!(
+            log.borrow().opened.is_empty(),
+            "opener must refuse file behind symlinked folder ({mode:?})"
+        );
+        assert!(
+            edited.lock().unwrap().is_empty(),
+            "editor must refuse file behind symlinked folder ({mode:?})"
+        );
+        assert!(
+            ctrl.action_notice().is_some(),
+            "refused symlink hand-off must show an action notice ({mode:?})"
+        );
+    }
+}
+
+#[test]
+fn double_click_file_not_triggered_after_cursor_moves_away_or_tree_wheels() {
+    // 1. Keyboard move away between two clicks on the same row must not trigger a hand-off.
+    {
+        let dir = TempDir::new();
+        std::fs::write(dir.path().join("a.txt"), "a\n").unwrap();
+        std::fs::write(dir.path().join("b.txt"), "b\n").unwrap();
+        let (mut ctrl, _, _) = controller(dir.path(), false, StubGit::default(), false);
+        let (opener, log) = FakeOpener::new(OutcomeKind::Launched);
+        ctrl.set_opener(Box::new(opener));
+        ctrl.apply_double_click_file(herdr_file_viewer::config::DoubleClickFile::OpenWithApp);
+        ctrl.set_pane_geometry(wide_geometry());
+
+        ctrl.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 6, 1));
+        ctrl.handle(Intent::NavDown);
+        assert_eq!(ctrl.tree().cursor(), 1);
+        ctrl.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 6, 1));
+        assert_eq!(ctrl.tree().cursor(), 0, "click selects a.txt");
+        assert!(
+            log.borrow().opened.is_empty(),
+            "keyboard move between clicks must not fire a double-click hand-off"
+        );
+    }
+
+    // 2. Tree wheel between two clicks on the same screen row (even when tree_scroll shifts so
+    // the new selected row lands on that same screen row) must not trigger a hand-off.
+    {
+        let dir = TempDir::new();
+        std::fs::write(dir.path().join("a.txt"), "a\n").unwrap();
+        std::fs::write(dir.path().join("b.txt"), "b\n").unwrap();
+        let (mut ctrl, _, _) = controller(dir.path(), false, StubGit::default(), false);
+        let (opener, log) = FakeOpener::new(OutcomeKind::Launched);
+        ctrl.set_opener(Box::new(opener));
+        ctrl.apply_double_click_file(herdr_file_viewer::config::DoubleClickFile::OpenWithApp);
+        ctrl.set_pane_geometry(wide_geometry());
+
+        ctrl.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 6, 1));
+        ctrl.handle_mouse(mouse(MouseEventKind::ScrollDown, 6, 1));
+        assert_eq!(ctrl.tree().cursor(), 1);
+        let mut scrolled = wide_geometry();
+        scrolled.tree_scroll = 1; // screen row 1 now maps to index 1 (b.txt == cursor)
+        ctrl.set_pane_geometry(scrolled);
+        ctrl.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 6, 1));
+        assert_eq!(ctrl.tree().cursor(), 1);
+        assert!(
+            log.borrow().opened.is_empty(),
+            "tree wheel between clicks must not fire a double-click hand-off on the new row"
+        );
+    }
+}
+
+#[test]
+fn config_double_click_file_flows_through_resolve_to_controller() {
+    use herdr_file_viewer::config::{parse_config, resolve};
+
+    let dir = TempDir::new();
+    let file = dir.path().join("doc.pdf");
+    std::fs::write(&file, "pdf\n").unwrap();
+
+    let (cfg, outcome) = parse_config("double_click_file = \"open_with_app\"\n");
+    assert_eq!(outcome, herdr_file_viewer::config::LoadOutcome::Loaded);
+    let eff = resolve(&cfg, |_| None);
+
+    let (mut ctrl, _, _) = controller(dir.path(), false, StubGit::default(), false);
+    let (opener, log) = FakeOpener::new(OutcomeKind::Launched);
+    ctrl.set_opener(Box::new(opener));
+    ctrl.apply_double_click_file(eff.double_click_file);
+    ctrl.set_pane_geometry(wide_geometry());
+
+    ctrl.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 6, 1));
+    ctrl.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 6, 1));
+    assert_eq!(log.borrow().opened, vec![file]);
+    assert!(!ctrl.zoomed());
 }

@@ -46,7 +46,7 @@ and built-in default: `editor` (`$EDITOR`) and `update_check`
 (`$HERDR_FILE_VIEWER_NO_UPDATE_CHECK`). These two use a `config > env > default` chain. Every other
 key (`markdown`, `diff`, `syntax`, `open`, `reveal`, `hide_dotfiles`, `show_ignored`,
 `compact_dirs`, `expand_changed`, `changed_only`, `changed_file_view`, `baseline`,
-`confirm_discard`, `scroll_lines`, `tree_width`, `tree_position`, `tree_max_cols`,
+`confirm_discard`, `scroll_lines`, `double_click_file`, `tree_width`, `tree_position`, `tree_max_cols`,
 `open_direction`, `preview_max_lines`, `preview_max_kib`) has no applicable environment variable; for those it's
 `config > default` only.
 
@@ -74,6 +74,7 @@ baseline = "base"           # force startup diff baseline: "base" or "head" (omi
 update_check = true         # false disables all remote requests and their display
 confirm_discard = true      # false to discard annotations without confirming (on quit / worktree switch)
 scroll_lines = 3            # mouse-wheel step (content/search/help), a 1 to 10 scale: 1 slow · 3 medium · 6 fast · 10 max
+double_click_file = "activate" # double-click on a file in the tree: "activate" (zoom), "open_with_app" (`O`), or "open_in_editor" (`e`)
 tree_width = 30             # tree column's share of the viewer pane, percent 20-80 (content takes the rest)
 tree_max_cols = 30          # HARD CAP in columns; the SMALLER of this and tree_width% wins (raise both to widen)
 tree_position = "left"      # which side the directory tree sits on: "left" (default) or "right"
@@ -104,6 +105,13 @@ When omitted or unrecognized, the viewer keeps its context-smart default: base o
 or worktree, `HEAD` on the default branch. The `?` Settings section shows the baseline actually
 selected at startup, including that context-smart result. The `b` key still toggles between the two
 baselines during the session. This does not enable git-status mode (`d`) or change any tree filter.
+
+`double_click_file` chooses what double-clicking a **file** row in the tree does: `"activate"` (the
+default: open the file in zoom mode, same as `Enter`), `"open_with_app"` (hand off to the OS default
+application, same as `O`), or `"open_in_editor"` (hand off to the external editor, same as `e`).
+Folders always keep expand/collapse regardless of this setting, and keyboard keys (`Enter`, `O`,
+`e`) are unaffected. Values are trimmed and case-insensitive; an absent or unrecognized value falls
+back defensively to `"activate"`.
 
 `tree_width` and `tree_max_cols` **together** decide the tree's startup width, and the **smaller of
 the two wins**: the tree is drawn at `min(tree_width% of the pane, tree_max_cols)`. So if you set

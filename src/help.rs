@@ -285,6 +285,7 @@ pub fn settings_text(
          update_check      = {update_check}\n\
          confirm_discard   = {confirm_discard}\n\
          scroll_lines      = {scroll_lines}\n\
+         double_click_file = {double_click_file}\n\
          tree_width        = {tree_width}\n\
          tree_position     = {tree_position}\n\
          tree_max_cols     = {tree_max_cols}\n\
@@ -303,6 +304,7 @@ pub fn settings_text(
         update_check = update_check,
         confirm_discard = confirm_discard,
         scroll_lines = eff.scroll_lines,
+        double_click_file = eff.double_click_file.label(),
         tree_width = eff.tree_width,
         tree_position = eff.tree_position.label(),
         tree_max_cols = eff.tree_max_cols,
@@ -814,6 +816,7 @@ mod tests {
             update_check: false,
             confirm_discard: false,
             scroll_lines: 7,
+            double_click_file: crate::config::DoubleClickFile::OpenWithApp,
             tree_width: 25,
             tree_position: crate::config::TreePosition::Right,
             tree_max_cols: 50,
@@ -858,6 +861,7 @@ mod tests {
             "baseline",
             "update_check",
             "scroll_lines",
+            "double_click_file",
             "tree_width",
             "tree_position",
             "tree_max_cols",
@@ -880,6 +884,12 @@ mod tests {
             text.lines()
                 .any(|l| l.trim_start().starts_with("scroll_lines") && l.contains('7')),
             "settings_text must show the effective scroll_lines value (7):\n{text}"
+        );
+        assert!(
+            text.lines()
+                .any(|l| l.trim_start().starts_with("double_click_file")
+                    && l.contains("open_with_app")),
+            "settings_text must show the effective double_click_file (open_with_app):\n{text}"
         );
         // AC-12: the effective tree width (25) and tree position (right) each appear as their own row.
         assert!(
@@ -942,6 +952,7 @@ mod tests {
             "baseline          = base",
             "update_check      = off",
             "scroll_lines      = 7",
+            "double_click_file = open_with_app",
         ] {
             assert!(
                 text.lines().any(|l| l == row),
@@ -1028,6 +1039,7 @@ mod tests {
                 "scroll_lines      = {}",
                 crate::config::DEFAULT_SCROLL_LINES
             ),
+            "double_click_file = activate",
             &format!("tree_width        = {}", crate::config::DEFAULT_TREE_WIDTH),
             "tree_position     = left",
             &format!(

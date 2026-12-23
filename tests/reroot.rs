@@ -513,6 +513,70 @@ fn re_root_rebuilds_at_the_new_root_carrying_prefs_and_resetting_nav() {
     );
 }
 
+#[test]
+fn re_root_preserves_double_click_file_preference() {
+    use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+    use herdr_file_viewer::opener::{Opener, OpenerOutcome};
+    use herdr_file_viewer::presenter::PaneGeometry;
+    use ratatui::layout::Rect;
+
+    struct RecordingOpener(Arc<Mutex<Vec<PathBuf>>>);
+    impl Opener for RecordingOpener {
+        fn open(&mut self, path: &Path) -> OpenerOutcome {
+            self.0.lock().unwrap().push(path.to_path_buf());
+            OpenerOutcome::Launched
+        }
+        fn reveal(&mut self, _path: &Path) -> OpenerOutcome {
+            OpenerOutcome::Launched
+        }
+    }
+
+    let a = TempDir::new();
+    std::fs::write(a.path().join("a.txt"), "a\n").unwrap();
+    let b = TempDir::new();
+    let b_file = b.path().join("b.txt");
+    std::fs::write(&b_file, "b\n").unwrap();
+
+    let components = Components {
+        providers: Box::new(|_| RootProviders {
+            git: Arc::new(FakeGit),
+            content: Box::new(FakeContent),
+        }),
+        editor: Box::new(common::NoopEditor),
+        clipboard: Box::new(FakeClipboard),
+        renderers: None,
+    };
+    let mut ctrl = Controller::new(
+        common::resolved(a.path().to_path_buf(), false),
+        Baseline::Head,
+        components,
+    );
+    let opened = Arc::new(Mutex::new(Vec::new()));
+    ctrl.set_opener(Box::new(RecordingOpener(Arc::clone(&opened))));
+    ctrl.apply_double_click_file(herdr_file_viewer::config::DoubleClickFile::OpenWithApp);
+    ctrl.set_pane_geometry(PaneGeometry {
+        tree_inner: Some(Rect::new(1, 1, 30, 10)),
+        ..Default::default()
+    });
+
+    ctrl.re_root(b.path());
+    let click = MouseEvent {
+        kind: MouseEventKind::Up(MouseButton::Left),
+        column: 5,
+        row: 1,
+        modifiers: KeyModifiers::NONE,
+    };
+    ctrl.handle_mouse(click);
+    ctrl.handle_mouse(click);
+
+    assert_eq!(
+        *opened.lock().unwrap(),
+        vec![b_file],
+        "double_click_file must survive re_root"
+    );
+    assert!(!ctrl.zoomed(), "open_with_app must not zoom after re_root");
+}
+
 /// A factory that, for the root whose path ends in `b_dir_name`, hands back a [`CannedGit`]
 /// reporting `b_status` as its working-tree status (and changed-set) plus `b_diff` as its
 /// diff; every other root gets the empty [`FakeGit`]. This lets the tests build at A (no git
