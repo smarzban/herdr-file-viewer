@@ -229,6 +229,12 @@ pub trait GitService: Send + Sync {
     /// The set of files changed against `baseline` (drives the changed-only filter, AC-6,
     /// and is recomputed when the baseline toggles, AC-16).
     fn changed_set(&self, baseline: Baseline) -> BTreeMap<PathBuf, Status>;
+    /// [`status`](Self::status) and [`changed_set`](Self::changed_set) for one refresh. The live
+    /// service overrides it: the changed-set is built from the status, so asking for the two
+    /// separately scans the working tree twice.
+    fn refresh(&self, baseline: Baseline) -> StatusResult {
+        (self.status(), self.changed_set(baseline))
+    }
     /// Raw unified diff text for one repo-root-relative path against `baseline` (AC-9). With
     /// `full_context`, git emits the whole file as context (for the full-file diff view);
     /// otherwise it returns the compact hunks-only diff.
@@ -609,11 +615,11 @@ struct ProjectSearchCompletion {
     done: bool,
 }
 
-/// A re-root's off-thread git result: the working-tree status (tree markers, AC-7) and the
-/// changed-set against the active baseline (the changed-only filter, AC-6), both keyed by
-/// repo-root-relative path. Carried over a one-shot channel from the worker `re_root` spawns to
-/// the `poll` that applies them.
-type StatusResult = (BTreeMap<PathBuf, Status>, BTreeMap<PathBuf, Status>);
+/// One refresh's git result: the working-tree status (tree markers, AC-7) and the changed-set
+/// against the active baseline (the changed-only filter, AC-6), both keyed by repo-root-relative
+/// path. A re-root carries it over a one-shot channel from the worker it spawns to the `poll` that
+/// applies it.
+pub type StatusResult = (BTreeMap<PathBuf, Status>, BTreeMap<PathBuf, Status>);
 
 /// The single open modal overlay, or [`Modal::None`] when the columns have focus. Opening any
 /// variant replaces the previous one; `Modal::None` closes it (including on
@@ -1168,12 +1174,6 @@ impl Controller {
         // The launch base-branch hint is session-level — recorded once here and carried across
         // re-roots (F). It is `None` outside a repo / when herdr gave no hint.
         let base_branch = resolved.base_branch.clone();
-        // The current branch for the tree's bottom-border title, from the resolved repo root
-        // (cached, never per-frame). `None` outside a repo / on detached HEAD.
-        let (current_branch, head_oid) = resolved
-            .repo_root
-            .as_deref()
-            .map_or((None, None), crate::git::head_state);
         // The Content Renderer (and the diff query it needs) live on a worker thread; the
         // controller talks to it over a job channel and reads finished renders off a result
         // channel (AC-23). The worker exits when the job sender (held by the controller) is
@@ -1242,7 +1242,7 @@ impl Controller {
             reflow_seq: None,
             preview_stamp: None,
             deferred_preview: DeferredPreview::None,
-            head_oid,
+            head_oid: None,
             geom: PaneGeometry::default(),
             last_click: None,
             last_tree_click: None,
@@ -1264,7 +1264,8 @@ impl Controller {
             herdr: None,
             our_workspace_id: None,
             base_branch,
-            current_branch,
+            // Read with the rest of the git state by `refresh_git_state` below.
+            current_branch: None,
             opener: None,
             // Valid default bindings so the run loop can decode before (and if) `app::run` wires the
             // config's `[keys]` overrides via `set_keybindings`; tests inherit these unchanged.
@@ -1571,11 +1572,7 @@ impl Controller {
             // render worker. On panic we simply don't send; `poll` already handles the resulting
             // `Disconnected`/empty channel (it drops the receiver), so the markers just don't fill
             // in for this switch rather than crashing.
-            let computed = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                let status = git.status();
-                let changed = git.changed_set(baseline);
-                (status, changed)
-            }));
+            let computed = std::panic::catch_unwind(AssertUnwindSafe(|| git.refresh(baseline)));
             if let Ok(result) = computed {
                 let _ = tx.send(result); // receiver may be gone if re-rooted again — fine
             }

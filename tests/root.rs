@@ -207,3 +207,36 @@ fn linked_worktree_root_is_the_worktree_and_is_flagged() {
     ); // AC-1
     assert_eq!(canon(&r.root), canon(&wt));
 }
+
+/// Git separates the paths it prints with newlines, and a directory name may contain one. The root
+/// must still be the real directory, not whatever a line of the output happens to name.
+#[cfg(unix)]
+#[test]
+fn a_newline_in_the_path_still_resolves_the_repository() {
+    let parent = TempDir::new();
+    let repo = parent.path().join("two\nlines");
+    fs::create_dir_all(repo.join("nested")).unwrap();
+    init_repo_with_commit(&repo);
+    let linked = parent.path().join("linked\ntree");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "linked",
+            linked.to_str().unwrap(),
+        ],
+    );
+
+    let main = resolve(&ctx(&repo.join("nested")));
+    assert!(main.is_git_repo);
+    assert_eq!(canon(&main.root), canon(&repo));
+    assert!(!main.is_worktree);
+
+    let worktree = resolve(&ctx(&linked));
+    assert!(worktree.is_git_repo);
+    assert_eq!(canon(&worktree.root), canon(&linked));
+    assert!(worktree.is_worktree);
+}

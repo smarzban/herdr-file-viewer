@@ -37,6 +37,11 @@ pub fn in_launch_dir(cmd: &mut Command) -> &mut Command {
 }
 
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
+/// The interval for the first [`EAGER_POLLING`] of a wait. Most waits start as the child's output
+/// ends, when it is within a millisecond or so of being reapable; sleeping a full
+/// [`POLL_INTERVAL`] there costs more than the command did.
+const EAGER_POLL_INTERVAL: Duration = Duration::from_millis(1);
+const EAGER_POLLING: Duration = Duration::from_millis(50);
 
 /// Wait for `child` through its caller's absolute deadline.
 ///
@@ -46,10 +51,11 @@ const POLL_INTERVAL: Duration = Duration::from_millis(10);
 /// reintroduces zombie leaks under load. A normally exited child returns its full exit status; an
 /// overrun returns `None` after the kill and reap.
 pub fn wait_until(child: &mut Child, deadline: Instant) -> Option<std::process::ExitStatus> {
+    let started = Instant::now();
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return Some(status),
-            Ok(None) if Instant::now() < deadline => sleep_until(deadline),
+            Ok(None) if Instant::now() < deadline => sleep_before_next_poll(started, deadline),
             Ok(None) | Err(_) => {
                 let _ = terminate_and_reap(child);
                 return None;
@@ -72,8 +78,13 @@ pub fn terminate_and_reap(child: &mut Child) -> Option<std::process::ExitStatus>
     child.wait().ok()
 }
 
-fn sleep_until(deadline: Instant) {
-    std::thread::sleep(POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now())));
+fn sleep_before_next_poll(started: Instant, deadline: Instant) {
+    let interval = if started.elapsed() < EAGER_POLLING {
+        EAGER_POLL_INTERVAL
+    } else {
+        POLL_INTERVAL
+    };
+    std::thread::sleep(interval.min(deadline.saturating_duration_since(Instant::now())));
 }
 
 #[cfg(test)]
