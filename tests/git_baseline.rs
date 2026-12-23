@@ -1242,15 +1242,17 @@ fn head_state_reports_branch_and_head_commit() {
 }
 
 /// A repo where the untracked `app/[id]/page.tsx` sits beside a tracked, modified `app/i/page.tsx`.
-/// Read as a git pattern, the first name matches the second.
+/// Read as a git pattern, the first name matches the second, and `app/[id]` the file `app/d`.
 fn bracket_repo() -> TempDir {
     let repo = make_repo();
     fs::create_dir_all(repo.path().join("app/i")).unwrap();
     fs::create_dir_all(repo.path().join("app/[id]")).unwrap();
     fs::write(repo.path().join("app/i/page.tsx"), "plain\n").unwrap();
+    fs::write(repo.path().join("app/d"), "plain\n").unwrap();
     git(repo.path(), &["add", "."]);
     git(repo.path(), &["commit", "-q", "-m", "plain route"]);
     fs::write(repo.path().join("app/i/page.tsx"), "plain edited\n").unwrap();
+    fs::write(repo.path().join("app/d"), "plain edited\n").unwrap();
     fs::write(repo.path().join("app/[id]/page.tsx"), "bracket\n").unwrap();
     repo
 }
@@ -1343,6 +1345,8 @@ fn magic_and_glob_characters_in_a_tracked_name_are_literal() {
         false,
     );
     assert!(colon.contains("+two :note.txt"), "{colon}");
+    // Looked up without its colon it would count as untracked and show as a new file.
+    assert!(colon.contains("-one"), "{colon}");
     let star = diff(
         repo.path(),
         Path::new("a*.txt"),
@@ -1354,17 +1358,22 @@ fn magic_and_glob_characters_in_a_tracked_name_are_literal() {
     assert!(!star.contains("ab.txt"), "{star}");
 }
 
-/// Git refuses to combine its pathspec modes, so one inherited from the launching shell must not
-/// reach a query. Re-runs the tests above in a child process that has each one set.
+/// Git refuses to combine some of its pathspec modes, so one inherited from the launching shell must
+/// not reach a query. Re-runs the tests above in a child process that has each one set.
 #[test]
 fn inherited_pathspec_settings_do_not_change_or_break_a_query() {
-    for (var, value) in [
+    let settings = [
         ("GIT_GLOB_PATHSPECS", "1"),
         ("GIT_NOGLOB_PATHSPECS", "1"),
         ("GIT_ICASE_PATHSPECS", "1"),
         ("GIT_LITERAL_PATHSPECS", "0"),
-    ] {
-        let out = Command::new(std::env::current_exe().unwrap())
+    ];
+    for (var, value) in settings {
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        for (inherited, _) in settings {
+            child.env_remove(inherited); // one from this shell would break the fixture's own git
+        }
+        let out = child
             .args(["with_pattern_characters", "--test-threads=2"])
             .env(var, value)
             .output()

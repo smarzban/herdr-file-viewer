@@ -534,7 +534,7 @@ fn base_git_command(repo_root: &Path) -> Command {
         .env("GIT_TERMINAL_PROMPT", "0")
         // Every path the viewer passes names one file or directory. Git would otherwise read
         // `[`, `*`, `?` and a leading `:` in it as a pattern, and answer for a different file.
-        // The other pathspec modes cannot be combined with this one, so inherited ones go.
+        // Git refuses to run with this mode and an inherited glob or icase mode, so those go.
         .env("GIT_LITERAL_PATHSPECS", "1")
         .env_remove("GIT_GLOB_PATHSPECS")
         .env_remove("GIT_NOGLOB_PATHSPECS")
