@@ -26,7 +26,7 @@ All notable changes to this project are documented here. The format is based on
 - A filter configured only inside a populated submodule no longer runs when the viewer reads status or a diff. Submodule worktrees are skipped during status and diff; changed submodule commits are still shown, and opening a submodule as the root inspects its files as usual. → [security](SECURITY.md) · [usage](docs/usage.md#git-awareness)
 - The `?` Keybindings list and the remappable-actions table now describe `L` as tree-scroll or line-select, and `Tab` as cycling tree, active preview, and pinned preview. → [keys](docs/keys.md) · [configuration](docs/configuration.md#keybindings)
 - Reading a repository's filter configuration no longer waits forever when an included file does not return. The read gives up after a short budget and git features are unavailable in that repository, rather than running git with an unknown filter set.
-- A herdr that stops answering no longer freezes the viewer: `W` and `Z` give up on it after 5 seconds. → [usage](docs/usage.md#switching-worktree)
+- A herdr that stops answering no longer freezes the viewer: `W` and `Z` wait at most 5 seconds for each answer they need from it. → [usage](docs/usage.md#switching-worktree)
 - A repository `core.worktree` that points at another directory no longer becomes the viewed tree. The viewer stays on the directory that was opened. → [usage](docs/usage.md#the-tree)
 
 ## [1.18.0] - 2026-10-08

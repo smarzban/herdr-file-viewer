@@ -6,10 +6,10 @@
 //! collects a child's output while staying ready to give up on it, for git (`git.rs`) and the herdr
 //! CLI (`herdr.rs`).
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::{OnceLock, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 /// The directory the viewer was launched from — herdr starts the pane in the plugin root —
@@ -109,13 +109,36 @@ pub enum CaptureError {
 /// has been said, so what is lost is its exit status, and callers read a killed child as a failure.
 const EXIT_GRACE: Duration = Duration::from_secs(5);
 
-/// Run `cmd` and collect up to `cap` bytes of its stdout, asking `give_up` every
-/// [`POLL_INTERVAL`] whether the answer is still wanted, until the child has exited.
+/// How long [`capture`] keeps reading after the child has exited. A process the child left behind can
+/// hold the pipe open for as long as it likes, and by then the pipe holds only the last few kilobytes
+/// of the child's own output, which the reader takes in one go.
+const LEFTOVER_GRACE: Duration = Duration::from_secs(1);
+
+/// Run `cmd` and collect up to `cap` bytes of its stdout, until the child has exited.
+///
+/// `give_up` says whether the answer has stopped being wanted. It is asked before the child is
+/// started, every [`POLL_INTERVAL`] while it runs, and once more when it is done, so a caller that
+/// moved on never gets an answer. Once it has said yes it must keep saying so.
+pub fn capture(
+    cmd: &mut Command,
+    cap: u64,
+    give_up: &dyn Fn() -> bool,
+) -> Result<Captured, CaptureError> {
+    if give_up() {
+        return Err(CaptureError::GaveUp);
+    }
+    let captured = run_to_the_end(cmd, cap, give_up)?;
+    if give_up() {
+        return Err(CaptureError::GaveUp);
+    }
+    Ok(captured)
+}
+
+/// [`capture`] between its first and last question.
 ///
 /// The output is read on its own thread, because a read blocks for as long as the child is silent.
-/// That thread is never joined: a process the child left behind can hold the pipe open, and the
-/// caller must not wait for it.
-pub fn capture(
+/// That thread is never joined: it ends when the last holder of the pipe does.
+fn run_to_the_end(
     cmd: &mut Command,
     cap: u64,
     give_up: &dyn Fn() -> bool,
@@ -126,25 +149,39 @@ pub fn capture(
         .stderr(Stdio::null())
         .spawn()
         .map_err(|_| CaptureError::NotStarted)?;
-    let (sender, receiver) = mpsc::channel();
+    let output = SharedOutput::default();
+    let (done, all_read) = mpsc::channel::<()>();
     if let Some(stdout) = child.stdout.take() {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = stdout.take(cap).read_to_end(&mut buf);
-            let _ = sender.send(buf);
+        let mut output = output.clone();
+        let reader = std::thread::Builder::new().spawn(move || {
+            let _ = std::io::copy(&mut stdout.take(cap), &mut output);
+            drop(done);
         });
-    }
-    let stdout = loop {
-        match receiver.recv_timeout(POLL_INTERVAL) {
-            Ok(stdout) => break stdout,
-            Err(mpsc::RecvTimeoutError::Timeout) if give_up() => {
-                let _ = terminate_and_reap(&mut child);
-                return Err(CaptureError::GaveUp);
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => break Vec::new(),
+        if reader.is_err() {
+            let _ = terminate_and_reap(&mut child);
+            return Err(CaptureError::NotStarted);
         }
-    };
+    }
+    let mut exited: Option<Instant> = None;
+    // Nothing is ever sent: the channel closes when the reader is done.
+    while let Err(mpsc::RecvTimeoutError::Timeout) = all_read.recv_timeout(POLL_INTERVAL) {
+        if give_up() {
+            let _ = terminate_and_reap(&mut child);
+            return Err(CaptureError::GaveUp);
+        }
+        let status = match child.try_wait() {
+            Ok(None) => continue,
+            Ok(status) => status,
+            Err(_) => None,
+        };
+        if exited.get_or_insert_with(Instant::now).elapsed() >= LEFTOVER_GRACE {
+            return Ok(Captured {
+                stdout: output.take(),
+                status,
+            });
+        }
+    }
+    let stdout = output.take();
     if stdout.len() as u64 >= cap {
         // Nobody reads the rest, so the child may be blocked writing it.
         let status = terminate_and_reap(&mut child);
@@ -177,6 +214,31 @@ pub fn capture(
             let status = terminate_and_reap(&mut child);
             return Ok(Captured { stdout, status });
         }
+    }
+}
+
+/// What the reader thread of [`run_to_the_end`] has read so far, so that a pipe that never closes
+/// does not keep it from the caller.
+#[derive(Clone, Default)]
+struct SharedOutput(Arc<Mutex<Vec<u8>>>);
+
+impl SharedOutput {
+    fn take(&self) -> Vec<u8> {
+        std::mem::take(&mut self.0.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
+impl Write for SharedOutput {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }
 
@@ -294,29 +356,121 @@ mod tests {
         });
         assert_eq!(result.map(|_| ()), Err(CaptureError::GaveUp));
         assert_eq!(asked.get(), 3, "it stops at the first yes");
-        // Bounded vs unbounded, as in `wait_until_times_out_and_reaps_a_stalled_child`.
+        assert_did_not_wait_out_the_child(started);
+    }
+
+    /// An answer nobody waits for is not started, and one that comes in as the caller moves on is not
+    /// returned: the caller would go on to the next step with it.
+    #[test]
+    fn capture_returns_nothing_to_a_caller_that_has_moved_on() {
+        let unwanted = capture(
+            &mut Command::new("/no/such/program/herdr-fv"),
+            u64::MAX,
+            &|| true,
+        );
+        assert_eq!(
+            unwanted.map(|_| ()),
+            Err(CaptureError::GaveUp),
+            "asked before the child is started"
+        );
+
+        let asked = Cell::new(0);
+        let count = || asked.set(asked.get() + 1);
+        capture(&mut fixture_command(false), u64::MAX, &|| {
+            count();
+            false
+        })
+        .expect("the fixture child runs");
+        assert!(asked.get() >= 2, "asked again once the output is in");
+    }
+
+    /// Bounded vs unbounded, as in `wait_until_times_out_and_reaps_a_stalled_child`.
+    fn assert_did_not_wait_out_the_child(started: Instant) {
         assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "giving up must not wait out the stalled child: {:?}",
+            started.elapsed() < Duration::from_secs(2),
+            "giving up must not wait out the child: {:?}",
             started.elapsed()
         );
     }
 
-    /// A child that closes its stdout has not exited. Giving up must still work from there on.
     #[cfg(unix)]
-    #[test]
-    fn capture_gives_up_on_a_child_that_closed_its_output_and_stayed() {
-        let started = Instant::now();
-        let result = capture(
-            Command::new("/bin/sh").args(["-c", "echo said; exec >&-; exec sleep 60"]),
-            u64::MAX,
-            &|| started.elapsed() > Duration::from_millis(100),
-        );
-        assert_eq!(result.map(|_| ()), Err(CaptureError::GaveUp));
-        assert!(
-            started.elapsed() < Duration::from_secs(4),
-            "giving up must not wait for the child, nor for its grace: {:?}",
-            started.elapsed()
-        );
+    mod with_a_shell {
+        use super::*;
+        use std::path::Path;
+
+        fn shell(script: &str, argument: &Path) -> Command {
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", script, "sh"]).arg(argument);
+            command
+        }
+
+        /// The process id a script wrote to `path`, once it has.
+        fn pid_in(path: &Path) -> Option<String> {
+            let pid = std::fs::read_to_string(path).ok()?;
+            pid.ends_with('\n').then(|| pid.trim().to_string())
+        }
+
+        fn is_running(pid: &str) -> bool {
+            Command::new("/bin/kill")
+                .args(["-0", pid])
+                .stderr(Stdio::null())
+                .status()
+                .expect("kill runs")
+                .success()
+        }
+
+        struct PidFile(PathBuf);
+        impl PidFile {
+            fn new(name: &str) -> Self {
+                Self(std::env::temp_dir().join(format!("hfv-proc-{name}-{}", std::process::id())))
+            }
+        }
+        impl Drop for PidFile {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        /// Giving up has to end the child, not only stop waiting for it: silent with its output
+        /// open, and still there after closing it.
+        #[test]
+        fn capture_leaves_no_child_behind_when_it_gives_up() {
+            for (name, script) in [
+                ("silent", "echo $$ > \"$1\"; exec sleep 60"),
+                ("closed", "exec >&-; echo $$ > \"$1\"; exec sleep 60"),
+            ] {
+                let file = PidFile::new(name);
+                let started = Instant::now();
+                let result = capture(&mut shell(script, &file.0), u64::MAX, &|| {
+                    pid_in(&file.0).is_some()
+                });
+                assert_eq!(result.map(|_| ()), Err(CaptureError::GaveUp), "{name}");
+                assert_did_not_wait_out_the_child(started);
+                let pid = pid_in(&file.0).expect("the script wrote its process id");
+                assert!(!is_running(&pid), "{name}: the child is still there");
+            }
+        }
+
+        /// A process the child leaves behind can hold the pipe for as long as it lives. The child's
+        /// own answer is whole by then and must not wait for it, even for a caller that never gives
+        /// up.
+        #[test]
+        fn capture_returns_the_answer_of_a_child_whose_pipe_outlives_it() {
+            let started = Instant::now();
+            let captured = capture(
+                &mut shell("sleep 60 & echo $!", Path::new("")),
+                u64::MAX,
+                &|| false,
+            )
+            .expect("the shell runs");
+            let took = started.elapsed();
+            let left_behind = String::from_utf8(captured.stdout.clone()).unwrap();
+            let left_behind = left_behind.trim();
+            assert!(is_running(left_behind), "the fixture holds the pipe");
+            let _ = Command::new("/bin/kill").arg(left_behind).status();
+            assert!(captured.success(), "{captured:?}");
+            // The fixture holds the pipe for 60s, against a grace of one second.
+            assert!(took < Duration::from_secs(20), "{took:?}");
+        }
     }
 }

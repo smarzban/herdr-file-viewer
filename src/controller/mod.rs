@@ -243,9 +243,22 @@ pub trait GitService: Send + Sync {
     /// `baseline`. Empty `rel_dir` means the whole tree root. Used by git-status mode (`d`)
     /// when a directory is selected.
     fn diff_directory(&self, rel_dir: &Path, baseline: Baseline) -> String;
-    /// [`diff_directory`](Self::diff_directory), giving up with `None` once `superseded` says the
-    /// answer is no longer wanted. The live service overrides it: a folder of new files takes one
-    /// git call each, and the render worker cannot start the next preview until this returns.
+    /// [`diff`](Self::diff), giving up with `None` once `superseded` says the answer is no longer
+    /// wanted. The render worker asks this way, because it cannot start the next preview until the
+    /// answer is in: a git that hangs would keep every later preview from showing. The live service
+    /// overrides it.
+    fn diff_unless(
+        &self,
+        rel_path: &Path,
+        baseline: Baseline,
+        full_context: bool,
+        superseded: &dyn Fn() -> bool,
+    ) -> Option<String> {
+        let _ = superseded;
+        Some(self.diff(rel_path, baseline, full_context))
+    }
+    /// [`diff_directory`](Self::diff_directory) on the same terms. A folder of new files takes one
+    /// git call each, so a large one runs for seconds. The live service overrides it.
     fn diff_directory_unless(
         &self,
         rel_dir: &Path,
@@ -1327,26 +1340,31 @@ impl Controller {
                 // result arrives. A panic outside the guard kills the worker before that send, so
                 // the pane stays on the `Rendering…` placeholder for the session.
                 //
-                // Only a directory diff is abandoned part-way, because only it can run for seconds.
-                // Every other superseded job finishes, and `poll` drops its result by seq.
+                // Only git is abandoned part-way. A superseded job that has its diff goes on through
+                // the renderer, which has a time limit of its own, and `poll` drops its result by
+                // seq.
                 let superseded = || latest.load(Ordering::Acquire) > job.seq;
                 let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                    let raw_diff =
-                        if matches!(job.mode, ViewMode::Diff | ViewMode::FullDiff) && job.is_git {
-                            if job.directory_diff {
-                                // Status mode on a directory: pathspec-scoped working-tree/baseline
-                                // diff (rel is empty for the tree root).
-                                let rel = job.rel.as_deref().unwrap_or_else(|| Path::new(""));
-                                Some(git.diff_directory_unless(rel, job.baseline, &superseded)?)
-                            } else {
-                                let full = job.mode == ViewMode::FullDiff;
-                                job.rel
-                                    .as_deref()
-                                    .map(|rel| git.diff(rel, job.baseline, full))
-                            }
+                    let raw_diff = if matches!(job.mode, ViewMode::Diff | ViewMode::FullDiff)
+                        && job.is_git
+                    {
+                        if job.directory_diff {
+                            // Status mode on a directory: pathspec-scoped working-tree/baseline
+                            // diff (rel is empty for the tree root).
+                            let rel = job.rel.as_deref().unwrap_or_else(|| Path::new(""));
+                            Some(git.diff_directory_unless(rel, job.baseline, &superseded)?)
                         } else {
-                            None
-                        };
+                            let full = job.mode == ViewMode::FullDiff;
+                            match job.rel.as_deref() {
+                                Some(rel) => {
+                                    Some(git.diff_unless(rel, job.baseline, full, &superseded)?)
+                                }
+                                None => None,
+                            }
+                        }
+                    } else {
+                        None
+                    };
                     Some(content.render_at_width(
                         &job.path,
                         job.mode,
