@@ -5346,4 +5346,50 @@ mod tests {
             "off Windows, Ctrl+Alt+? must not close the help overlay"
         );
     }
+
+    /// Finding the widest line reads the whole file, so it happens once, when the text arrives. This
+    /// document claims a width its text does not have: whatever measured it again would show.
+    #[test]
+    fn nothing_measures_a_preview_again_after_it_arrived() {
+        let mut ctrl = diff_cycle_controller(false);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while ctrl.active_display.document().is_none() {
+            ctrl.poll();
+            assert!(Instant::now() < deadline, "the preview never arrived");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let document = ctrl.active_display.document().unwrap().clone();
+        ctrl.active_display = ActiveDisplay::Document(document.claiming_width(500));
+        ctrl.handle(Intent::PinPreview);
+        let area = ratatui::layout::Rect::new(0, 0, 160, 20);
+        ctrl.set_pane_geometry(crate::presenter::geometry(area, &ctrl.view_state()));
+        let widths = |ctrl: &Controller| {
+            let state = ctrl.view_state();
+            let inner = |rect: Option<ratatui::layout::Rect>| rect.expect("drawn").width;
+            (
+                state.active.max_width,
+                state.pinned.expect("pinned").max_width,
+                inner(ctrl.geom.content_inner),
+                inner(ctrl.geom.pinned_inner),
+            )
+        };
+        let (active, pinned, active_columns, pinned_columns) = widths(&ctrl);
+        assert_eq!((active, pinned), (Some(500), Some(500)));
+
+        ctrl.set_content_viewport(active_columns, 10);
+        ctrl.set_pinned_viewport(Some((pinned_columns, 10)));
+        for (focus, columns) in [
+            (Focus::Content, active_columns),
+            (Focus::Pinned, pinned_columns),
+        ] {
+            ctrl.focus = focus;
+            while ctrl.handle(Intent::Expand).redraw {}
+            let state = ctrl.view_state();
+            let at = match focus {
+                Focus::Content => state.active.hscroll,
+                _ => state.pinned.expect("pinned").hscroll,
+            };
+            assert_eq!(at, 500 - columns, "{focus:?}");
+        }
+    }
 }

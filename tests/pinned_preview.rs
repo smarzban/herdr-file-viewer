@@ -282,6 +282,8 @@ fn assert_pinned_projection_eq(actual: &PreviewProjection, expected: &PreviewPro
     assert_eq!(actual.scroll, expected.scroll, "vertical scroll");
     assert_eq!(actual.hscroll, expected.hscroll, "horizontal scroll");
     assert_eq!(actual.rows, expected.rows, "display-row extent");
+    assert_eq!(actual.max_width, expected.max_width, "widest line");
+    assert_eq!(actual.max_width, Some(actual.content.width()));
     assert_eq!(actual.wrap, expected.wrap, "wrapping presentation");
     assert_eq!(actual.pad_left, expected.pad_left, "presentation inset");
     assert_eq!(actual.origin, expected.origin, "captured origin");
@@ -1463,7 +1465,7 @@ fn pinned_horizontal_scroll_at_a_column_edge_does_not_redraw() {
     assert_eq!(
         ctrl.extent_recomputes(),
         recomputes_r,
-        "warmed pinned horizontal right-edge burst reuses cached width"
+        "a pinned right-edge burst scans no rows"
     );
     assert_eq!(ctrl.tree().walk_counts(), walks_r);
     assert_eq!(pinned_scroll(&ctrl).1, right);

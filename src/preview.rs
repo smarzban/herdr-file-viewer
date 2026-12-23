@@ -224,6 +224,13 @@ impl PreviewDocument {
         &self.content
     }
 
+    /// This document with a wrong width on purpose, to show any place that measures its text again.
+    #[cfg(test)]
+    pub(crate) fn claiming_width(mut self, max_width: usize) -> Self {
+        self.content.max_width = max_width;
+        self
+    }
+
     /// A copy of this document under a different projection presentation, sharing the same
     /// content. The document stays immutable; a presentation change never re-copies the lines.
     pub fn with_presentation(&self, presentation: PreviewPresentation) -> Self {
@@ -563,6 +570,13 @@ mod tests {
         assert_eq!(interaction.vertical_scroll, 12);
         assert_eq!(interaction.search.as_ref().unwrap().query, "needle");
         assert_ne!(copied, interaction);
+    }
+
+    #[test]
+    fn the_width_is_counted_in_columns() {
+        for (text, columns) in [("", 0), ("ab\n漢字\nabc", 4), ("🦀e\u{301}", 3)] {
+            assert_eq!(PreviewText::new(Text::raw(text)).max_width(), columns);
+        }
     }
 
     #[test]
