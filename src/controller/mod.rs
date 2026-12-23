@@ -912,8 +912,8 @@ struct ActiveWrap {
     indexes: [Option<Arc<WrapIndex>>; 2],
 }
 
-/// More rows than any pane has. A file with as many lines needs a scrollbar at every width.
-const TALLER_THAN_ANY_PANE: usize = 1_000;
+/// More lines than almost any pane has rows, which makes a file need a scrollbar at every width.
+const LONG_FILE_LINES: usize = 1_000;
 
 fn scroll_effects(moved: bool) -> Effects {
     if moved {
@@ -2149,13 +2149,14 @@ impl Controller {
         // A hidden pane measures 0. It keeps its last size, so hiding it renders nothing and showing
         // it again renders nothing either unless it comes back at another width.
         let shown = pane.width > 0;
+        let changed = shown && pane != self.content_pane;
         let resized = shown && pane.width != self.content_pane.width;
         if shown {
             self.content_pane = pane;
         }
-        // The frame decided on a scrollbar by the rows at the width the pane had before. Paint again
-        // when the width it has now calls for the other one.
-        need_redraw |= resized && self.text_width() != width;
+        // The frame decided on a scrollbar by the rows counted for the pane as it was before. Paint
+        // again when the pane as it is now calls for the other one.
+        need_redraw |= changed && self.text_width() != width;
         if width != self.active_interaction.viewport_width
             || height != self.active_interaction.viewport_height
         {
@@ -2948,8 +2949,8 @@ impl Controller {
     /// decide on itself.
     fn rows_without_scrollbar(&self, wrap: bool) -> usize {
         let lines = self.active_display.text().text().lines.len();
-        if !wrap || lines > TALLER_THAN_ANY_PANE {
-            return lines;
+        if !wrap || lines > LONG_FILE_LINES.max(self.content_pane.rows.into()) {
+            return lines; // enough to tell, without wrapping all of them once more
         }
         self.wrapped_rows_at(self.full_text_width()).total()
     }
