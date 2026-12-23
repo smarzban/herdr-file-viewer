@@ -408,6 +408,9 @@ mod tests {
             } else {
                 assert!(status.unwrap().is_some_and(|status| !status.success()));
             }
+            // Asked of the system first: `try_wait` would reap a child that was left behind.
+            #[cfg(unix)]
+            assert!(!with_a_shell::is_running(&child.id().to_string()));
             assert!(child.try_wait().unwrap().is_some(), "the child is reaped");
         }
     }
@@ -429,7 +432,7 @@ mod tests {
             pid.ends_with('\n').then(|| pid.trim().to_string())
         }
 
-        fn is_running(pid: &str) -> bool {
+        pub(super) fn is_running(pid: &str) -> bool {
             Command::new("/bin/kill")
                 .args(["-0", pid])
                 .stderr(Stdio::null())
