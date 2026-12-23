@@ -1656,9 +1656,8 @@ fn ambient_drag_over_rendering_placeholder_copies_nothing() {
 
 // ── wrapped views: mouse selection is char-granular through the break-position map ──────────
 // Under wrap (prose by default, or the `w` override) a source line spans several display rows.
-// `char_at_content_col` maps a click through `text_layout::WrapIndex` — the SAME greedy
-// word-packing simulation the wrapped scroll math counts rows with (`wrapped_rows` is defined
-// from it, so they can never drift) — so the caret lands on the character actually under the
+// `char_at_content_col` maps a click through `text_layout::WrapIndex` — the SAME rows the wrapped
+// scroll math counts, so they can never drift — so the caret lands on the character under the
 // cursor, and a drag copies exactly the swept span. WrapBody at width 80: source line 1
 // ("a"×170, one word) char-breaks at [0, 80, 160] (display rows 0-2); line 2 ("b"×90) at
 // [0, 80] (rows 3-4). Screen row = display row + 1 (content top y=1), ambient column = 41 + col.
