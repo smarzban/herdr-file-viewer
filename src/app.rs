@@ -1306,8 +1306,8 @@ mod tests {
         settle(&mut terminal, &mut controller);
         assert_eq!(
             controller.render_seq() - renders,
-            2,
-            "for the pane and beside its scrollbar, which came back but is no resize"
+            1,
+            "its scrollbar came back, but that is no resize"
         );
 
         // The pin starts with the size of the pane it was made in.
