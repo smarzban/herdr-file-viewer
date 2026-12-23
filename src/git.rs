@@ -489,13 +489,10 @@ fn configured_filter_overrides_within(
         let _ = sender.send(read);
     });
     // Read first, then wait: end of output means the child is exiting, so the wait is short. On
-    // overrun, or a reader that died, the child is killed and reaped. Do not parse a partial listing.
-    let Ok(read) = receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) else {
-        let _ = crate::proc::terminate_and_reap(&mut child);
-        return None;
-    };
+    // overrun the wait kills and reaps the child. Do not parse a partial listing.
+    let read = receiver.recv_timeout(deadline.saturating_duration_since(Instant::now()));
     let status = crate::proc::wait_until(&mut child, deadline)?;
-    let stdout = read?;
+    let stdout = read.ok()??;
     if stdout.len() as u64 >= MAX_FILTER_INVENTORY_BYTES {
         return None;
     }
