@@ -1349,10 +1349,33 @@ mod tests {
                 .collect();
             assert_eq!(shown, "ab", "{hostile:?}");
         }
-        // Real styling, colon-separated parameters included, still applies.
-        for styled in ["\x1b[1;31mred\x1b[0m", "\x1b[38:5:9mred\x1b[m"] {
-            let text = to_text(styled);
-            assert_eq!(text.lines[0].spans[0].content, "red", "{styled:?}");
+        let red = to_text("\x1b[1;31mred\x1b[0m").lines[0].spans[0].clone();
+        assert_eq!(red.content, "red");
+        assert_eq!(red.style.fg, Some(ratatui::style::Color::Red));
+        assert!(
+            red.style
+                .add_modifier
+                .contains(ratatui::style::Modifier::BOLD)
+        );
+    }
+
+    /// The filter's own output, since the parser behind it would hide a sequence let through or a
+    /// separator refused: digits, `;` and `:` make a style sequence, nothing else does.
+    #[test]
+    fn the_filter_keeps_a_style_sequence_whole_or_drops_it() {
+        let filter = |raw: &str| neutralize_terminal_control(raw, ControlMode::Styled);
+        for kept in ["\x1b[m", "\x1b[0m", "\x1b[1;38;5;9m", "\x1b[38:2::1:2:3m"] {
+            assert_eq!(filter(&format!("a{kept}b")), format!("a{kept}b"));
+        }
+        for dropped in [
+            "\x1b[>4;2m",
+            "\x1b[?25m",
+            "\x1b[3\x071m",
+            "\x1b[1 m",
+            "\x1b[1",
+        ] {
+            let out = filter(&format!("a{dropped}"));
+            assert_eq!(out, "a", "{dropped:?}");
         }
     }
 }

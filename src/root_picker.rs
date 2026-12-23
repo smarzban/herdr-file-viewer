@@ -885,6 +885,26 @@ mod tests {
     }
 
     #[test]
+    fn the_prompt_shows_the_input_with_the_cursor_behind_it() {
+        let fs = FakeFs::new();
+        let mut p = RootPicker::new();
+        typed(&mut p, &fs, "Workspace/patch");
+        for (width, shown) in [(40, "> ~/Workspace/patch"), (12, "> e/patch")] {
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 6)).unwrap();
+            terminal
+                .draw(|f| draw(f, &p, Placement::Tab))
+                .expect("the popup draws");
+            let row = terminal.backend().to_string();
+            let row = row.lines().nth(1).expect("the prompt row").to_string();
+            assert!(row.contains(shown), "width {width}: {row}");
+            let cursor = terminal.get_cursor_position().unwrap();
+            // Behind the left border and the text shown.
+            assert_eq!((cursor.x, cursor.y), (1 + shown.len() as u16, 1), "{width}");
+        }
+    }
+
+    #[test]
     fn esc_and_ctrl_c_cancel() {
         let fs = FakeFs::new();
         assert_eq!(
