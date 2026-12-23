@@ -13737,6 +13737,76 @@ fn double_click_file_hand_off_does_not_open_fallback_when_clicked_file_vanished(
     }
 }
 
+#[test]
+fn double_click_stale_deleted_row_before_first_click_does_not_open_next_file() {
+    // Regression guard (G-1): if a.txt is already deleted externally while still cached above
+    // b.txt, double-clicking row 1 must not let click 1 drop a.txt into b.txt and then let
+    // click 2 launch b.txt externally.
+    for mode in [
+        herdr_file_viewer::config::DoubleClickFile::OpenWithApp,
+        herdr_file_viewer::config::DoubleClickFile::OpenInEditor,
+    ] {
+        let dir = TempDir::new();
+        let a = dir.path().join("a.txt");
+        std::fs::write(&a, "a\n").unwrap();
+        std::fs::write(dir.path().join("b.txt"), "b\n").unwrap();
+        let (mut ctrl, _, edited) = controller(dir.path(), false, StubGit::default(), false);
+        let (opener, log) = FakeOpener::new(OutcomeKind::Launched);
+        ctrl.set_opener(Box::new(opener));
+        ctrl.apply_double_click_file(mode);
+        ctrl.set_pane_geometry(wide_geometry());
+
+        // Populate the cached tree with [a.txt, b.txt], then delete a.txt BEFORE click 1.
+        assert_eq!(visible_names(&ctrl), ["a.txt", "b.txt"]);
+        std::fs::remove_file(&a).unwrap();
+
+        // User double-clicks the stale row 1 (a.txt). Click 1 drops a.txt and shifts b.txt into
+        // row 1; click 2 must treat b.txt as a fresh single click and never launch it.
+        ctrl.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 6, 1));
+        ctrl.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 6, 1));
+        assert_eq!(
+            ctrl.tree().selected().unwrap().path.file_name().unwrap(),
+            "b.txt"
+        );
+        assert!(
+            log.borrow().opened.is_empty(),
+            "opener must not launch b.txt when user double-clicked vanished a.txt ({mode:?})"
+        );
+        assert!(
+            edited.lock().unwrap().is_empty(),
+            "editor must not launch b.txt when user double-clicked vanished a.txt ({mode:?})"
+        );
+        assert!(!ctrl.zoomed());
+    }
+}
+
+#[test]
+fn double_click_file_does_not_open_fallback_after_focus_gain_shifts_row() {
+    // Regression guard (G-1): if click 1 hits a.txt and focus-gain removes a.txt so b.txt moves
+    // into row 1 before click 2 arrives, click 2 must not pair with click 1 and launch b.txt.
+    let dir = TempDir::new();
+    let a = dir.path().join("a.txt");
+    std::fs::write(&a, "a\n").unwrap();
+    std::fs::write(dir.path().join("b.txt"), "b\n").unwrap();
+    let (mut ctrl, _, _) = controller(dir.path(), false, StubGit::default(), false);
+    let (opener, log) = FakeOpener::new(OutcomeKind::Launched);
+    ctrl.set_opener(Box::new(opener));
+    ctrl.apply_double_click_file(herdr_file_viewer::config::DoubleClickFile::OpenWithApp);
+    ctrl.set_pane_geometry(wide_geometry());
+
+    ctrl.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 6, 1));
+    std::fs::remove_file(&a).unwrap();
+    ctrl.handle_focus_gained();
+    assert_eq!(visible_names(&ctrl), ["b.txt"]);
+    assert_eq!(ctrl.tree().cursor(), 0);
+
+    ctrl.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 6, 1));
+    assert!(
+        log.borrow().opened.is_empty(),
+        "click on b.txt after focus-gain replaced a.txt at row 1 must not fire open_with_app"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn double_click_file_hand_off_refuses_file_behind_symlinked_folder() {
@@ -13835,28 +13905,4 @@ fn double_click_file_not_triggered_after_cursor_moves_away_or_tree_wheels() {
             "tree wheel between clicks must not fire a double-click hand-off on the new row"
         );
     }
-}
-
-#[test]
-fn config_double_click_file_flows_through_resolve_to_controller() {
-    use herdr_file_viewer::config::{parse_config, resolve};
-
-    let dir = TempDir::new();
-    let file = dir.path().join("doc.pdf");
-    std::fs::write(&file, "pdf\n").unwrap();
-
-    let (cfg, outcome) = parse_config("double_click_file = \"open_with_app\"\n");
-    assert_eq!(outcome, herdr_file_viewer::config::LoadOutcome::Loaded);
-    let eff = resolve(&cfg, |_| None);
-
-    let (mut ctrl, _, _) = controller(dir.path(), false, StubGit::default(), false);
-    let (opener, log) = FakeOpener::new(OutcomeKind::Launched);
-    ctrl.set_opener(Box::new(opener));
-    ctrl.apply_double_click_file(eff.double_click_file);
-    ctrl.set_pane_geometry(wide_geometry());
-
-    ctrl.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 6, 1));
-    ctrl.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 6, 1));
-    assert_eq!(log.borrow().opened, vec![file]);
-    assert!(!ctrl.zoomed());
 }

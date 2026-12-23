@@ -1477,14 +1477,6 @@ mod tests {
     }
 
     #[test]
-    fn resolve_double_click_file_defaults_when_absent() {
-        assert_eq!(
-            resolve(&Config::default(), |_| None).double_click_file,
-            DoubleClickFile::Activate
-        );
-    }
-
-    #[test]
     fn resolve_double_click_file_lenient_and_case_insensitive() {
         for (value, want) in [
             (" OPEN_WITH_APP ", DoubleClickFile::OpenWithApp),

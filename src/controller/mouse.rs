@@ -268,25 +268,36 @@ impl Controller {
         let now = Instant::now();
         match region {
             MouseRegion::TreeRow(idx) => {
-                if idx >= self.tree.visible_nodes().len() {
+                let Some(clicked) = self
+                    .tree
+                    .visible_nodes()
+                    .get(idx)
+                    .map(|n| (n.path.clone(), n.kind))
+                else {
                     self.last_click = None; // empty area below the nodes — inert, and breaks any
+                    self.last_tree_click = None;
                     return Effects::noop(); // pending double-click sequence
-                }
+                };
                 // Double-click: same tree origin + same screen row within the window while the
-                // cursor is still on that row (moving away via keyboard/wheel breaks the pair).
-                // Origin is required so a content-title click cannot pair with a tree click that
-                // happens to share a row (geometry is not the safety net). Column is ignored
-                // within the tree origin for touchpad jitter — see [`is_double_click`].
+                // cursor is still on that row AND the row still names the same `(path, kind)` that
+                // click 1 landed on (moving away via keyboard/wheel, or a vanished/refreshed row
+                // shifting another entry into the same index, breaks the pair). Origin is required
+                // so a content-title click cannot pair with a tree click that happens to share a
+                // row (geometry is not the safety net). Column is ignored within the tree origin
+                // for touchpad jitter — see [`is_double_click`].
                 let double = self.tree.cursor() == idx
+                    && self.last_tree_click.as_ref() == Some(&clicked)
                     && is_double_click(self.last_click, (col, row), now, ClickOrigin::Tree);
-                self.last_click = if double {
+                if double {
                     // Consume the pair so a rapid third click cannot immediately fire the action a
                     // second time (matters especially for external hand-offs, where the tree stays
                     // visible under the pointer; mirrors `ContentTitle` below).
-                    None
+                    self.last_click = None;
+                    self.last_tree_click = None;
                 } else {
-                    Some((col, row, now, ClickOrigin::Tree))
-                };
+                    self.last_click = Some((col, row, now, ClickOrigin::Tree));
+                    self.last_tree_click = Some(clicked.clone());
+                }
                 let had_notice = self.action_notice.take().is_some();
                 self.focus = Focus::Tree;
                 self.tree.set_cursor(idx);
@@ -323,6 +334,14 @@ impl Controller {
                     };
                 }
                 self.dispatch_render(); // selection changed → re-render the content pane
+                if self.tree.selected().map(|n| (n.path, n.kind)) != Some(clicked) {
+                    // `dispatch_render` dropped a vanished or symlink-escaped row and moved the
+                    // selection to another entry (which may now occupy the same screen row): clear
+                    // the pending pair so click 2 of a double-click on the vanished row cannot
+                    // launch the fallback entry instead.
+                    self.last_click = None;
+                    self.last_tree_click = None;
+                }
                 Effects::redraw()
             }
             MouseRegion::ContentTitle => {

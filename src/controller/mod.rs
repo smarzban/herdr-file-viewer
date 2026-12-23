@@ -1025,6 +1025,10 @@ pub struct Controller {
     /// `origin` is a [`ClickOrigin`] so tree / title / finder pairs cannot cross-match on the same
     /// screen row (same-row matching is intentional within one origin for touchpad column jitter).
     last_click: Option<(u16, u16, Instant, ClickOrigin)>,
+    /// The `(path, kind)` of the tree row hit by click 1 of a pending tree double-click, so click
+    /// 2 only pairs when the row still names that exact entry (a vanished row shifting the next
+    /// file into the same index cannot accidentally open or activate the fallback row).
+    last_tree_click: Option<(PathBuf, NodeKind)>,
     /// What the held left button is dragging (divider resize or a scrollbar), so the release is
     /// treated as the end of the drag, not a click. `None` ⇒ no drag in progress.
     drag: Option<Drag>,
@@ -1241,6 +1245,7 @@ impl Controller {
             head_oid,
             geom: PaneGeometry::default(),
             last_click: None,
+            last_tree_click: None,
             drag: None,
             notice_snapshot: NoticeSnapshot::default(),
             settings_display: None,
@@ -1518,6 +1523,7 @@ impl Controller {
         // future re-root trigger.
         self.modal = Modal::None;
         self.last_click = None;
+        self.last_tree_click = None;
         self.bump_project_search(); // cancel a scan of the old root
 
         // PREFERENCES ARE CARRIED (AC-12) — deliberately NOT reset: show_ignored, hide_hidden,

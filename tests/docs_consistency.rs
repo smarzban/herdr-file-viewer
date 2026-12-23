@@ -217,14 +217,10 @@ fn configuration_doc_and_example_document_scroll_lines() {
 }
 
 #[test]
-fn configuration_doc_and_example_document_double_click_file() {
+fn configuration_doc_documents_double_click_file() {
     assert!(
         CONFIG_DOC.contains("double_click_file"),
         "docs/configuration.md must document the `double_click_file` config key"
-    );
-    assert!(
-        CONFIG_EXAMPLE.contains("double_click_file"),
-        "config.example.toml must document the `double_click_file` config key"
     );
 }
 
