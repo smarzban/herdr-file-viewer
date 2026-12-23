@@ -5424,4 +5424,28 @@ mod tests {
             "off Windows, Ctrl+Alt+? must not close the help overlay"
         );
     }
+
+    /// The states the loop test in `app` does not reach: a switched worktree's status, the file
+    /// finder's index, and a render worker that takes no more jobs.
+    #[test]
+    fn a_pending_status_or_index_is_awaited_and_a_refused_reflow_is_not() {
+        let mut ctrl = wiring_controller();
+        assert!(!ctrl.awaiting_worker(), "an empty tree owes nothing");
+
+        let (tx, rx) = mpsc::channel();
+        ctrl.status_rx = Some(rx);
+        assert!(ctrl.awaiting_worker(), "the status is on its way");
+        drop(tx); // its worker ended without an answer
+        ctrl.poll();
+        assert!(!ctrl.awaiting_worker(), "nothing will come any more");
+
+        ctrl.handle(Intent::OpenFinder);
+        assert!(ctrl.awaiting_worker(), "the index is being built");
+        ctrl.handle_finder_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!ctrl.awaiting_worker(), "the finder is closed");
+
+        ctrl.job_tx = mpsc::channel().0;
+        ctrl.dispatch_reflow(ctrl.root.join("doc.md"), ViewMode::RenderedMarkdown);
+        assert!(!ctrl.awaiting_worker(), "no worker took the job");
+    }
 }

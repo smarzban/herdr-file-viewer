@@ -1836,6 +1836,10 @@ mod tests {
             }
         };
 
+        assert_eq!((BUSY_TICK.as_millis(), TICK.as_millis()), (10, 50));
+        // The first draw sets the pane width. Were it to come after the moves below, it would start
+        // a reflow, and that would hide a render that is not waited for.
+        assert_eq!(tick(&mut controller), TICK, "a folder is selected");
         controller.handle(Intent::NavDown); // crash.rs
         controller.handle(Intent::NavDown); // doc.md
         assert_eq!(tick(&mut controller), BUSY_TICK, "a render is due");
