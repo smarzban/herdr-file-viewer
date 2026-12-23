@@ -243,6 +243,18 @@ pub trait GitService: Send + Sync {
     /// `baseline`. Empty `rel_dir` means the whole tree root. Used by git-status mode (`d`)
     /// when a directory is selected.
     fn diff_directory(&self, rel_dir: &Path, baseline: Baseline) -> String;
+    /// [`diff_directory`](Self::diff_directory), giving up with `None` once `superseded` says the
+    /// answer is no longer wanted. The live service overrides it: a folder of new files takes one
+    /// git call each, and the render worker cannot start the next preview until this returns.
+    fn diff_directory_unless(
+        &self,
+        rel_dir: &Path,
+        baseline: Baseline,
+        superseded: &dyn Fn() -> bool,
+    ) -> Option<String> {
+        let _ = superseded;
+        Some(self.diff_directory(rel_dir, baseline))
+    }
 }
 
 /// Which command the Diff/FullDiff views delegate to. Cycled by `D`:
@@ -992,6 +1004,9 @@ pub struct Controller {
     job_tx: mpsc::Sender<RenderJob>,
     result_rx: mpsc::Receiver<RenderCompletion>,
     latest_seq: u64,
+    /// `latest_seq` as the render worker sees it, so a directory diff nobody is waiting for any more
+    /// stops instead of holding up the next preview.
+    render_latest: Arc<AtomicU64>,
     /// Dedicated project-content search worker. Its sequence is bumped synchronously on every query
     /// edit, open, close, and re-root, so [`poll`](Self::poll) can discard results for a superseded
     /// query or closed modal. `project_search_latest` mirrors the sequence for the worker, whose
@@ -1178,7 +1193,9 @@ impl Controller {
         // controller talks to it over a job channel and reads finished renders off a result
         // channel (AC-23). The worker exits when the job sender (held by the controller) is
         // dropped — which is also how a re-root retires the old worker.
-        let (job_tx, result_rx) = Self::spawn_worker(Arc::clone(&git), content);
+        let render_latest = Arc::new(AtomicU64::new(0));
+        let (job_tx, result_rx) =
+            Self::spawn_worker(Arc::clone(&git), content, Arc::clone(&render_latest));
         let project_search_latest = Arc::new(AtomicU64::new(0));
         let (project_search_tx, project_search_rx) = Self::spawn_project_search_worker(
             Arc::new(crate::repo_search::search_with),
@@ -1235,6 +1252,7 @@ impl Controller {
             job_tx,
             result_rx,
             latest_seq: 0,
+            render_latest,
             project_search_tx,
             project_search_rx,
             project_search_seq: 0,
@@ -1288,6 +1306,7 @@ impl Controller {
     fn spawn_worker(
         git: Arc<dyn GitService>,
         content: Box<dyn ContentProvider>,
+        latest: Arc<AtomicU64>,
     ) -> (mpsc::Sender<RenderJob>, mpsc::Receiver<RenderCompletion>) {
         let (job_tx, job_rx) = mpsc::channel::<RenderJob>();
         let (result_tx, result_rx) = mpsc::channel::<RenderCompletion>();
@@ -1307,6 +1326,10 @@ impl Controller {
                 // during load is `previous_title`, and `poll` replaces `active_display` when a
                 // result arrives. A panic outside the guard kills the worker before that send, so
                 // the pane stays on the `Rendering…` placeholder for the session.
+                //
+                // Only a directory diff is abandoned part-way, because only it can run for seconds.
+                // Every other superseded job finishes, and `poll` drops its result by seq.
+                let superseded = || latest.load(Ordering::Acquire) > job.seq;
                 let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
                     let raw_diff =
                         if matches!(job.mode, ViewMode::Diff | ViewMode::FullDiff) && job.is_git {
@@ -1314,7 +1337,7 @@ impl Controller {
                                 // Status mode on a directory: pathspec-scoped working-tree/baseline
                                 // diff (rel is empty for the tree root).
                                 let rel = job.rel.as_deref().unwrap_or_else(|| Path::new(""));
-                                Some(git.diff_directory(rel, job.baseline))
+                                Some(git.diff_directory_unless(rel, job.baseline, &superseded)?)
                             } else {
                                 let full = job.mode == ViewMode::FullDiff;
                                 job.rel
@@ -1324,20 +1347,27 @@ impl Controller {
                         } else {
                             None
                         };
-                    content.render_at_width(
+                    Some(content.render_at_width(
                         &job.path,
                         job.mode,
                         raw_diff.as_deref(),
                         job.wrap_width,
                         job.pane_width,
                         job.diff_render_mode,
-                    )
+                    ))
                 }))
-                .unwrap_or_else(|_| RenderResult {
-                    content: Text::raw("[content unavailable: renderer error]"),
-                    notices: vec!["the renderer failed unexpectedly; showing a placeholder".into()],
-                    source: None,
+                .unwrap_or_else(|_| {
+                    Some(RenderResult {
+                        content: Text::raw("[content unavailable: renderer error]"),
+                        notices: vec![
+                            "the renderer failed unexpectedly; showing a placeholder".into(),
+                        ],
+                        source: None,
+                    })
                 });
+                let Some(result) = result else {
+                    continue; // superseded: the controller has already moved on
+                };
                 if result_tx.send(RenderCompletion { job, result }).is_err() {
                     break; // controller gone
                 }
@@ -1469,7 +1499,8 @@ impl Controller {
         // `job_tx` drops the old sender, so the old worker (holding the old git Arc + content)
         // exits; the new worker owns the new providers.
         let RootProviders { git, content } = (self.providers)(&resolved);
-        let (job_tx, result_rx) = Self::spawn_worker(Arc::clone(&git), content);
+        let (job_tx, result_rx) =
+            Self::spawn_worker(Arc::clone(&git), content, Arc::clone(&self.render_latest));
         self.git = git;
         self.job_tx = job_tx;
         self.result_rx = result_rx;
@@ -3940,6 +3971,15 @@ impl Controller {
         }
     }
 
+    /// Take the next render's sequence number, telling the worker that any earlier job is no longer
+    /// wanted. The number is published before the job is sent, so the worker can never see a newer
+    /// one without a newer dispatch behind it.
+    fn next_render_seq(&mut self) -> u64 {
+        self.latest_seq += 1;
+        self.render_latest.store(self.latest_seq, Ordering::Release);
+        self.latest_seq
+    }
+
     /// Re-render `path` at `mode` **without** the view-state reset [`dispatch_render`] performs
     /// — shared core for [`rerender_after_wrap_toggle`](Self::rerender_after_wrap_toggle) and
     /// [`rerender_after_resize`](Self::rerender_after_resize), neither of which is a selection
@@ -3958,8 +3998,7 @@ impl Controller {
         if self.tree.drop_vanished_selection() {
             return self.dispatch_render();
         }
-        self.latest_seq += 1;
-        let seq = self.latest_seq;
+        let seq = self.next_render_seq();
         self.reflow_seq = Some(seq);
         self.stamp_preview(&path, mode);
         let rel = self.rel(&path);
@@ -3999,8 +4038,7 @@ impl Controller {
     /// the pane synchronously (no job). Every call bumps `latest_seq`, so any still-in-flight
     /// render for the previous selection is superseded and dropped by [`poll`].
     fn dispatch_render(&mut self) {
-        self.latest_seq += 1;
-        let seq = self.latest_seq;
+        let seq = self.next_render_seq();
         // A fresh render means new content — start it at the top-left, never inheriting the
         // previous file's scroll offsets.
         self.active_interaction.vertical_scroll = 0;

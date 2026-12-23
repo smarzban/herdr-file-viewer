@@ -1460,6 +1460,97 @@ fn status_mode_forces_working_tree_file_diff() {
     }
 }
 
+/// A Git stub whose directory diff goes on until it is told nobody wants it, the way a folder of
+/// thousands of new files does.
+struct EndlessDirectoryDiff {
+    started_tx: mpsc::Sender<()>,
+}
+impl GitService for EndlessDirectoryDiff {
+    fn status(&self) -> BTreeMap<PathBuf, Status> {
+        BTreeMap::from([
+            (PathBuf::from("src/a.rs"), Status::Modified),
+            (PathBuf::from("src/b.rs"), Status::Modified),
+        ])
+    }
+    fn changed_set(&self, _: Baseline) -> BTreeMap<PathBuf, Status> {
+        self.status()
+    }
+    fn diff(&self, rel: &Path, _: Baseline, _full: bool) -> String {
+        format!("FILEDIFF:{}", rel.display())
+    }
+    fn diff_directory(&self, _: &Path, _: Baseline) -> String {
+        unreachable!("the worker asks for a diff it can abandon")
+    }
+    fn diff_directory_unless(
+        &self,
+        _: &Path,
+        _: Baseline,
+        superseded: &dyn Fn() -> bool,
+    ) -> Option<String> {
+        self.started_tx.send(()).expect("test observes the start");
+        // Only bounds a failure: the test ends this by moving the selection.
+        let give_up = Instant::now() + Duration::from_secs(20);
+        while !superseded() {
+            if Instant::now() > give_up {
+                return Some("DIRDIFF: never told to stop".into());
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        None
+    }
+}
+
+/// Moving off a folder in the `d` view must stop its diff, not wait behind it: there is one render
+/// worker, so the next file could not show until the whole folder had been read.
+#[test]
+fn leaving_a_folder_abandons_its_diff_and_shows_the_next_file() {
+    let dir = TempDir::new();
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    std::fs::write(dir.path().join("src/a.rs"), "a\n").unwrap();
+    std::fs::write(dir.path().join("src/b.rs"), "b\n").unwrap();
+    let (started_tx, started_rx) = mpsc::channel();
+    let components = Components {
+        providers: Box::new(move |_resolved| RootProviders {
+            git: Arc::new(EndlessDirectoryDiff {
+                started_tx: started_tx.clone(),
+            }),
+            content: Box::new(EchoDiffContent),
+        }),
+        editor: Box::new(NoEditor),
+        clipboard: Box::new(common::RecordingClipboard::default()),
+        renderers: None,
+    };
+    let mut ctrl = Controller::new(
+        common::resolved(dir.path().to_path_buf(), true),
+        Baseline::Head,
+        components,
+    );
+    let select = |ctrl: &mut Controller, name: &str, step: Intent| {
+        for _ in 0..4 {
+            if ctrl.tree().selected().unwrap().path.ends_with(name) {
+                return;
+            }
+            ctrl.handle(step);
+        }
+        panic!("{name} is not in the tree");
+    };
+    ctrl.handle(Intent::ToggleStatusMode);
+    select(&mut ctrl, "src", Intent::NavUp);
+    started_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the folder's diff is running");
+
+    // Twice in a row, so stopping one diff leaves the worker able to stop the next.
+    for file in ["a.rs", "b.rs"] {
+        select(&mut ctrl, file, Intent::NavDown);
+        await_contains(&mut ctrl, &format!("diff=FILEDIFF:src/{file}"));
+        select(&mut ctrl, "src", Intent::NavUp);
+        started_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the folder's diff runs again when it is selected again");
+    }
+}
+
 /// A recording log of `(path, baseline)` for each `GitService::diff` call (a `StatusModeGit`
 /// recorder), shared between the stub and the test.
 type DiffLog = Arc<Mutex<Vec<(PathBuf, Baseline)>>>;

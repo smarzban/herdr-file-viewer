@@ -630,6 +630,20 @@ impl GitService for LiveGit {
             self.base_hint.as_deref(),
         )
     }
+    fn diff_directory_unless(
+        &self,
+        rel_dir: &Path,
+        baseline: Baseline,
+        superseded: &dyn Fn() -> bool,
+    ) -> Option<String> {
+        git::diff_directory_unless(
+            &self.repo_root,
+            rel_dir,
+            baseline,
+            self.base_hint.as_deref(),
+            superseded,
+        )
+    }
 }
 
 /// Whether a configured renderer command invokes Delta directly. Custom tools and shell

@@ -2,11 +2,13 @@
 //!
 //! [`wait_until`] waits for a child through an absolute deadline; [`terminate_and_reap`]
 //! kills and reaps on overrun. Used by the content renderer (`render.rs`) and the update
-//! gateway (`update/gateway.rs`) so the timeout-kill semantics are defined once.
+//! gateway (`update/gateway.rs`) so the timeout-kill semantics are defined once. [`capture`]
+//! collects a child's output while staying ready to give up on it, for git (`git.rs`).
 
+use std::io::Read;
 use std::path::PathBuf;
-use std::process::{Child, Command};
-use std::sync::OnceLock;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::{OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 /// The directory the viewer was launched from — herdr starts the pane in the plugin root —
@@ -50,7 +52,7 @@ const EAGER_POLLING: Duration = Duration::from_millis(50);
 /// deliberate — see [`terminate_and_reap`] — and must not be "fixed" by bounding the reap, which
 /// reintroduces zombie leaks under load. A normally exited child returns its full exit status; an
 /// overrun returns `None` after the kill and reap.
-pub fn wait_until(child: &mut Child, deadline: Instant) -> Option<std::process::ExitStatus> {
+pub fn wait_until(child: &mut Child, deadline: Instant) -> Option<ExitStatus> {
     let started = Instant::now();
     loop {
         match child.try_wait() {
@@ -70,12 +72,111 @@ pub fn wait_until(child: &mut Child, deadline: Instant) -> Option<std::process::
 /// OS stalls (e.g. uninterruptible sleep), where nothing shorter of leaking the child would help.
 /// Accepting that brief overrun is what guarantees no zombie or leaked pipe survives a caller's
 /// deadline — a deadline-bounded reap returns early under load and leaks the killed child instead.
-pub fn terminate_and_reap(child: &mut Child) -> Option<std::process::ExitStatus> {
+pub fn terminate_and_reap(child: &mut Child) -> Option<ExitStatus> {
     if let Ok(Some(status)) = child.try_wait() {
         return Some(status);
     }
     let _ = child.kill();
     child.wait().ok()
+}
+
+/// What [`capture`] collected from a child that ran to its end.
+#[derive(Debug)]
+pub struct Captured {
+    pub stdout: Vec<u8>,
+    /// How the child exited, when the OS says. Not the child's own answer if the output reached the
+    /// cap, because the child is killed there.
+    pub status: Option<ExitStatus>,
+}
+
+impl Captured {
+    pub fn success(&self) -> bool {
+        self.status.is_some_and(|status| status.success())
+    }
+}
+
+/// Why [`capture`] has no output to return.
+#[derive(Debug, PartialEq, Eq)]
+pub enum CaptureError {
+    /// The child could not be started.
+    NotStarted,
+    /// `give_up` said to stop. The child is killed and reaped.
+    GaveUp,
+}
+
+/// How long a child may stay after closing its stdout before [`capture`] kills it. All it had to say
+/// has been said, so what is lost is its exit status, and callers read a killed child as a failure.
+const EXIT_GRACE: Duration = Duration::from_secs(5);
+
+/// Run `cmd` and collect up to `cap` bytes of its stdout, asking `give_up` every
+/// [`POLL_INTERVAL`] whether the answer is still wanted, until the child has exited.
+///
+/// The output is read on its own thread, because a read blocks for as long as the child is silent.
+/// That thread is never joined: a process the child left behind can hold the pipe open, and the
+/// caller must not wait for it.
+pub fn capture(
+    cmd: &mut Command,
+    cap: u64,
+    give_up: &dyn Fn() -> bool,
+) -> Result<Captured, CaptureError> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| CaptureError::NotStarted)?;
+    let (sender, receiver) = mpsc::channel();
+    if let Some(stdout) = child.stdout.take() {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stdout.take(cap).read_to_end(&mut buf);
+            let _ = sender.send(buf);
+        });
+    }
+    let stdout = loop {
+        match receiver.recv_timeout(POLL_INTERVAL) {
+            Ok(stdout) => break stdout,
+            Err(mpsc::RecvTimeoutError::Timeout) if give_up() => {
+                let _ = terminate_and_reap(&mut child);
+                return Err(CaptureError::GaveUp);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break Vec::new(),
+        }
+    };
+    if stdout.len() as u64 >= cap {
+        // Nobody reads the rest, so the child may be blocked writing it.
+        let status = terminate_and_reap(&mut child);
+        return Ok(Captured { stdout, status });
+    }
+    // The end of its output normally means the child is exiting, but it can close stdout and stay.
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                return Ok(Captured {
+                    stdout,
+                    status: Some(status),
+                });
+            }
+            Ok(None) if !give_up() => sleep_before_next_poll(started, started + EXIT_GRACE),
+            Ok(None) => {
+                let _ = terminate_and_reap(&mut child);
+                return Err(CaptureError::GaveUp);
+            }
+            Err(_) => {
+                let _ = terminate_and_reap(&mut child);
+                return Ok(Captured {
+                    stdout,
+                    status: None,
+                });
+            }
+        }
+        if started.elapsed() >= EXIT_GRACE {
+            let status = terminate_and_reap(&mut child);
+            return Ok(Captured { stdout, status });
+        }
+    }
 }
 
 fn sleep_before_next_poll(started: Instant, deadline: Instant) {
@@ -90,8 +191,7 @@ fn sleep_before_next_poll(started: Instant, deadline: Instant) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::process::Command;
-    use std::time::Instant;
+    use std::cell::Cell;
 
     const STALL_FIXTURE_ENV: &str = "HERDR_FV_PROC_STALL_FIXTURE";
     const STALL_FIXTURE_NAME: &str = "proc::tests::wait_until_stalled_child_fixture";
@@ -153,6 +253,69 @@ mod tests {
         assert!(
             child.try_wait().unwrap().is_some(),
             "the killed renderer child is reaped"
+        );
+    }
+
+    #[test]
+    fn capture_returns_a_finished_childs_output_without_asking_to_give_up() {
+        let captured = capture(&mut fixture_command(false), u64::MAX, &|| false)
+            .expect("the fixture child runs");
+        assert!(captured.success());
+        assert!(
+            String::from_utf8_lossy(&captured.stdout).contains("test result: ok"),
+            "{captured:?}"
+        );
+        assert_eq!(
+            capture(
+                &mut Command::new("/no/such/program/herdr-fv"),
+                u64::MAX,
+                &|| false
+            )
+            .map(|_| ()),
+            Err(CaptureError::NotStarted)
+        );
+    }
+
+    #[test]
+    fn capture_stops_reading_at_its_cap() {
+        let captured =
+            capture(&mut fixture_command(false), 5, &|| false).expect("the fixture child runs");
+        assert_eq!(captured.stdout.len(), 5);
+    }
+
+    #[test]
+    fn capture_gives_up_on_a_stalled_child_as_soon_as_it_is_told_to() {
+        let asked = Cell::new(0);
+        let started = Instant::now();
+        let result = capture(&mut fixture_command(true), u64::MAX, &|| {
+            asked.set(asked.get() + 1);
+            asked.get() == 3
+        });
+        assert_eq!(result.map(|_| ()), Err(CaptureError::GaveUp));
+        assert_eq!(asked.get(), 3, "it stops at the first yes");
+        // Bounded vs unbounded, as in `wait_until_times_out_and_reaps_a_stalled_child`.
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "giving up must not wait out the stalled child: {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// A child that closes its stdout has not exited. Giving up must still work from there on.
+    #[cfg(unix)]
+    #[test]
+    fn capture_gives_up_on_a_child_that_closed_its_output_and_stayed() {
+        let started = Instant::now();
+        let result = capture(
+            Command::new("/bin/sh").args(["-c", "echo said; exec >&-; exec sleep 60"]),
+            u64::MAX,
+            &|| started.elapsed() > Duration::from_millis(100),
+        );
+        assert_eq!(result.map(|_| ()), Err(CaptureError::GaveUp));
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "giving up must not wait for the child, nor for its grace: {:?}",
+            started.elapsed()
         );
     }
 }

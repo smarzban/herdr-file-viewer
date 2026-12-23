@@ -5,7 +5,8 @@ mod common;
 
 use common::{TempDir, git};
 use herdr_file_viewer::git::{
-    Baseline, Status, changed_set, default_baseline, diff, diff_directory, status,
+    Baseline, Status, changed_set, commands_built, default_baseline, diff, diff_directory,
+    diff_directory_unless, status,
 };
 use herdr_file_viewer::root::Resolved;
 use std::fs;
@@ -291,6 +292,62 @@ fn directory_diff_bounds_untracked_accumulation() {
         "the cap must still admit a substantial (~4 MiB) prefix, got {} bytes",
         d.len()
     );
+}
+
+#[test]
+fn a_directory_diff_nobody_wants_any_more_starts_no_further_git() {
+    // Every new file costs its own git processes, so a folder of them holds the render worker for
+    // seconds unless it stops when the selection moves on.
+    let repo = make_repo();
+    let dir = repo.path().join("new");
+    fs::create_dir_all(&dir).unwrap();
+    for i in 0..30 {
+        fs::write(dir.join(format!("f{i:02}.txt")), "x\n").unwrap();
+    }
+    let run = |superseded: &dyn Fn() -> bool| {
+        let before = commands_built();
+        let diff = diff_directory_unless(
+            repo.path(),
+            Path::new("new"),
+            Baseline::Head,
+            None,
+            superseded,
+        );
+        (diff, commands_built() - before)
+    };
+
+    let (whole, all_commands) = run(&|| false);
+    assert_eq!(whole.unwrap().matches("+x").count(), 30);
+
+    // Give up part-way through the files, counted in git commands so nothing depends on timing.
+    let stop_at = commands_built() + all_commands / 2;
+    let (abandoned, commands) = run(&|| commands_built() >= stop_at);
+    assert_eq!(abandoned, None, "a partial diff is never returned as whole");
+    assert!(
+        commands <= all_commands / 2 + 2,
+        "it must stop at the next file: {commands} of {all_commands} commands"
+    );
+
+    let (never_wanted, commands) = run(&|| true);
+    assert_eq!(never_wanted, None);
+    assert!(
+        commands <= 4,
+        "nothing past the baseline lookup: {commands}"
+    );
+}
+
+#[test]
+fn directory_diff_leaves_out_new_files_elsewhere() {
+    let repo = make_repo();
+    for dir in ["sub", "sub2", "other"] {
+        fs::create_dir_all(repo.path().join(dir)).unwrap();
+        fs::write(repo.path().join(dir).join("new.txt"), format!("in {dir}\n")).unwrap();
+    }
+    let scoped = diff_directory(repo.path(), Path::new("sub"), Baseline::Head, None);
+    assert!(scoped.contains("+in sub\n"), "{scoped}");
+    assert_eq!(scoped.matches("+in ").count(), 1, "{scoped}");
+    let whole = diff_directory(repo.path(), Path::new(""), Baseline::Head, None);
+    assert_eq!(whole.matches("+in ").count(), 3, "{whole}");
 }
 
 #[test]

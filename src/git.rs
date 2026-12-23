@@ -19,6 +19,7 @@
 //! through every Base query so the baseline used to *decide* Base matches the one used to
 //! *compute* it.
 
+use crate::proc::CaptureError;
 use crate::root::Resolved;
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -259,7 +260,7 @@ pub fn diff(
     // The path is appended as a raw OsStr arg (not lossy UTF-8) so non-ASCII / non-UTF-8
     // filenames reach git verbatim and their diffs are not silently empty.
     if is_untracked(repo_root, path) {
-        return diff_untracked(repo_root, path, unified);
+        return diff_untracked(repo_root, path, unified, &|| false).unwrap_or_default();
     }
     let against = match baseline {
         Baseline::Head => head_or_empty_tree(repo_root),
@@ -280,10 +281,16 @@ pub fn diff(
 /// as additions). The caller guarantees `path` is untracked, so this skips the `is_untracked`
 /// probe that the general [`diff`] must run first — one `git` process, not two. `unified` is the
 /// optional full-context window. Read-only, and the same root-confinement guard [`diff`] applies
-/// (AC-N5) so a status-derived path can never resolve outside the tree.
-fn diff_untracked(repo_root: &Path, path: &Path, unified: Option<&str>) -> String {
+/// (AC-N5) so a status-derived path can never resolve outside the tree. `None` once `superseded`
+/// says the patch is no longer wanted.
+fn diff_untracked(
+    repo_root: &Path,
+    path: &Path,
+    unified: Option<&str>,
+    superseded: &dyn Fn() -> bool,
+) -> Option<String> {
     if !is_within_root(repo_root, path) {
-        return String::new();
+        return Some(String::new());
     }
     let mut args = vec![
         "diff",
@@ -297,7 +304,7 @@ fn diff_untracked(repo_root: &Path, path: &Path, unified: Option<&str>) -> Strin
     args.push(NULL_DEVICE);
     let mut cmd = git_command(repo_root, &args);
     cmd.arg(path);
-    capture_stdout(cmd)
+    capture_diff(cmd, superseded)
 }
 
 /// Raw unified diff for every change under `rel_dir` against `baseline`.
@@ -311,11 +318,24 @@ pub fn diff_directory(
     baseline: Baseline,
     base_hint: Option<&str>,
 ) -> String {
+    diff_directory_unless(repo_root, rel_dir, baseline, base_hint, &|| false).unwrap_or_default()
+}
+
+/// [`diff_directory`] for a caller that may stop wanting the answer. A folder of new files costs two
+/// git processes each, so a large one takes seconds. Once `superseded` says yes, the running git is
+/// killed, no further one starts, and the answer is `None`.
+pub fn diff_directory_unless(
+    repo_root: &Path,
+    rel_dir: &Path,
+    baseline: Baseline,
+    base_hint: Option<&str>,
+    superseded: &dyn Fn() -> bool,
+) -> Option<String> {
     // Same root-bound check as [`diff`]: reject absolute paths and any `..` component so a
     // pathspec cannot escape the tree root (AC-N5). Pass the *relative* path — joining first
     // would make `is_within_root` see an absolute path and always reject it.
     if !rel_dir.as_os_str().is_empty() && !is_within_root(repo_root, rel_dir) {
-        return String::new();
+        return Some(String::new());
     }
     let against = match baseline {
         Baseline::Head => head_or_empty_tree(repo_root),
@@ -323,15 +343,28 @@ pub fn diff_directory(
             base_fork_point(repo_root, base_hint).unwrap_or_else(|| head_or_empty_tree(repo_root))
         }
     };
-    // Pathspec only when scoped to a subdir; empty pathspec = whole tree.
-    let mut args = vec!["diff", "--no-ext-diff", "--no-textconv", "--no-color"];
-    args.push(&against);
-    args.push("--");
-    let mut cmd = git_command(repo_root, &args);
-    if !rel_dir.as_os_str().is_empty() {
-        cmd.arg(rel_dir);
+    if superseded() {
+        return None;
     }
-    let mut output = capture_stdout(cmd);
+    let scoped = |args: &[&str]| {
+        let mut cmd = git_command(repo_root, args);
+        // Pathspec only when scoped to a subdir; empty pathspec = whole tree.
+        if !rel_dir.as_os_str().is_empty() {
+            cmd.arg(rel_dir);
+        }
+        cmd
+    };
+    let mut output = capture_diff(
+        scoped(&[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            &against,
+            "--",
+        ]),
+        superseded,
+    )?;
 
     // `git diff` intentionally omits untracked paths. Append each untracked descendant as a safe
     // /dev/null-vs-file patch via [`diff_untracked`] — NOT the general [`diff`], which would
@@ -349,7 +382,13 @@ pub fn diff_directory(
     // are the lexicographically-first ones (deterministic), not an arbitrary subset.
     let cap = MAX_DIFF_BYTES as usize;
     let mut spawned = 0usize;
-    for (path, state) in status(repo_root) {
+    let mut status = scoped(&["status", "--porcelain=v1", "-z", "-uall", "--"]);
+    let status = match crate::proc::capture(&mut status, u64::MAX, superseded) {
+        Ok(captured) if captured.success() => parse_porcelain_status(&captured.stdout),
+        Ok(_) | Err(CaptureError::NotStarted) => BTreeMap::new(),
+        Err(CaptureError::GaveUp) => return None,
+    };
+    for (path, state) in status {
         if cap.saturating_sub(output.len()) == 0 || spawned >= MAX_UNTRACKED_DIFF_FILES {
             break;
         }
@@ -359,7 +398,10 @@ pub fn diff_directory(
             continue;
         }
         spawned += 1;
-        let file_diff = diff_untracked(repo_root, &path, None);
+        if superseded() {
+            return None;
+        }
+        let file_diff = diff_untracked(repo_root, &path, None, superseded)?;
         if file_diff.is_empty() {
             continue;
         }
@@ -372,7 +414,7 @@ pub fn diff_directory(
         let take = file_diff.floor_char_boundary(budget.min(file_diff.len()));
         output.push_str(&file_diff[..take]);
     }
-    output
+    Some(output)
 }
 
 /// Cached answer to [`probe_attr_source`]. One probe per process; every later query reuses it.
@@ -651,26 +693,18 @@ fn git_command_with(
 /// writing to the now-unread pipe). The render layer still truncates the visible diff and
 /// shows its notice; this bound is comfortably above that display cap, so it only limits the
 /// transient buffer (and git's work), never what the user sees.
-fn capture_stdout(mut cmd: Command) -> String {
-    let mut child = match cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-    {
-        Ok(c) => c,
-        Err(_) => return String::new(),
-    };
-    let mut buf = Vec::new();
-    if let Some(out) = child.stdout.take() {
-        let _ = out.take(MAX_DIFF_BYTES).read_to_end(&mut buf);
+fn capture_stdout(cmd: Command) -> String {
+    capture_diff(cmd, &|| false).unwrap_or_default()
+}
+
+/// [`capture_stdout`] for a caller that may stop wanting the output: `None` once `superseded` says
+/// so, with git killed and reaped.
+fn capture_diff(mut cmd: Command, superseded: &dyn Fn() -> bool) -> Option<String> {
+    match crate::proc::capture(&mut cmd, MAX_DIFF_BYTES, superseded) {
+        Ok(captured) => Some(String::from_utf8_lossy(&captured.stdout).into_owned()),
+        Err(CaptureError::NotStarted) => Some(String::new()),
+        Err(CaptureError::GaveUp) => None,
     }
-    // We may have stopped reading before git finished (output exceeded the cap); kill it so a
-    // git blocked on the full pipe is released, and reap it to avoid a zombie. The exit status
-    // is irrelevant here (see above), so it is ignored.
-    let _ = child.kill();
-    let _ = child.wait();
-    String::from_utf8_lossy(&buf).into_owned()
 }
 
 /// Run a read-only `git` command, returning raw stdout bytes (for `-z` parsing).
