@@ -5596,7 +5596,11 @@ mod tests {
         assert!(!ctrl.awaiting_worker(), "an empty tree owes nothing");
 
         let (tx, rx) = mpsc::channel();
-        ctrl.status_rx = Some(rx);
+        ctrl.pending_git = Some(PendingGit {
+            rx,
+            cause: GitRefresh::Late,
+            ask_again: false,
+        });
         assert!(ctrl.awaiting_worker(), "the status is on its way");
         drop(tx); // its worker ended without an answer
         ctrl.poll();

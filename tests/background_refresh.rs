@@ -368,6 +368,36 @@ fn a_focus_gain_does_not_undo_what_an_earlier_refresh_needs() {
     session.until("a.rs Diff");
 }
 
+/// A resize while lines are being selected waits until that ends. Git answering in between, with
+/// nothing new about the file, must not make it be forgotten: the diff would keep the old width.
+#[test]
+fn an_answer_that_changes_nothing_does_not_undo_a_postponed_resize() {
+    let mut session = Session::new();
+    session.change("a.rs");
+    session.ctrl.handle(Intent::ToggleStatusMode);
+    session.ctrl.handle(Intent::Refresh);
+    session.until("a.rs Diff");
+    session.hold_git();
+    session.ctrl.handle(Intent::Refresh);
+    session.git_is_running();
+    session.ctrl.enter_line_select_at_top();
+    let deadline = Instant::now() + PATIENCE;
+    while !session.ctrl.line_select_active() {
+        session.ctrl.poll();
+        assert!(Instant::now() < deadline, "the line selection never opened");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let renders = session.ctrl.render_seq();
+    session.ctrl.set_content_viewport(60, 10);
+    session.hold.store(false, Ordering::SeqCst);
+    session.release.send(()).unwrap();
+    session.until("a.rs Diff");
+    assert!(!session.ctrl.status_refresh_pending(), "git has answered");
+    assert_eq!(session.ctrl.render_seq(), renders, "held by the selection");
+    session.ctrl.exit_line_select();
+    assert_eq!(session.ctrl.render_seq(), renders + 1);
+}
+
 #[test]
 fn an_answer_older_than_a_baseline_switch_is_dropped() {
     let mut session = Session::new();

@@ -172,16 +172,17 @@ impl Controller {
         }
     }
 
-    /// Re-render the selected file if its preview is stale.
-    fn refresh_stale_preview(&mut self) {
+    /// Re-render the selected file if its preview is stale. Returns whether it was.
+    fn refresh_stale_preview(&mut self) -> bool {
         let Some(node) = self.tree.selected().filter(|n| n.kind == NodeKind::File) else {
-            return;
+            return false;
         };
         match self.preview_refresh(&node.path) {
             Some(PreviewRefresh::Render) => self.dispatch_render(),
             Some(PreviewRefresh::Reflow(mode)) => self.dispatch_reflow(node.path, mode),
-            None => {}
+            None => return false,
         }
+        true
     }
 
     /// Whether replacing the displayed document now would clobber something the user is in the
@@ -210,7 +211,12 @@ impl Controller {
         match std::mem::take(&mut self.deferred_preview) {
             DeferredPreview::None => {}
             DeferredPreview::Reflow => self.rerender_after_resize(),
-            DeferredPreview::Recheck => self.refresh_stale_preview(),
+            DeferredPreview::Recheck => {
+                // A resize may have been put off under the same hold; a re-render covers it.
+                if !self.refresh_stale_preview() {
+                    self.rerender_after_resize();
+                }
+            }
             DeferredPreview::Render => self.dispatch_render(),
         }
     }
@@ -386,11 +392,11 @@ pub(super) struct GitAnswer {
 
 /// A git query running off the input thread.
 pub(super) struct PendingGit {
-    rx: mpsc::Receiver<GitAnswer>,
+    pub(super) rx: mpsc::Receiver<GitAnswer>,
     /// What the answer has to do: [`Focus`](GitRefresh::Focus) or [`Late`](GitRefresh::Late).
-    cause: GitRefresh,
+    pub(super) cause: GitRefresh,
     /// Whether a refresh was asked for while this query ran, so its answer may be outdated.
-    ask_again: bool,
+    pub(super) ask_again: bool,
 }
 
 /// Why git state was read again, which decides what the preview does about it.
