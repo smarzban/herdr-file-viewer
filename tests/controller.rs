@@ -3870,6 +3870,85 @@ fn switching_files_invalidates_vertical_and_horizontal_extent_caches() {
     );
 }
 
+/// Forty numbered lines of mixed Latin and CJK prose, each wrapping at a narrow width.
+struct CjkProse;
+impl ContentProvider for CjkProse {
+    fn render(&self, _path: &Path, _mode: ViewMode, _raw_diff: Option<&str>) -> RenderResult {
+        let body: Vec<String> = (1..=40)
+            .map(|n| format!("L{n} 终端查看器 a 只读浏览 bc 文件内容"))
+            .collect();
+        RenderResult {
+            content: Text::raw(body.join("\n")),
+            notices: Vec::new(),
+            source: None,
+        }
+    }
+}
+
+#[test]
+fn a_jump_in_wrapped_wide_text_lands_on_the_line_that_is_drawn() {
+    // Wide glyphs do not pack flush to an odd width, and ratatui lets one overhang the last column.
+    // A row count that wraps it instead drifts a little further off with every line above the target.
+    let dir = TempDir::new();
+    std::fs::write(dir.path().join("a.md"), "prose\n").unwrap();
+    let components = Components {
+        providers: Box::new(move |_resolved| RootProviders {
+            git: Arc::new(StubGit::default()),
+            content: Box::new(CjkProse),
+        }),
+        editor: Box::new(StubEditor {
+            fail: false,
+            opened: Arc::new(Mutex::new(Vec::new())),
+            ..Default::default()
+        }),
+        clipboard: Box::new(common::RecordingClipboard::default()),
+        renderers: None,
+    };
+    let mut ctrl = Controller::new(
+        common::resolved(dir.path().to_path_buf(), false),
+        Baseline::Head,
+        components,
+    );
+    await_marker(&mut ctrl, "L40");
+    ctrl.handle(Intent::ToggleZoom);
+
+    for columns in 14..24 {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(columns, 12)).unwrap();
+        let mut draw = |ctrl: &mut Controller| {
+            let state = ctrl.view_state();
+            let mut viewports = Default::default();
+            terminal
+                .draw(|frame| viewports = herdr_file_viewer::presenter::draw(frame, &state))
+                .unwrap();
+            ctrl.set_preview_viewports(viewports);
+            let buffer = terminal.backend().buffer();
+            (1..columns - 1)
+                .map(|x| buffer[(x, 1)].symbol())
+                .collect::<String>()
+        };
+        draw(&mut ctrl);
+        for line in [2, 9, 25, 30] {
+            ctrl.scroll_to_line(line);
+            let top = draw(&mut ctrl);
+            assert!(
+                top.trim_start().starts_with(&format!("L{line} ")),
+                "line {line} at {columns} columns: the top row shows {top:?}"
+            );
+        }
+        let laid_out = ctrl.extent_recomputes();
+        for _ in 0..5 {
+            draw(&mut ctrl);
+            ctrl.handle(Intent::PageDown);
+        }
+        assert_eq!(
+            ctrl.extent_recomputes(),
+            laid_out,
+            "drawing and scrolling must reuse the wrapped rows"
+        );
+    }
+}
+
 #[test]
 fn horizontal_edge_burst_reuses_the_measured_width_and_skips_scans() {
     let dir = TempDir::new();

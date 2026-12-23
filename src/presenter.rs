@@ -11,7 +11,7 @@ use crate::annotation::LineRange;
 use crate::git::Status;
 use crate::preview::PreviewOrigin;
 use crate::preview_layout::{LayoutInput, PreviewLayout, layout};
-use crate::text_layout::{line_wrapped_rows_prefixed, sanitize_control};
+use crate::text_layout::{MarkedLines, RowMap, WrapIndex, sanitize_control};
 use crate::tree::{Node, NodeKind};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
@@ -58,6 +58,10 @@ pub struct PreviewProjection {
     pub hscroll: u16,
     pub rows: u16,
     pub wrap: bool,
+    /// The wrapped rows of `content`, when the caller has already laid them out. Used only when it
+    /// is for the width being drawn; otherwise (the first frame after a resize) they are laid out
+    /// again for that frame.
+    pub wrap_index: Option<std::sync::Arc<WrapIndex>>,
     pub pad_left: bool,
     pub search: Option<ContentSearch>,
     pub line_select: Option<LineSelectView>,
@@ -80,6 +84,7 @@ impl PreviewProjection {
             hscroll: 0,
             rows,
             wrap: false,
+            wrap_index: None,
             pad_left: false,
             search: None,
             line_select: None,
@@ -91,6 +96,22 @@ impl PreviewProjection {
     /// The widest raw content line, in display columns.
     fn max_line_width(&self) -> usize {
         self.max_width.unwrap_or_else(|| self.content.width())
+    }
+
+    /// The rows this preview is drawn on at `width` columns.
+    fn rows_at(&self, width: u16) -> RowMap {
+        if !self.wrap {
+            return RowMap::PerLine(self.content.lines.len());
+        }
+        let marked = self
+            .line_select
+            .as_ref()
+            .and_then(LineSelectView::marked_lines);
+        let index = match &self.wrap_index {
+            Some(index) if index.fits(width, marked) => std::sync::Arc::clone(index),
+            _ => std::sync::Arc::new(WrapIndex::new(&self.content.lines, width, marked)),
+        };
+        RowMap::Wrapped(index)
     }
 }
 
@@ -263,6 +284,17 @@ pub struct LineSelectView {
     /// modal). Used for a launch open-target range flash so the range is visible without looking
     /// like active line-select mode.
     pub passive: bool,
+}
+
+impl LineSelectView {
+    /// The lines that get a glyph in the overlay's own column, or `None` when it draws no column.
+    fn marked_lines(&self) -> Option<MarkedLines> {
+        (!self.passive).then_some(MarkedLines {
+            marker: self.marker,
+            start: self.start,
+            end: self.end,
+        })
+    }
 }
 
 /// A character-granular selection for the line-select overlay. `*_col` are char carets into the
@@ -950,7 +982,7 @@ fn draw_blank_annotation_cells(
         return;
     }
     // With no mapped ranges nothing can paint: `range_covers` is false for every line, so the walk
-    // below is pure waste, and it runs every draw, computing wrapped-row counts for the whole file.
+    // below is pure waste, and it runs every draw.
     // The common cases hit this: file-level-only annotations, and any transformed view (rendered
     // markdown / diff), which carries no source map. (Copilot, PR #101.)
     if state.annotation_indicators.displayed_line_ranges.is_empty() {
@@ -959,9 +991,7 @@ fn draw_blank_annotation_cells(
 
     let scroll = preview.scroll as usize;
     let visible_end = scroll.saturating_add(text.height as usize);
-    // Active line-select adds a ▶/│ gutter column; passive range flash does not.
-    let prefix = usize::from(preview.line_select.as_ref().is_some_and(|ls| !ls.passive));
-    let mut display_row = 0usize;
+    let rows = preview.rows_at(text.width);
     let mut range_index = 0usize;
 
     for (index, line) in preview.content.lines.iter().enumerate() {
@@ -971,14 +1001,7 @@ fn draw_blank_annotation_cells(
             &mut range_index,
             source_line,
         );
-        let line_start = display_row;
-        let rows = if preview.wrap {
-            line_wrapped_rows_prefixed(line, text.width as usize, prefix)
-        } else {
-            1
-        };
-        display_row = display_row.saturating_add(rows);
-
+        let line_start = rows.row_of(index);
         if line_start >= visible_end {
             break;
         }
@@ -1420,7 +1443,7 @@ pub struct PaneGeometry {
     /// the overlay is closed). The body is drawn with `Paragraph::wrap`, so its scroll offset is in
     /// wrapped rows — fed back as the scroll's upper extent so the controller clamps against the
     /// wrapped total (not raw `lines.len()`, which would leave a long changelog's tail unreachable —
-    /// AC-8/AC-9). Mirrors how the content pane clamps against its wrapped `rendered_line_count_for`.
+    /// AC-8/AC-9). Mirrors how the content pane clamps against its wrapped rows.
     pub help_body_rows: u16,
     /// The help body's vertical scrollbar track rect (1-cell gutter right of the body), present only
     /// when the body overflows. `None` when the overlay is closed or the body fits.

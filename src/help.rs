@@ -132,7 +132,7 @@ impl HelpState {
     /// content size (AC-9). The caller decides what `total_rows` means: the body is drawn with
     /// `Paragraph::wrap`, so the scroll offset is in **wrapped (rendered) rows**, not raw lines —
     /// the Presenter therefore passes the body's WRAPPED row count at the draw width (mirroring how
-    /// the content pane clamps against `rendered_line_count_for`). Tests over non-wrapping bodies
+    /// the content pane clamps against its own wrapped rows). Tests over non-wrapping bodies
     /// pass the raw `body.lines.len()`, which is correct because wrapped == raw there.
     pub fn clamp_scroll(&mut self, total_rows: u16, viewport_height: u16) {
         if self.sections.is_empty() {

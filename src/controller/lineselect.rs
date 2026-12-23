@@ -249,8 +249,8 @@ impl Controller {
     /// The char caret is an index into the *displayed* line (gutter included); the copy path strips
     /// the gutter afterward. Wrap-correct: unwrapped, the column indexes the line directly; under
     /// wrap, the clicked display row is located within the line via
-    /// [`crate::text_layout::wrap_row_starts`] — the same break-position port the wrapped scroll
-    /// math counts rows with — so the caret lands on the character actually under the cursor.
+    /// [`WrapIndex::row_starts`] — the same layout the content is drawn from — so the caret lands on
+    /// the character actually under the cursor.
     pub(crate) fn char_at_content_col(&self, col: u16, row: u16) -> (usize, usize) {
         if self.active_lines().is_empty() {
             return (1, 0); // no content to index (line-select can't open on an empty pane anyway)
@@ -268,29 +268,23 @@ impl Controller {
             (col.saturating_sub(x)) as usize + self.active_interaction.horizontal_scroll as usize;
         let overlay = self.content_overlay_glyph_cols();
         let text = self.filtered_display_line(line);
-        if !self.active_wrap() {
+        let rows = self.active_rows();
+        let RowMap::Wrapped(index) = &rows else {
             // The whole line is display row 0, so the overlay glyph precedes it.
             return (
                 line,
                 char_index_at_col(&text, within.saturating_sub(overlay)),
             );
-        }
-        // Under wrap a source line spans several display rows; the caret is the clicked row's
-        // START char (from `wrap_row_starts_prefixed` — the SAME glyph-aware break simulation the
-        // wrapped scroll/row-count math runs on, one source of truth) plus the column, clamped into
-        // that row's span so a click past a row's end lands at its end, not on the next row. The
-        // overlay glyph occupies a column on the FIRST display row only (ratatui renders it glued
-        // to the text, continuation rows carry none), so it is subtracted from the column on row 0
-        // and NOT on continuation rows — its effect on where later rows break is already baked into
-        // the prefixed break positions.
-        let starts = crate::text_layout::wrap_row_starts_prefixed(
-            &text,
-            self.active_interaction.viewport_width.max(1) as usize,
-            overlay,
-        );
+        };
+        // Under wrap a source line spans several display rows; the caret is the clicked row's START
+        // char plus the column, clamped into that row's span so a click past a row's end lands at its
+        // end, not on the next row. The overlay column precedes the FIRST display row only, so it is
+        // subtracted from the column on row 0 and NOT on continuation rows — its effect on where
+        // later rows break is already part of the layout.
+        let starts = index.row_starts(line - 1, &self.active_lines()[line - 1]);
         // Keep a stale geometry calculation from indexing past the layout rows during a resize.
         let row_within = display_row
-            .saturating_sub(self.content_row_of_line(line))
+            .saturating_sub(rows.row_of(line - 1))
             .min(starts.len() - 1);
         let base = starts[row_within];
         let seg_end = starts
@@ -315,10 +309,21 @@ impl Controller {
 
     /// Leading columns the active content overlay prepends before the text, so a mouse column maps
     /// back to a caret: L mode draws a 1-col ▶/│ gutter glyph, the ambient overlay none — which is
-    /// exactly `line_select_active()`. `pub(super)` so the shared wrapped-row math in the parent
-    /// module ([`wrapped_rows_before`]/[`line_at_content_row`]) counts the L-mode glyph too.
-    pub(super) fn content_overlay_glyph_cols(&self) -> usize {
+    /// exactly `line_select_active()`.
+    fn content_overlay_glyph_cols(&self) -> usize {
         if self.line_select_active() { 1 } else { 0 }
+    }
+
+    /// The lines L mode marks, for the wrapped layout to count its overlay column on every line.
+    pub(super) fn marked_lines(&self) -> Option<MarkedLines> {
+        self.modal.line_select().map(|state| {
+            let (start, end) = state.selection();
+            MarkedLines {
+                marker: state.marker(),
+                start,
+                end,
+            }
+        })
     }
 
     /// Auto-copy an ambient selection on the drag's release, leaving the highlight standing for

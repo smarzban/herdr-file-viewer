@@ -82,11 +82,7 @@ impl Controller {
     pub fn scroll_to_line(&mut self, line_1based: usize) {
         let source_lines = self.active_lines().len();
         let line = line_1based.max(1).min(source_lines.max(1));
-        let offset = if self.active_wrap() {
-            self.wrapped_rows_before(line - 1)
-        } else {
-            line - 1
-        };
+        let offset = self.content_row_of_line(line);
         self.active_interaction.vertical_scroll =
             (offset.min(u16::MAX as usize) as u16).min(self.max_content_scroll());
     }
