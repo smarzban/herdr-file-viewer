@@ -16,7 +16,7 @@ All notable changes to this project are documented here. The format is based on
 - The viewer opens, refreshes and shows diffs faster: it starts fewer git processes and no longer pauses after each one. → [usage](docs/usage.md#git-awareness)
 - Returning to the pane, `r` and leaving the editor no longer freeze the viewer while git runs; change markers follow when it answers. → [usage](docs/usage.md#git-awareness)
 - In the `d` view, moving off a folder with many new files shows the next file at once instead of waiting for the whole folder diff. → [usage](docs/usage.md#git-awareness)
-- Markdown files and diffs appear once, at the width that suits them. A long one could render three times, because the scrollbar disappearing behind `Rendering…` counted as a resize. → [usage](docs/usage.md#viewing-a-file)
+- Markdown files and diffs appear at the width that suits them. A long one used to render up to three times while you watched, because the scrollbar disappearing behind `Rendering…` counted as a resize. In the `d` view a folder's diff now follows the pane when you resize it. → [usage](docs/usage.md#viewing-a-file)
 
 ### Fixed
 - Untrusted partial clones can no longer trigger lazy fetches or remote transport helpers (`uploadpack`, `ssh`, `ext::`) while browsing, and an inherited `GIT_CONFIG` can no longer hide repository filters from the filter inventory. → [security](SECURITY.md)

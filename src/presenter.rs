@@ -742,17 +742,16 @@ pub(crate) const SCROLLBAR_COLUMNS: u16 = 2;
 /// The columns [`PreviewProjection::pad_left`] takes from the content pane's text.
 pub(crate) const LEFT_GAP_COLUMNS: u16 = 1;
 
-/// The width text is drawn at when the content pane has `width` by `height` for it and `notices`:
-/// all of it, or less the scrollbar when `rows` do not fit under the notices.
+/// The width text of `total_rows` rows is drawn at in a content area of `width` by `height`: all of
+/// it, or what a vertical scrollbar leaves.
 pub(crate) fn content_text_width(
     (width, height): (u16, u16),
-    notices: usize,
-    rows: usize,
+    total_rows: usize,
     max_line_width: usize,
     wrap: bool,
 ) -> u16 {
-    let (_, area) = content_notice_split(Rect::new(0, 0, width, height), notices);
-    content_bars(area, rows, max_line_width, wrap).0.width
+    let area = Rect::new(0, 0, width, height);
+    content_bars(area, total_rows, max_line_width, wrap).0.width
 }
 
 /// The gutter glyph on the marker (cursor) line — a caret so the active line is visible even with
@@ -1286,7 +1285,7 @@ fn draw_content(
     let max_width = preview.max_line_width();
     let (text, vbar, hbar) =
         content_bars(content_area, preview.rows.into(), max_width, preview.wrap);
-    // `preview.rows` was counted at the last frame's width. The text and the thumb go by this one's.
+    // `preview.rows` only decides on the scrollbar. The text and the thumb go by the rows beside it.
     let rows = preview.rows_at(text.width);
 
     if !text.is_empty() {

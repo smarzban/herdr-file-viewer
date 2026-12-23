@@ -1246,6 +1246,92 @@ mod tests {
         }
     }
 
+    /// The controller tells a resize from a scrollbar only by what the loop feeds back to it.
+    #[test]
+    fn a_frame_feeds_back_the_pane_and_the_pinned_text_area() {
+        use crate::intent::Intent;
+        use ratatui::backend::TestBackend;
+
+        const LINES: usize = 60;
+        struct Long;
+        impl ContentProvider for Long {
+            fn render(&self, path: &Path, _: ViewMode, _: Option<&str>) -> RenderResult {
+                RenderResult {
+                    content: ratatui::text::Text::raw(format!(
+                        "{}{}",
+                        path.display(),
+                        "\nx".repeat(LINES - 1)
+                    )),
+                    notices: Vec::new(),
+                    source: None,
+                }
+            }
+        }
+        let settle = |terminal: &mut Terminal<TestBackend>, controller: &mut Controller| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut dirty = true;
+            while dirty || controller.awaiting_worker() {
+                draw_if_needed(terminal, controller, &mut dirty).unwrap();
+                dirty |= controller.poll().is_some();
+                assert!(Instant::now() < deadline, "the frame never settles");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+
+        let root = tmp("frame-feedback");
+        for name in ["a.md", "b.md"] {
+            std::fs::write(root.join(name), "x").unwrap();
+        }
+        let mut controller = Controller::new(
+            root::Resolved {
+                root: root.clone(),
+                is_git_repo: false,
+                repo_root: None,
+                is_worktree: false,
+                base_branch: None,
+            },
+            Baseline::Head,
+            Components {
+                providers: Box::new(|_| RootProviders {
+                    git: Arc::new(RouteGit),
+                    content: Box::new(Long),
+                }),
+                editor: Box::new(RouteEditor),
+                clipboard: Box::new(RouteClipboard),
+                renderers: None,
+            },
+        );
+        let mut terminal = Terminal::new(TestBackend::new(200, 24)).unwrap();
+        settle(&mut terminal, &mut controller);
+
+        let renders = controller.render_seq();
+        controller.handle(Intent::NavDown);
+        settle(&mut terminal, &mut controller);
+        assert_eq!(
+            controller.render_seq() - renders,
+            1,
+            "its scrollbar came back, but that is no resize"
+        );
+
+        // The pin starts with the size of the pane it was made in.
+        controller.pin_active_preview();
+        terminal.backend_mut().resize(200, 30);
+        settle(&mut terminal, &mut controller);
+        for _ in 0..3 {
+            if controller.view_state().focus != presenter::Focus::Pinned {
+                controller.handle(Intent::ToggleFocus);
+            }
+        }
+        for _ in 0..10 {
+            controller.handle(Intent::PageDown);
+        }
+        settle(&mut terminal, &mut controller);
+        let pinned = controller.view_state().pinned.expect("the pin is shown");
+        let text_rows = terminal.backend().buffer().area.height - 2;
+        assert_eq!(usize::from(pinned.scroll + text_rows), LINES);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn unchanged_terminal_size_does_not_redraw_an_idle_frame() {
         use ratatui::backend::TestBackend;
