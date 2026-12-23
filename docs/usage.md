@@ -332,7 +332,8 @@ The tree includes git status:
   focus, so a merge, pull, or commit you make elsewhere shows up on its own. The open file reloads
   too when it was edited, its git status changed, or, for a diff, HEAD moved (a partial commit, an
   amend), keeping your scroll position and search. If its view changes (a committed file goes from
-  diff to content) it starts from the top. An unchanged file is not re-rendered, and the reload
+  diff to content) it starts from the top. An unchanged file is re-rendered only when you switched
+  branches elsewhere, so that a pin or a note names the right one, and the reload
   waits for the next refresh while an `L` line selection (or the note being added to it) is open. If
   the file was deleted or left the filter meanwhile, the lines you are selecting stay on screen, and
   the pane moves on to the tree's new selection as soon as the selection or note closes. There is no

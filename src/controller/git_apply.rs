@@ -52,9 +52,9 @@ impl Controller {
         self.follow_git_state(cause, before);
     }
 
-    /// Ask for git state off the input thread. At most one query runs and one more is owed: a request
-    /// made while one runs may be about a change that one has already read past, so git is asked again
-    /// when it is done, once, however many requests came in between.
+    /// Ask for git state off the input thread. For one root, at most one query runs and one more is
+    /// owed: a request made while one runs may be about a change that one has already read past, so
+    /// git is asked again when it is done, once, however many requests came in between.
     pub(super) fn request_git_state(&mut self, cause: GitRefresh) {
         // `Fresh` has had its render when it was asked for, so what is left of it is `Late`. And a
         // hold that begins while git runs puts off what the answer finds, it does not cancel it.
@@ -122,11 +122,11 @@ impl Controller {
         else {
             return false;
         };
-        self.set_pending_git(None);
         if ask_again {
             self.request_git_state(cause);
             return false;
         }
+        self.set_pending_git(None);
         let arrived = answer.is_some();
         if let Some(GitAnswer {
             state: (status, changed),
@@ -218,7 +218,8 @@ impl Controller {
         match std::mem::take(&mut self.deferred_preview) {
             DeferredPreview::None => {}
             DeferredPreview::Reflow => self.rerender_after_resize(),
-            // A resize put off under the same hold shows in the next frame, which corrects it.
+            // A resize put off under the same hold needs nothing here: the next frame sees that the
+            // text was laid out for another pane.
             DeferredPreview::Recheck => self.refresh_stale_preview(),
             DeferredPreview::Render => self.dispatch_render(),
         }
@@ -409,8 +410,8 @@ pub(super) enum GitRefresh {
     /// The pane regained focus: the user did not navigate, so they keep their place. An edit found
     /// while the preview is held waits for the next refresh.
     Focus,
-    /// A switched worktree's status arrived after the tree was shown. It comes once, so there is no
-    /// later refresh to leave anything to.
+    /// The answer to a query off the input thread, for a refresh or a switched worktree. What it finds
+    /// about the open file is done when a hold ends, not left to a refresh that may never come.
     Late,
 }
 

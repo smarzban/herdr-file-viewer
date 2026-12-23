@@ -1,5 +1,6 @@
 //! Git refreshes that run off the input thread (`set_background_refresh`): the input thread never
-//! waits, at most one query runs with one owed, and an answer that is no longer current is dropped.
+//! waits, at most one query runs for a root with one owed, and an answer that is no longer current is
+//! dropped.
 //! Git is held on a gate, so each ordering is forced rather than hoped for.
 
 mod common;
@@ -31,9 +32,18 @@ struct HeldGit {
     crash: Arc<AtomicBool>,
     entered: mpsc::Sender<()>,
     release: Mutex<mpsc::Receiver<()>>,
+    /// The repository whose HEAD a preview may ask for, and how often one did.
+    root: PathBuf,
+    heads: Arc<AtomicUsize>,
 }
 
 impl GitService for HeldGit {
+    /// However long git takes: the live service's time limit has no place in these tests.
+    fn head_unless(&self, _: &dyn Fn() -> bool) -> Option<(Option<String>, Option<String>)> {
+        self.heads.fetch_add(1, Ordering::SeqCst);
+        assert!(!self.crash.load(Ordering::SeqCst), "this query crashes");
+        Some(herdr_file_viewer::git::head_state(&self.root))
+    }
     fn status(&self) -> BTreeMap<PathBuf, Status> {
         self.asked.fetch_add(1, Ordering::SeqCst);
         assert!(!self.crash.load(Ordering::SeqCst), "this query crashes");
@@ -90,6 +100,7 @@ struct Session {
     crash: Arc<AtomicBool>,
     entered: mpsc::Receiver<()>,
     release: mpsc::Sender<()>,
+    heads: Arc<AtomicUsize>,
     dir: TempDir,
 }
 
@@ -102,7 +113,7 @@ impl Session {
         }
         let now = Arc::new(Mutex::new(BTreeMap::new()));
         let (hold, asked) = (Arc::<AtomicBool>::default(), Arc::<AtomicUsize>::default());
-        let crash = Arc::<AtomicBool>::default();
+        let (crash, heads) = (Arc::<AtomicBool>::default(), Arc::<AtomicUsize>::default());
         let (entered_tx, entered) = mpsc::channel();
         let (release, release_rx) = mpsc::channel();
         let git: Arc<dyn GitService> = Arc::new(HeldGit {
@@ -112,6 +123,8 @@ impl Session {
             crash: Arc::clone(&crash),
             entered: entered_tx,
             release: Mutex::new(release_rx),
+            root: dir.path().to_path_buf(),
+            heads: Arc::clone(&heads),
         });
         let components = Components {
             providers: Box::new(move |_| RootProviders {
@@ -137,6 +150,7 @@ impl Session {
             crash,
             entered,
             release,
+            heads,
             dir,
         };
         session.until("a.rs SyntaxContent");
@@ -317,6 +331,60 @@ fn a_crashed_query_does_not_stop_later_ones() {
     session.crash.store(false, Ordering::SeqCst);
     session.ctrl.handle_focus_gained();
     session.until("a.rs Diff");
+}
+
+/// Nor does a crash while a preview asks for its branch: the file still shows, and so does the next.
+#[test]
+fn a_crashed_branch_question_does_not_stop_the_previews() {
+    let mut session = Session::new();
+    session.hold_git();
+    session.ctrl.handle_focus_gained();
+    session.git_is_running();
+    session.crash.store(true, Ordering::SeqCst);
+    session.ctrl.handle(Intent::NavDown);
+    session.release_git();
+    session.until("b.rs SyntaxContent");
+    assert_eq!(session.heads.load(Ordering::SeqCst), 1);
+    session.ctrl.handle(Intent::NavUp);
+    session.until("a.rs SyntaxContent");
+}
+
+/// A preview asks git for its branch only while an answer is on its way, so moving through files
+/// costs no git process at any other time.
+#[test]
+fn a_preview_asks_for_its_branch_only_until_git_has_answered() {
+    for crash in [false, true] {
+        let mut session = Session::new();
+        let heads = Arc::clone(&session.heads);
+        let look_at = |session: &mut Session, step, name: &str| {
+            let before = heads.load(Ordering::SeqCst);
+            session.ctrl.handle(step);
+            let deadline = Instant::now() + PATIENCE;
+            while !session.shown().contains(name) {
+                session.ctrl.poll();
+                assert!(Instant::now() < deadline, "{name} never came");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            heads.load(Ordering::SeqCst) - before
+        };
+        assert_eq!(look_at(&mut session, Intent::NavDown, "b.rs"), 0);
+        session.hold_git();
+        session.crash.store(crash, Ordering::SeqCst);
+        session.ctrl.handle_focus_gained();
+        if !crash {
+            session.git_is_running();
+            assert_eq!(look_at(&mut session, Intent::NavUp, "a.rs"), 1);
+            session.release_git();
+        }
+        settle(&mut session.ctrl);
+        assert!(!session.ctrl.status_refresh_pending());
+        let (step, name) = if crash {
+            (Intent::NavUp, "a.rs")
+        } else {
+            (Intent::NavDown, "b.rs")
+        };
+        assert_eq!(look_at(&mut session, step, name), 0, "crash: {crash}");
+    }
 }
 
 /// The other worktree's status must not wait for a git that is still busy with the one before.
@@ -569,6 +637,8 @@ impl OnBranches {
             crash: Arc::default(),
             entered,
             release: Mutex::new(release_rx),
+            root: dir.path().to_path_buf(),
+            heads: Arc::default(),
         });
         let content = Mutex::new(Some(content));
         let mut ctrl = Controller::new(

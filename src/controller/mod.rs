@@ -139,8 +139,9 @@ const PREVIEW_SPLIT_STEP: u16 = 5;
 const SPLIT_DRAG_MIN: u16 = 10;
 /// How many columns one horizontal-scroll keypress moves the content pane.
 const HSCROLL_STEP: u16 = 8;
-/// How long a preview waits for git to name the branch it is read on. Git takes that from a file or
-/// two, so one that needs longer is stuck.
+/// How long a preview waits for git to name the branch it is read on, once git's filters are known,
+/// which has a time limit of its own. Git takes the name from a file or two, so one that needs longer
+/// is stuck.
 const BRANCH_PATIENCE: Duration = Duration::from_secs(1);
 /// How long a [`Flash`] stays at full brightness before it starts to dim.
 const FLASH_FULL: Duration = Duration::from_millis(1600);
@@ -225,6 +226,12 @@ pub trait GitService: Send + Sync {
     ) -> Option<String> {
         let _ = superseded;
         Some(self.diff_directory(rel_dir, baseline))
+    }
+    /// The branch and HEAD's commit as they are now, or `None` when git has not said so by the time
+    /// `give_up` does. The live service overrides it.
+    fn head_unless(&self, give_up: &dyn Fn() -> bool) -> Option<(Option<String>, Option<String>)> {
+        let _ = give_up;
+        None
     }
 }
 
@@ -1423,7 +1430,8 @@ impl Controller {
                 if branch_unsettled.load(Ordering::Acquire) {
                     let asked = Instant::now();
                     let give_up = || superseded() || asked.elapsed() > BRANCH_PATIENCE;
-                    if let Some((branch, _)) = crate::git::head_state_unless(&job.root, &give_up) {
+                    let ask = AssertUnwindSafe(|| git.head_unless(&give_up));
+                    if let Ok(Some((branch, _))) = std::panic::catch_unwind(ask) {
                         job.branch = branch_state(branch);
                     }
                 }
@@ -5817,6 +5825,13 @@ mod tests {
             };
             assert_eq!(at, 500 - columns, "{focus:?}");
         }
+    }
+
+    /// The longest a stuck git may keep a file from showing. `a_git_that_hangs_after_launch…` in
+    /// `tests/e2e_keyboard.rs` shows that there is an end to it.
+    #[test]
+    fn a_preview_waits_a_second_for_its_branch() {
+        assert_eq!(BRANCH_PATIENCE, Duration::from_secs(1));
     }
 
     /// The states the loop test in `app` does not reach: a switched worktree's status, the file

@@ -665,6 +665,9 @@ impl GitService for LiveGit {
             superseded,
         )
     }
+    fn head_unless(&self, give_up: &dyn Fn() -> bool) -> Option<(Option<String>, Option<String>)> {
+        git::head_state_unless(&self.repo_root, give_up)
+    }
 }
 
 /// Whether a configured renderer command invokes Delta directly. Custom tools and shell
