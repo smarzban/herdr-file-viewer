@@ -374,22 +374,40 @@ fn a_diff_can_be_given_up_on_at_every_step() {
     }
 }
 
+/// Make a file's time an hour old without changing what is in it.
+fn set_old_time(repo: &Path, file: &str) {
+    let an_hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    let handle = fs::File::options()
+        .append(true)
+        .open(repo.join(file))
+        .unwrap();
+    handle.set_modified(an_hour_ago).unwrap();
+}
+
 /// A git that is already running is stopped as well, whichever step of a folder's diff it is. Each
 /// repository here makes git hang at one of them, on a named pipe nobody writes to.
 #[cfg(unix)]
 #[test]
 fn a_git_that_hangs_is_stopped_once_its_answer_is_no_longer_wanted() {
-    for (step, pipe, tracked_change) in [
-        ("the changes", "attributes", true),
-        ("the list of new files", "exclude", false),
-        ("a new file", "attributes", false),
+    for (step, pipe, commands_before) in [
+        // Read to compare a changed file.
+        ("the changes", ".git/info/attributes", 2),
+        // Read to list what is in a folder.
+        ("the list of new files", "folder/.gitignore", 4),
+        // Read to compare a new file, once the index says that no tracked one has changed.
+        ("a new file", ".git/info/attributes", 6),
     ] {
         let repo = make_repo();
-        fs::write(repo.path().join("new.txt"), "new\n").unwrap();
-        if tracked_change {
+        fs::create_dir_all(repo.path().join("folder")).unwrap();
+        fs::write(repo.path().join("folder/new.txt"), "new\n").unwrap();
+        if step == "the changes" {
             fs::write(repo.path().join("seed.txt"), "2\n").unwrap();
+        } else {
+            // Right after a commit, git reads a file as young as the index to be sure of it.
+            set_old_time(repo.path(), "seed.txt");
+            git(repo.path(), &["add", "seed.txt"]);
         }
-        let pipe = repo.path().join(".git/info").join(pipe);
+        let pipe = repo.path().join(pipe);
         let _ = fs::remove_file(&pipe);
         fs::create_dir_all(pipe.parent().unwrap()).unwrap();
         let made = std::process::Command::new("mkfifo").arg(&pipe).status();
@@ -401,22 +419,22 @@ fn a_git_that_hangs_is_stopped_once_its_answer_is_no_longer_wanted() {
         std::thread::spawn(move || {
             // Asked this often about one git command, it is running and does not end.
             let asked = std::cell::Cell::new((0, 0));
+            let start = commands_built();
             let answer = diff_directory_unless(&root, Path::new(""), Baseline::Head, None, &|| {
                 let (command, times) = asked.get();
                 let now = commands_built();
                 asked.set((now, if now == command { times + 1 } else { 0 }));
                 asked.get().1 >= 30
             });
-            let _ = tx.send((answer, asked.get().1));
+            let _ = tx.send((answer, asked.get().1, commands_built() - start));
         });
-        let (answer, asked) = rx
+        let (answer, asked, commands) = rx
             .recv_timeout(std::time::Duration::from_secs(30))
             .unwrap_or_else(|_| panic!("{step}: git was not stopped"));
         assert_eq!(answer, None, "{step}");
-        assert!(
-            asked >= 30,
-            "{step}: git did not hang, so this shows nothing"
-        );
+        assert!(asked >= 30, "{step}: git did not hang");
+        // Each query is a filter inventory and the query itself.
+        assert_eq!(commands, commands_before + 2, "{step}: it hung elsewhere");
     }
 }
 
@@ -430,13 +448,7 @@ fn a_diff_does_not_touch_the_index() {
     git(repo.path(), &["commit", "-q", "-m", "second"]);
     fs::write(repo.path().join("other.txt"), "2\n").unwrap();
     // Same content, other time: what a formatter or a build leaves behind.
-    let an_hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
-    let seed = fs::File::options()
-        .append(true)
-        .open(repo.path().join("seed.txt"))
-        .unwrap();
-    seed.set_modified(an_hour_ago).unwrap();
-    drop(seed);
+    set_old_time(repo.path(), "seed.txt");
     let index = || fs::read(repo.path().join(".git/index")).unwrap();
     let before = index();
 
