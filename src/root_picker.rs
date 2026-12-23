@@ -13,6 +13,7 @@
 
 use crate::herdr::HerdrCli;
 use crate::prompt::PromptInput;
+use crate::text_layout::sanitize_control;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -645,7 +646,7 @@ pub fn draw(frame: &mut Frame, picker: &RootPicker, placement: Placement) {
     let shown: String = picker.input().chars().skip(skip).take(avail + 1).collect();
     let prompt = Line::from(vec![
         Span::styled(marker, Style::default().add_modifier(Modifier::BOLD)),
-        Span::raw(shown),
+        Span::raw(sanitize_control(&shown)),
     ]);
     frame.render_widget(Paragraph::new(prompt), Rect { height: 1, ..inner });
     let cursor_x = inner.x + (marker.len() + before.len() - skip) as u16;
@@ -654,7 +655,7 @@ pub fn draw(frame: &mut Frame, picker: &RootPicker, placement: Placement) {
     let mut rows: Vec<Line> = Vec::new();
     rows.push(match picker.error() {
         Some(e) => Line::styled(
-            e.to_string(),
+            sanitize_control(e),
             Style::default().fg(ratatui::style::Color::Red),
         ),
         None => Line::styled(
@@ -672,7 +673,7 @@ pub fn draw(frame: &mut Frame, picker: &RootPicker, placement: Placement) {
         } else {
             Style::default()
         };
-        rows.push(Line::styled(format!("  {m}"), style));
+        rows.push(Line::styled(format!("  {}", sanitize_control(m)), style));
     }
     if inner.height > 1 {
         let rest = Rect {
