@@ -5,6 +5,8 @@
 
 use super::*;
 use ratatui::buffer::CellWidth;
+use ratatui::style::Style;
+use ratatui::text::Span;
 
 /// Format `rel_path` plus a 1-based line selection as `"<rel>:<n>"` for a single line
 /// (`start == end`) or `"<rel>:<lo>-<hi>"` for a range, normalizing `start`/`end` to ascending
@@ -66,20 +68,23 @@ fn filter_control_keep_tabs(s: &str) -> String {
 /// position for click-drag selection. Clamps to the char count when `col` is at/past the end (a
 /// caret at end-of-line).
 ///
-/// Terminal coordinates are display cells, not character indices. Sum ratatui's cell widths so a
-/// CJK glyph consumes its two cells but remains one char-indexed selection unit. A pointer inside a
-/// multi-cell glyph resolves to the caret before it; its right boundary resolves after it.
+/// Terminal coordinates are display cells, not character indices. Sum the cells ratatui draws each
+/// grapheme in, so a CJK glyph consumes its two cells but remains one char-indexed selection unit,
+/// and an emoji made of several chars is selected whole or not at all. A pointer inside a multi-cell
+/// glyph resolves to the caret before it; its right boundary resolves after it.
 fn char_index_at_col(s: &str, col: usize) -> usize {
-    let mut used = 0;
-    for (index, ch) in s.chars().enumerate() {
-        let mut buf = [0; 4];
-        let width = ch.encode_utf8(&mut buf).cell_width() as usize;
-        if col < used + width {
-            return index;
+    let (mut used, mut index) = (0, 0);
+    for (nth, part) in s.split('\t').enumerate() {
+        index += usize::from(nth > 0); // the tab before this part, which ratatui does not draw
+        for grapheme in Span::raw(part).styled_graphemes(Style::new()) {
+            used += grapheme.symbol.cell_width() as usize;
+            if col < used {
+                return index;
+            }
+            index += grapheme.symbol.chars().count();
         }
-        used += width;
     }
-    s.chars().count()
+    index
 }
 
 impl Controller {
@@ -721,6 +726,32 @@ mod tests {
         // Leading digits equal to `n` but with no separator (code that just starts with them) →
         // unchanged, so we never eat real content.
         assert_eq!(strip_line_gutter("5000 loops", 5), "5000 loops");
+    }
+
+    /// An emoji can be several chars in one pair of cells. The caret goes before or after all of them,
+    /// so what is copied is what is marked, and the columns behind it are not counted twice.
+    #[test]
+    fn a_caret_never_lands_inside_an_emoji() {
+        let text = "a👍🏽b👩\u{200d}💻c";
+        let carets: Vec<usize> = (0..8).map(|col| char_index_at_col(text, col)).collect();
+        assert_eq!(carets, [0, 1, 1, 3, 4, 4, 7, 8]);
+        assert_eq!(char_index_at_col("\ta\tb", 0), 1, "a tab takes no cell");
+        assert_eq!(char_index_at_col("\ta\tb", 1), 3);
+
+        for line in crate::text_layout::clustered_lines() {
+            let text = filter_control_keep_tabs(&line.to_string());
+            let raw = ratatui::text::Line::raw(text.clone());
+            for col in 0..20 {
+                let caret = char_index_at_col(&text, col);
+                let at = text.char_indices().nth(caret).map_or(text.len(), |c| c.0);
+                let mut range = at..at;
+                crate::text_layout::widen_to_graphemes(
+                    &raw.spans,
+                    std::slice::from_mut(&mut range),
+                );
+                assert_eq!(range, at..at, "{text:?} at column {col}");
+            }
+        }
     }
 
     #[test]
