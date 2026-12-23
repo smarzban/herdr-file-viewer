@@ -12,8 +12,8 @@
 //! populated submodule's worktree, `core.fsmonitor` and `core.hooksPath` are neutralized,
 //! `GIT_NO_LAZY_FETCH=1` + an empty `GIT_ALLOW_PROTOCOL` + `GIT_TERMINAL_PROMPT=0` refuse
 //! promisor lazy fetches, remote transports, and terminal prompts, repo-redirecting env
-//! including `GIT_CONFIG` is scrubbed, and `GIT_OPTIONAL_LOCKS=0` keeps status/diff from
-//! writing the index (AC-N2). Paths are parsed
+//! including `GIT_CONFIG` is scrubbed, and `GIT_OPTIONAL_LOCKS=0` keeps status, and
+//! `diff.autoRefreshIndex=false` a patch diff, from writing the index (AC-N2). Paths are parsed
 //! from NUL-delimited (`-z`) output as raw bytes, so any filename — spaces, control chars,
 //! non-ASCII — maps to the real filesystem path. The host's base-branch hint is threaded
 //! through every Base query so the baseline used to *decide* Base matches the one used to
@@ -60,6 +60,10 @@ const MAX_DIFF_BYTES: u64 = 4 * 1024 * 1024; // 4 MB
 /// never displayed.
 const MAX_UNTRACKED_DIFF_FILES: usize = 512;
 
+/// The working-tree status query. `-uall` lists each untracked file individually (not a collapsed
+/// `dir/`); `-z` gives verbatim NUL-delimited paths (no quoting/escaping to misparse).
+const STATUS_ARGS: &[&str] = &["status", "--porcelain=v1", "-z", "-uall"];
+
 /// A file's git status against the working tree (AC-7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
@@ -80,9 +84,7 @@ pub enum Baseline {
 
 /// Per-file working-tree status, keyed by repo-root-relative path.
 pub fn status(repo_root: &Path) -> BTreeMap<PathBuf, Status> {
-    // -uall lists each untracked file individually (not a collapsed `dir/`); -z gives
-    // verbatim NUL-delimited paths (no quoting/escaping to misparse).
-    match run_bytes(repo_root, &["status", "--porcelain=v1", "-z", "-uall"]) {
+    match run_bytes(repo_root, STATUS_ARGS) {
         // Not a repo / git unavailable → empty (AC-26).
         None => BTreeMap::new(),
         Some(out) => parse_porcelain_status(&out),
@@ -172,7 +174,10 @@ pub fn default_baseline(resolved: &Resolved) -> Baseline {
         return Baseline::Head;
     };
     match (
-        resolve_base_branch(repo, resolved.base_branch.as_deref()),
+        resolve_base_branch(
+            &|args| run_bytes(repo, args),
+            resolved.base_branch.as_deref(),
+        ),
         current_branch(repo),
     ) {
         // On a branch other than the base/default branch → compare to the base (AC-14).
@@ -208,7 +213,7 @@ pub fn changed_set_from(
         Baseline::Head => status.clone(),
         Baseline::Base => {
             // No resolvable base → degrade to a HEAD comparison (consistent with diff()).
-            let Some(fork) = base_fork_point(repo_root, base_hint) else {
+            let Some(fork) = base_fork_point(&|args| run_bytes(repo_root, args), base_hint) else {
                 return status.clone();
             };
             // `git diff <fork>` compares the fork-point tree to the working tree, so it
@@ -248,10 +253,27 @@ pub fn diff(
     base_hint: Option<&str>,
     full_context: bool,
 ) -> String {
+    diff_unless(repo_root, path, baseline, base_hint, full_context, &|| {
+        false
+    })
+    .unwrap_or_default()
+}
+
+/// [`diff`] for a caller that may stop wanting the answer. Once `superseded` says yes, the running
+/// git is killed, no further one starts, and the answer is `None`. `superseded` must keep saying yes
+/// once it has.
+pub fn diff_unless(
+    repo_root: &Path,
+    path: &Path,
+    baseline: Baseline,
+    base_hint: Option<&str>,
+    full_context: bool,
+    superseded: &dyn Fn() -> bool,
+) -> Option<String> {
     // Never resolve a path outside the root — no arbitrary file reads, and the viewer
     // does not navigate above its root (AC-N5).
     if !is_within_root(repo_root, path) {
-        return String::new();
+        return Some(String::new());
     }
     // For the full-context (whole-file) diff, ask git for a very large unified-context window
     // so every unchanged line is emitted as context around the changes; the default (3 lines)
@@ -259,22 +281,35 @@ pub fn diff(
     let unified = full_context.then_some(FULL_CONTEXT);
     // The path is appended as a raw OsStr arg (not lossy UTF-8) so non-ASCII / non-UTF-8
     // filenames reach git verbatim and their diffs are not silently empty.
-    if is_untracked(repo_root, path) {
-        return diff_untracked(repo_root, path, unified, &|| false).unwrap_or_default();
+    if is_untracked(repo_root, path, superseded)? {
+        return diff_untracked(repo_root, path, unified, superseded);
     }
-    let against = match baseline {
-        Baseline::Head => head_or_empty_tree(repo_root),
-        Baseline::Base => {
-            base_fork_point(repo_root, base_hint).unwrap_or_else(|| head_or_empty_tree(repo_root))
-        }
-    };
+    let against = compared_with(repo_root, baseline, base_hint, superseded)?;
     let mut args = vec!["diff", "--no-ext-diff", "--no-textconv", "--no-color"];
     args.extend(unified);
     args.push(&against);
     args.push("--");
     let mut cmd = git_command(repo_root, &args);
     cmd.arg(path);
-    capture_stdout(cmd)
+    capture_diff(cmd, superseded)
+}
+
+/// What a diff against `baseline` compares the working tree with. `None` once `superseded`: a lookup
+/// that was cut short looks like one that found nothing, so its result must not be used.
+fn compared_with(
+    repo_root: &Path,
+    baseline: Baseline,
+    base_hint: Option<&str>,
+    superseded: &dyn Fn() -> bool,
+) -> Option<String> {
+    let run = |args: &[&str]| run_bytes_unless(repo_root, args, superseded);
+    let against = match baseline {
+        Baseline::Head => head_or_empty_tree(&run),
+        Baseline::Base => {
+            base_fork_point(&run, base_hint).unwrap_or_else(|| head_or_empty_tree(&run))
+        }
+    };
+    (!superseded()).then_some(against)
 }
 
 /// The `/dev/null`-vs-file `--no-index` patch for a KNOWN-untracked path (all its content shown
@@ -291,6 +326,9 @@ fn diff_untracked(
 ) -> Option<String> {
     if !is_within_root(repo_root, path) {
         return Some(String::new());
+    }
+    if superseded() {
+        return None;
     }
     let mut args = vec![
         "diff",
@@ -321,9 +359,8 @@ pub fn diff_directory(
     diff_directory_unless(repo_root, rel_dir, baseline, base_hint, &|| false).unwrap_or_default()
 }
 
-/// [`diff_directory`] for a caller that may stop wanting the answer. A folder of new files costs two
-/// git processes each, so a large one takes seconds. Once `superseded` says yes, the running git is
-/// killed, no further one starts, and the answer is `None`.
+/// [`diff_directory`] for a caller that may stop wanting the answer, on the terms of [`diff_unless`].
+/// A folder of new files costs two git processes each, so a large one takes seconds.
 pub fn diff_directory_unless(
     repo_root: &Path,
     rel_dir: &Path,
@@ -337,34 +374,23 @@ pub fn diff_directory_unless(
     if !rel_dir.as_os_str().is_empty() && !is_within_root(repo_root, rel_dir) {
         return Some(String::new());
     }
-    let against = match baseline {
-        Baseline::Head => head_or_empty_tree(repo_root),
-        Baseline::Base => {
-            base_fork_point(repo_root, base_hint).unwrap_or_else(|| head_or_empty_tree(repo_root))
-        }
-    };
-    if superseded() {
-        return None;
-    }
-    let scoped = |args: &[&str]| {
-        let mut cmd = git_command(repo_root, args);
-        // Pathspec only when scoped to a subdir; empty pathspec = whole tree.
-        if !rel_dir.as_os_str().is_empty() {
-            cmd.arg(rel_dir);
-        }
-        cmd
-    };
-    let mut output = capture_diff(
-        scoped(&[
+    let against = compared_with(repo_root, baseline, base_hint, superseded)?;
+    let mut cmd = git_command(
+        repo_root,
+        &[
             "diff",
             "--no-ext-diff",
             "--no-textconv",
             "--no-color",
             &against,
             "--",
-        ]),
-        superseded,
-    )?;
+        ],
+    );
+    // Pathspec only when scoped to a subdir; empty pathspec = whole tree.
+    if !rel_dir.as_os_str().is_empty() {
+        cmd.arg(rel_dir);
+    }
+    let mut output = capture_diff(cmd, superseded)?;
 
     // `git diff` intentionally omits untracked paths. Append each untracked descendant as a safe
     // /dev/null-vs-file patch via [`diff_untracked`] — NOT the general [`diff`], which would
@@ -372,7 +398,7 @@ pub fn diff_directory_unless(
     // second, wasted process per file).
     //
     // Two independent bounds, because they guard different resources:
-    //   • BYTES — cap the running total at [`MAX_DIFF_BYTES`] (like [`capture_stdout`] does for a
+    //   • BYTES — cap the running total at [`MAX_DIFF_BYTES`] (like [`capture_diff`] does for a
     //     single invocation) so the string can't grow oversized; the final admitted patch is
     //     trimmed to the remaining budget at a UTF-8 boundary.
     //   • COUNT — cap the number of spawned processes at [`MAX_UNTRACKED_DIFF_FILES`]; the byte cap
@@ -382,13 +408,8 @@ pub fn diff_directory_unless(
     // are the lexicographically-first ones (deterministic), not an arbitrary subset.
     let cap = MAX_DIFF_BYTES as usize;
     let mut spawned = 0usize;
-    let mut status = scoped(&["status", "--porcelain=v1", "-z", "-uall", "--"]);
-    let status = match crate::proc::capture(&mut status, u64::MAX, superseded) {
-        Ok(captured) if captured.success() => parse_porcelain_status(&captured.stdout),
-        Ok(_) | Err(CaptureError::NotStarted) => BTreeMap::new(),
-        Err(CaptureError::GaveUp) => return None,
-    };
-    for (path, state) in status {
+    let status = run_bytes_unless(repo_root, STATUS_ARGS, superseded);
+    for (path, state) in parse_porcelain_status(&status.unwrap_or_default()) {
         if cap.saturating_sub(output.len()) == 0 || spawned >= MAX_UNTRACKED_DIFF_FILES {
             break;
         }
@@ -398,9 +419,6 @@ pub fn diff_directory_unless(
             continue;
         }
         spawned += 1;
-        if superseded() {
-            return None;
-        }
         let file_diff = diff_untracked(repo_root, &path, None, superseded)?;
         if file_diff.is_empty() {
             continue;
@@ -414,7 +432,7 @@ pub fn diff_directory_unless(
         let take = file_diff.floor_char_boundary(budget.min(file_diff.len()));
         output.push_str(&file_diff[..take]);
     }
-    Some(output)
+    (!superseded()).then_some(output)
 }
 
 /// Cached answer to [`probe_attr_source`]. One probe per process; every later query reuses it.
@@ -628,7 +646,8 @@ pub fn commands_built() -> usize {
 }
 
 /// Build a `git -C <dir> <args>` command hardened for read-only use against an **untrusted**
-/// repository: `GIT_OPTIONAL_LOCKS=0` stops status/diff from writing the index (AC-N2);
+/// repository: `GIT_OPTIONAL_LOCKS=0` stops status from writing the index and
+/// `diff.autoRefreshIndex=false` a diff that shows a patch (AC-N2);
 /// `GIT_NO_LAZY_FETCH=1`, an empty `GIT_ALLOW_PROTOCOL`, and `GIT_TERMINAL_PROMPT=0` block
 /// promisor lazy fetches, remote transports, and interactive prompts; `core.fsmonitor` /
 /// `core.hooksPath` are neutralized; `diff.submodule=short` keeps a nested repository from
@@ -674,6 +693,14 @@ fn git_command_with(
     // descent. Status and diff are the commands that spawn `git status` inside a populated
     // submodule; that child runs a clean filter configured only in the submodule.
     if let Some((subcommand, rest)) = args.split_first() {
+        // After a diff, git writes the file times it had to look up to the index, and
+        // `GIT_OPTIONAL_LOCKS=0` does not stop it. A diff can be killed at that moment, which would
+        // leave `index.lock` behind and make the user's next `git add` fail. The patch is the same
+        // without it. `--name-status` is never killed and needs it: it would otherwise list files
+        // of which only the time has changed.
+        if *subcommand == "diff" && !rest.contains(&"--name-status") {
+            cmd.args(["-c", "diff.autoRefreshIndex=false"]);
+        }
         cmd.arg(*subcommand);
         if *subcommand == "status" || *subcommand == "diff" {
             cmd.arg("--ignore-submodules=dirty");
@@ -685,7 +712,8 @@ fn git_command_with(
 
 /// Capture a git command's stdout (lossy) regardless of exit code, bounded to
 /// [`MAX_DIFF_BYTES`]. `git diff` exits 1 under `--no-index` *because* it found differences,
-/// so we cannot gate on success.
+/// so we cannot gate on success. `None` once `superseded` says the output is no longer wanted, with
+/// git killed and reaped.
 ///
 /// The read is bounded so a full-context diff (`-U1000000`) of a huge file — or an untracked
 /// whole-file diff — cannot buffer the entire file into memory before the render layer's cap
@@ -693,12 +721,6 @@ fn git_command_with(
 /// writing to the now-unread pipe). The render layer still truncates the visible diff and
 /// shows its notice; this bound is comfortably above that display cap, so it only limits the
 /// transient buffer (and git's work), never what the user sees.
-fn capture_stdout(cmd: Command) -> String {
-    capture_diff(cmd, &|| false).unwrap_or_default()
-}
-
-/// [`capture_stdout`] for a caller that may stop wanting the output: `None` once `superseded` says
-/// so, with git killed and reaped.
 fn capture_diff(mut cmd: Command, superseded: &dyn Fn() -> bool) -> Option<String> {
     match crate::proc::capture(&mut cmd, MAX_DIFF_BYTES, superseded) {
         Ok(captured) => Some(String::from_utf8_lossy(&captured.stdout).into_owned()),
@@ -714,15 +736,32 @@ fn run_bytes(repo_root: &Path, args: &[&str]) -> Option<Vec<u8>> {
     out.status.success().then_some(out.stdout)
 }
 
-/// Run a read-only `git` command, returning stdout as a (lossy) string. `None` on
-/// failure. Used where the output is not a list of paths.
-fn run_raw(repo_root: &Path, args: &[&str]) -> Option<String> {
-    run_bytes(repo_root, args).map(|b| String::from_utf8_lossy(&b).into_owned())
+/// [`run_bytes`] for a caller that may stop wanting the answer: `None` as well once `superseded` says
+/// so. The caller has to ask again before it reads a `None` as git's own answer.
+fn run_bytes_unless(
+    repo_root: &Path,
+    args: &[&str],
+    superseded: &dyn Fn() -> bool,
+) -> Option<Vec<u8>> {
+    if superseded() {
+        return None;
+    }
+    let captured =
+        crate::proc::capture(&mut git_command(repo_root, args), u64::MAX, superseded).ok()?;
+    captured.success().then_some(captured.stdout)
+}
+
+/// Runs one read-only git query: [`run_bytes`], or [`run_bytes_unless`], for one repository.
+type Run<'a> = &'a dyn Fn(&[&str]) -> Option<Vec<u8>>;
+
+/// The trimmed text of a query's answer (for branch names / hashes).
+fn trimmed(answer: Vec<u8>) -> String {
+    String::from_utf8_lossy(&answer).trim().to_string()
 }
 
 /// Run a read-only `git` command and trim the stdout (for branch names / hashes).
 fn run_trimmed(repo_root: &Path, args: &[&str]) -> Option<String> {
-    run_raw(repo_root, args).map(|s| s.trim().to_string())
+    run_bytes(repo_root, args).map(trimmed)
 }
 
 /// The current branch name, or `None` when detached. `pub` so the Session Controller can cache
@@ -748,8 +787,8 @@ pub fn head_state(repo_root: &Path) -> (Option<String>, Option<String>) {
 
 /// `HEAD` when it resolves, else git's empty-tree object so an unborn repo's first
 /// (staged) files still diff as additions instead of failing on `bad revision 'HEAD'`.
-fn head_or_empty_tree(repo_root: &Path) -> String {
-    if run_raw(repo_root, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_some() {
+fn head_or_empty_tree(run: Run) -> String {
+    if run(&["rev-parse", "--verify", "--quiet", "HEAD"]).is_some() {
         "HEAD".to_string()
     } else {
         EMPTY_TREE.to_string()
@@ -774,27 +813,31 @@ fn is_within_root(repo_root: &Path, path: &Path) -> bool {
 }
 
 /// Whether `path` is untracked (not in the index) but present on disk. The path is passed
-/// as a raw OsStr arg so non-UTF-8 names match the index correctly.
-fn is_untracked(repo_root: &Path, path: &Path) -> bool {
+/// as a raw OsStr arg so non-UTF-8 names match the index correctly. `None` once `superseded`.
+fn is_untracked(repo_root: &Path, path: &Path, superseded: &dyn Fn() -> bool) -> Option<bool> {
+    if superseded() {
+        return None;
+    }
     let mut cmd = git_command(repo_root, &["ls-files", "--error-unmatch", "--"]);
     cmd.arg(path);
-    let tracked = cmd.output().map(|o| o.status.success()).unwrap_or(false);
-    !tracked && repo_root.join(path).exists()
+    let tracked = match crate::proc::capture(&mut cmd, u64::MAX, superseded) {
+        Ok(captured) => captured.success(),
+        Err(CaptureError::NotStarted) => false,
+        Err(CaptureError::GaveUp) => return None,
+    };
+    Some(!tracked && repo_root.join(path).exists())
 }
 
 /// Whether a ref resolves to a commit. `--end-of-options` keeps a `-`-prefixed name from
 /// being parsed as a flag (defense-in-depth alongside [`is_safe_ref`]).
-fn ref_exists(repo_root: &Path, name: &str) -> bool {
-    run_raw(
-        repo_root,
-        &[
-            "rev-parse",
-            "--verify",
-            "--quiet",
-            "--end-of-options",
-            &format!("{name}^{{commit}}"),
-        ],
-    )
+fn ref_exists(run: Run, name: &str) -> bool {
+    run(&[
+        "rev-parse",
+        "--verify",
+        "--quiet",
+        "--end-of-options",
+        &format!("{name}^{{commit}}"),
+    ])
     .is_some()
 }
 
@@ -807,23 +850,23 @@ fn is_safe_ref(name: &str) -> bool {
 /// The base/default branch: the host's hint if it is safe and resolves, else the
 /// conventional fallback. Remote-tracking refs are included so a freshly-cloned repo or
 /// worktree whose base exists only as `origin/main` still resolves a base (AC-14).
-fn resolve_base_branch(repo_root: &Path, hint: Option<&str>) -> Option<String> {
+fn resolve_base_branch(run: Run, hint: Option<&str>) -> Option<String> {
     if let Some(h) = hint
         && is_safe_ref(h)
-        && ref_exists(repo_root, h)
+        && ref_exists(run, h)
     {
         return Some(h.to_string());
     }
     ["main", "master", "origin/main", "origin/master"]
         .into_iter()
-        .find(|c| ref_exists(repo_root, c))
+        .find(|c| ref_exists(run, c))
         .map(str::to_string)
 }
 
 /// The merge-base of the base branch and HEAD — where the body of work forks off.
-fn base_fork_point(repo_root: &Path, hint: Option<&str>) -> Option<String> {
-    let base = resolve_base_branch(repo_root, hint)?;
-    run_trimmed(repo_root, &["merge-base", &base, "HEAD"])
+fn base_fork_point(run: Run, hint: Option<&str>) -> Option<String> {
+    let base = resolve_base_branch(run, hint)?;
+    run(&["merge-base", &base, "HEAD"]).map(trimmed)
 }
 
 /// Map a 2-char porcelain code to one of the four tree statuses (AC-7).

@@ -1463,7 +1463,9 @@ fn status_mode_forces_working_tree_file_diff() {
 /// A Git stub whose directory diff goes on until it is told nobody wants it, the way a folder of
 /// thousands of new files does.
 struct EndlessDirectoryDiff {
+    root: PathBuf,
     started_tx: mpsc::Sender<()>,
+    stopped_tx: mpsc::Sender<PathBuf>,
 }
 impl GitService for EndlessDirectoryDiff {
     fn status(&self) -> BTreeMap<PathBuf, Status> {
@@ -1496,23 +1498,33 @@ impl GitService for EndlessDirectoryDiff {
             }
             std::thread::sleep(Duration::from_millis(1));
         }
+        self.stopped_tx
+            .send(self.root.clone())
+            .expect("test observes the stop");
         None
     }
 }
 
 /// Moving off a folder in the `d` view must stop its diff, not wait behind it: there is one render
-/// worker, so the next file could not show until the whole folder had been read.
+/// worker, so the next file could not show until the whole folder had been read. Switching worktree
+/// stops it too, and the new root's worker stops for the next selection just as the first one did.
 #[test]
 fn leaving_a_folder_abandons_its_diff_and_shows_the_next_file() {
-    let dir = TempDir::new();
-    std::fs::create_dir_all(dir.path().join("src")).unwrap();
-    std::fs::write(dir.path().join("src/a.rs"), "a\n").unwrap();
-    std::fs::write(dir.path().join("src/b.rs"), "b\n").unwrap();
+    let roots = [TempDir::new(), TempDir::new()];
+    for root in &roots {
+        common::git(root.path(), &["init", "-q", "-b", "main"]);
+        std::fs::create_dir_all(root.path().join("src")).unwrap();
+        std::fs::write(root.path().join("src/a.rs"), "a\n").unwrap();
+        std::fs::write(root.path().join("src/b.rs"), "b\n").unwrap();
+    }
     let (started_tx, started_rx) = mpsc::channel();
+    let (stopped_tx, stopped_rx) = mpsc::channel();
     let components = Components {
-        providers: Box::new(move |_resolved| RootProviders {
+        providers: Box::new(move |resolved| RootProviders {
             git: Arc::new(EndlessDirectoryDiff {
+                root: resolved.root.clone(),
                 started_tx: started_tx.clone(),
+                stopped_tx: stopped_tx.clone(),
             }),
             content: Box::new(EchoDiffContent),
         }),
@@ -1521,7 +1533,7 @@ fn leaving_a_folder_abandons_its_diff_and_shows_the_next_file() {
         renderers: None,
     };
     let mut ctrl = Controller::new(
-        common::resolved(dir.path().to_path_buf(), true),
+        common::resolved(roots[0].path().to_path_buf(), true),
         Baseline::Head,
         components,
     );
@@ -1534,20 +1546,48 @@ fn leaving_a_folder_abandons_its_diff_and_shows_the_next_file() {
         }
         panic!("{name} is not in the tree");
     };
-    ctrl.handle(Intent::ToggleStatusMode);
-    select(&mut ctrl, "src", Intent::NavUp);
-    started_rx
-        .recv_timeout(Duration::from_secs(10))
-        .expect("the folder's diff is running");
-
-    // Twice in a row, so stopping one diff leaves the worker able to stop the next.
-    for file in ["a.rs", "b.rs"] {
-        select(&mut ctrl, file, Intent::NavDown);
-        await_contains(&mut ctrl, &format!("diff=FILEDIFF:src/{file}"));
-        select(&mut ctrl, "src", Intent::NavUp);
+    let await_file = |ctrl: &mut Controller| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !ctrl
+            .tree()
+            .visible_nodes()
+            .iter()
+            .any(|row| row.path.ends_with("src/a.rs"))
+        {
+            assert!(Instant::now() < deadline, "the changed files never came");
+            ctrl.poll();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let started = || {
         started_rx
             .recv_timeout(Duration::from_secs(10))
-            .expect("the folder's diff runs again when it is selected again");
+            .expect("the folder's diff is running")
+    };
+    for (visit, root) in roots.iter().enumerate() {
+        if visit > 0 {
+            let old_root = ctrl.root().to_path_buf();
+            // Every earlier diff has said so by now: the one still running came after them.
+            while stopped_rx.try_recv().is_ok() {}
+            ctrl.re_root(root.path());
+            while stopped_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the old root's folder diff is told to stop")
+                != old_root
+            {}
+            await_file(&mut ctrl); // the new root's status comes in on its own thread
+        } else {
+            ctrl.handle(Intent::ToggleStatusMode);
+        }
+        select(&mut ctrl, "src", Intent::NavUp);
+        started();
+        // Twice in a row, so stopping one diff leaves the worker able to stop the next.
+        for file in ["a.rs", "b.rs"] {
+            select(&mut ctrl, file, Intent::NavDown);
+            await_contains(&mut ctrl, &format!("diff=FILEDIFF:src/{file}"));
+            select(&mut ctrl, "src", Intent::NavUp);
+            started();
+        }
     }
 }
 
