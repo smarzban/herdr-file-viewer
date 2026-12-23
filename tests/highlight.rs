@@ -3,7 +3,7 @@
 //! We build small `Line`s from `Span`s with known styles and assert on the
 //! output spans' content + style produced by `highlight::apply`.
 
-use ratatui::style::{Color, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
 use herdr_file_viewer::highlight::{CURRENT_HIGHLIGHT, HIGHLIGHT, apply};
@@ -264,5 +264,153 @@ fn matches_on_different_lines() {
     assert_eq!(
         out[1].spans[1].style,
         Style::default().patch(CURRENT_HIGHLIGHT)
+    );
+}
+
+/// A small deterministic generator, so a failure names a seed that reproduces it.
+struct Rng(u64);
+impl Rng {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        ((self.0 >> 33) as usize) % n.max(1)
+    }
+}
+
+/// `apply` against a model that knows nothing of how it walks: every byte takes the style of the
+/// match covering it, and a line is cut at exactly the original span edges plus the match edges.
+/// Lines mix one- to four-byte characters; matches include unusable ones and arrive in any order.
+#[test]
+fn highlighting_matches_a_per_byte_model_on_generated_lines() {
+    let alphabet = ["a", "b", " ", "é", "漢", "🦀", "e\u{301}"];
+    let base = [
+        Style::default(),
+        Style::new().fg(Color::Red),
+        Style::new().add_modifier(Modifier::BOLD),
+    ];
+    for seed in 0..4_000u64 {
+        let mut rng = Rng(seed);
+        let spans: Vec<Span<'static>> = (0..rng.below(6))
+            .map(|_| {
+                let text: String = (0..rng.below(7))
+                    .map(|_| alphabet[rng.below(alphabet.len())])
+                    .collect();
+                Span::styled(text, base[rng.below(base.len())])
+            })
+            .collect();
+        let text: String = spans.iter().map(|s| s.content.as_ref()).collect();
+        let byte_styles: Vec<Style> = spans
+            .iter()
+            .flat_map(|s| std::iter::repeat_n(s.style, s.content.len()))
+            .collect();
+
+        // Disjoint candidate ranges in order, a few of them unusable, then shuffled.
+        let (mut matches, mut at) = (Vec::new(), 0);
+        while at < text.len() {
+            let start = at + rng.below(4);
+            let end = start + rng.below(6);
+            matches.push(Match {
+                line: 0,
+                start,
+                end,
+            });
+            at = end.max(at + 1);
+        }
+        matches.push(Match {
+            line: 0,
+            start: text.len() + 1,
+            end: text.len() + 4,
+        });
+        matches.push(Match {
+            line: 7,
+            start: 0,
+            end: 1,
+        });
+        for i in (1..matches.len()).rev() {
+            matches.swap(i, rng.below(i + 1));
+        }
+        let current = rng.below(matches.len());
+
+        let usable = |m: &Match| {
+            m.line == 0
+                && m.start < m.end
+                && m.end <= text.len()
+                && text.is_char_boundary(m.start)
+                && text.is_char_boundary(m.end)
+        };
+        let expected_style = |byte: usize| {
+            let covering = matches
+                .iter()
+                .position(|m| usable(m) && m.start <= byte && byte < m.end);
+            match covering {
+                Some(i) if i == current => byte_styles[byte].patch(CURRENT_HIGHLIGHT),
+                Some(_) => byte_styles[byte].patch(HIGHLIGHT),
+                None => byte_styles[byte],
+            }
+        };
+        let mut expected_edges: std::collections::BTreeSet<usize> = [0, text.len()].into();
+        let mut at = 0;
+        for span in &spans {
+            at += span.content.len();
+            expected_edges.insert(at);
+        }
+        for m in matches.iter().filter(|m| usable(m)) {
+            expected_edges.extend([m.start, m.end]);
+        }
+
+        let out = apply(&[Line::from(spans)], &matches, current);
+        let mut edges: std::collections::BTreeSet<usize> = [0].into();
+        let mut at = 0;
+        for span in &out[0].spans {
+            for byte in at..at + span.content.len() {
+                assert_eq!(span.style, expected_style(byte), "seed {seed}, byte {byte}");
+            }
+            at += span.content.len();
+            edges.insert(at);
+        }
+        let painted: String = out[0].spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(painted, text, "seed {seed}");
+        assert_eq!(edges, expected_edges, "seed {seed}");
+    }
+}
+
+/// `apply` is public, so it may be handed overlapping matches the matcher never produces. The one
+/// that starts first keeps its whole range; the later one gets what is left.
+#[test]
+fn an_overlapping_match_yields_to_the_one_that_starts_first() {
+    let matches = [
+        Match {
+            line: 0,
+            start: 3,
+            end: 8,
+        },
+        Match {
+            line: 0,
+            start: 1,
+            end: 5,
+        },
+        Match {
+            line: 0,
+            start: 2,
+            end: 4,
+        },
+    ];
+    let out = apply(&[Line::raw("0123456789")], &matches, 1);
+    let pieces: Vec<(&str, Style)> = out[0]
+        .spans
+        .iter()
+        .map(|s| (s.content.as_ref(), s.style))
+        .collect();
+    let plain = Style::default();
+    assert_eq!(
+        pieces,
+        [
+            ("0", plain),
+            ("1234", plain.patch(CURRENT_HIGHLIGHT)),
+            ("567", plain.patch(HIGHLIGHT)),
+            ("89", plain),
+        ]
     );
 }

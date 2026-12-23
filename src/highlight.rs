@@ -90,7 +90,7 @@ pub fn apply(lines: &[Line<'static>], matches: &[Match], current: usize) -> Vec<
             }
 
             // Re-segment the spans.
-            let new_spans = resegment(&line.spans, &validated);
+            let new_spans = resegment(&line.spans, &sorted_disjoint(validated));
             Line {
                 spans: new_spans,
                 style: line.style,
@@ -121,98 +121,60 @@ fn validate_match_plain(plain: &str, m: &Match) -> Option<(usize, usize)> {
     Some((m.start, m.end))
 }
 
-/// Split `spans` at the boundaries implied by `intervals` (sorted `(start, end, is_current)`)
-/// and return the resulting sub-spans with highlight styles patched in.
+/// Split `spans` at the edges of `intervals` and patch the highlight styles onto the covered parts.
 ///
-/// `intervals` must all be valid (validated by `validate_match`).
+/// One forward pass: `intervals` are sorted and disjoint, so the next one that can matter never lies
+/// behind the byte cursor, and the cost is O(spans + intervals) however many share the line.
 fn resegment(spans: &[Span<'static>], intervals: &[(usize, usize, bool)]) -> Vec<Span<'static>> {
-    // Collect all boundary points from the intervals and sort them.
-    let mut boundaries: Vec<usize> = Vec::with_capacity(intervals.len() * 2);
-    for (s, e, _) in intervals {
-        boundaries.push(*s);
-        boundaries.push(*e);
-    }
-    boundaries.sort_unstable();
-    boundaries.dedup();
-
-    // Walk spans, splitting at each boundary.
-    let mut result: Vec<Span<'static>> = Vec::new();
-    let mut byte_cursor: usize = 0; // global byte offset in the plain text
+    let mut result: Vec<Span<'static>> = Vec::with_capacity(spans.len() + intervals.len() * 2);
+    let mut pending = intervals.iter().copied().peekable();
+    let mut pos: usize = 0; // global byte offset in the plain text
 
     for span in spans {
-        let span_text = span.content.as_ref();
-        let span_len = span_text.len();
-        let span_lo = byte_cursor;
-        let span_hi = byte_cursor + span_len;
-
-        // Find boundaries that fall strictly inside this span.
-        let cuts: Vec<usize> = boundaries
-            .iter()
-            .copied()
-            .filter(|&b| b > span_lo && b < span_hi)
-            .collect();
-
-        if cuts.is_empty() {
-            // No split needed — emit the whole span with the appropriate style.
-            let style = style_for_offset(span_lo, span_hi, span.style, intervals);
-            result.push(Span {
-                content: span.content.clone(),
-                style,
-            });
-        } else {
-            // Split the span at each cut point.
-            let mut pos = span_lo;
-            for &cut in &cuts {
-                if cut > pos {
-                    let sub = &span_text[(pos - span_lo)..(cut - span_lo)];
-                    let style = style_for_offset(pos, cut, span.style, intervals);
-                    result.push(Span {
-                        content: std::borrow::Cow::Owned(sub.to_owned()),
-                        style,
-                    });
-                }
-                pos = cut;
-            }
-            // Remaining part after last cut.
-            if pos < span_hi {
-                let sub = &span_text[(pos - span_lo)..(span_hi - span_lo)];
-                let style = style_for_offset(pos, span_hi, span.style, intervals);
-                result.push(Span {
-                    content: std::borrow::Cow::Owned(sub.to_owned()),
-                    style,
-                });
-            }
+        let text = span.content.as_ref();
+        let lo = pos;
+        let hi = lo + text.len();
+        if lo == hi {
+            result.push(span.clone());
+            continue;
         }
-
-        byte_cursor = span_hi;
+        while pos < hi {
+            while pending.next_if(|&(_, end, _)| end <= pos).is_some() {}
+            let (cut, style) = match pending.peek() {
+                Some(&(start, end, is_current)) if start <= pos => {
+                    let highlight = if is_current {
+                        CURRENT_HIGHLIGHT
+                    } else {
+                        HIGHLIGHT
+                    };
+                    (end.min(hi), span.style.patch(highlight))
+                }
+                Some(&(start, ..)) => (start.min(hi), span.style),
+                None => (hi, span.style),
+            };
+            let content = if pos == lo && cut == hi {
+                span.content.clone()
+            } else {
+                std::borrow::Cow::Owned(text[pos - lo..cut - lo].to_owned())
+            };
+            result.push(Span { content, style });
+            pos = cut;
+        }
     }
 
     result
 }
 
-/// Determine the effective style for the byte range `[lo, hi)` of plain text.
-///
-/// If the range is fully covered by an interval, patch the highlight onto the
-/// original span style. Otherwise keep the original style.
-///
-/// The range `[lo, hi)` is always a sub-segment of a single original span, so
-/// it cannot partially overlap an interval — it is either fully inside or fully
-/// outside every interval (boundaries were inserted at interval edges).
-fn style_for_offset(
-    lo: usize,
-    hi: usize,
-    original_style: Style,
-    intervals: &[(usize, usize, bool)],
-) -> Style {
-    for &(start, end, is_current) in intervals {
-        if lo >= start && hi <= end {
-            let highlight = if is_current {
-                CURRENT_HIGHLIGHT
-            } else {
-                HIGHLIGHT
-            };
-            return original_style.patch(highlight);
-        }
-    }
-    original_style
+/// Sort `intervals` by start and trim each to what the ones before it leave uncovered, so an
+/// earlier match wins where two overlap. [`find_matches`](crate::search::find_matches) already
+/// returns them in this form.
+fn sorted_disjoint(mut intervals: Vec<(usize, usize, bool)>) -> Vec<(usize, usize, bool)> {
+    intervals.sort_by_key(|&(start, ..)| start);
+    let mut covered = 0;
+    intervals.retain_mut(|(start, end, _)| {
+        *start = (*start).max(covered);
+        covered = covered.max(*end);
+        start < end
+    });
+    intervals
 }
