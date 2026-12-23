@@ -288,11 +288,10 @@ pub trait ContentProvider: Send {
     /// unified, `delta --side-by-side`, or a plain `git diff` passthrough (`D` cycles it).
     /// Ignored by every other mode.
     ///
-    /// `pane_width` is the pane's drawable width whenever it's known. It is passed to delta's
-    /// `--width` because the renderer is piped rather than attached to a terminal. Ignored by
-    /// every mode except Diff/FullDiff.
-    ///
-    /// `width` remains the markdown wrap width (gated by the markdown wrap preference).
+    /// `width` is the width to wrap markdown at. `pane_width` is passed to delta's `--width` because
+    /// the renderer is piped rather than attached to a terminal; it is ignored by every mode except
+    /// Diff/FullDiff. Both are `None` when the view does not depend on the pane (unwrapped markdown,
+    /// a raw diff, a code file), and before the pane is measured.
     fn render_at_width(
         &self,
         path: &Path,
@@ -2953,7 +2952,11 @@ impl Controller {
         if !wrap || lines > LONG_FILE_LINES.max(self.content_pane.rows.into()) {
             return lines; // enough to tell, without wrapping all of them once more
         }
-        self.wrapped_rows_at(self.full_text_width()).total()
+        // Lines that fill a wider pane take two rows each in this one, until they are laid out for it.
+        // What they took there says more about how long the result will be.
+        let full = self.full_text_width();
+        let wider = self.laid_out_width.filter(|width| *width > full);
+        self.wrapped_rows_at(wider.unwrap_or(full)).total()
     }
 
     fn wrapped_rows_at(&self, width: u16) -> RowMap {
@@ -4007,10 +4010,9 @@ impl Controller {
     /// The width to render the displayed file for again: beside a scrollbar when it needs one now, as
     /// its next version mostly still will.
     fn reflow_width(&self, mode: ViewMode) -> Option<u16> {
-        let settled = self.settled();
         let scrollbar = self.full_text_width() - self.text_width();
         self.pane_width(mode)
-            .map(|full| full.saturating_sub(if settled { scrollbar } else { 0 }))
+            .map(|full| full.saturating_sub(scrollbar))
     }
 
     /// Whether a `mode` render is laid out to the pane's width: rendered markdown when fit-to-pane
