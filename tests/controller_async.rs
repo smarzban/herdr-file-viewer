@@ -1063,6 +1063,7 @@ impl ContentProvider for LengthByName {
             // Two rows each in any of them.
             Some("over") => lines.extend((1..rows).map(|_| "x".repeat(2 * columns - 5))),
             Some("thou") => lines.extend((1..1_050).map(|_| "x".repeat(100))),
+            Some("fill") => lines.extend((1..12).map(|_| "x".repeat(width.unwrap_or(0).into()))),
             Some("wrap") => lines.extend((1..10).map(|_| "x".repeat(60))),
             // Fills its rows, which are too many until the pane is zoomed.
             Some("fold") => {
@@ -1369,6 +1370,39 @@ fn a_reload_keeps_the_place_at_the_end_of_a_long_file() {
     assert_eq!(renders, 1);
     assert_eq!(frames.ctrl.content_scroll(), end);
     frames.assert_laid_out_as_drawn("side.rs");
+
+    // As when a divider is dragged: the next width comes before the file is laid out for the last.
+    let (renders, _) = frames.cost(|frames| {
+        for columns in [104, 100] {
+            frames.terminal = FrameLoop::terminal(columns);
+            frames.frame();
+        }
+    });
+    assert_eq!(renders, 2);
+    assert_eq!(frames.ctrl.content_scroll(), end);
+}
+
+/// A renderer fills its lines up to the width, so in a narrower pane each takes a second row until the
+/// file is laid out again. That must not pass for a longer file.
+#[test]
+fn a_narrower_pane_does_not_give_a_short_file_a_scrollbar() {
+    let mut frames = FrameLoop::new(&["fill.md"], 130);
+    let has_scrollbar = |frames: &FrameLoop| {
+        let buffer = frames.terminal.backend().buffer();
+        buffer.content().iter().any(|cell| cell.symbol() == "▐")
+    };
+    assert!(!has_scrollbar(&frames));
+    let mut flashed = false;
+    let (renders, _) = frames.cost(|frames| {
+        frames.terminal = FrameLoop::terminal(120);
+        while frames.frame() {
+            flashed |= has_scrollbar(frames);
+        }
+        flashed |= has_scrollbar(frames);
+    });
+    assert!(!flashed);
+    assert_eq!(renders, 1);
+    frames.assert_laid_out_as_drawn("fill.md");
 }
 
 /// Whether a wrapped file has a scrollbar depends on the file and the pane, not on the frame before.
