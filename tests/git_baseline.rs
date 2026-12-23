@@ -374,6 +374,52 @@ fn a_diff_can_be_given_up_on_at_every_step() {
     }
 }
 
+/// A git that is already running is stopped as well, whichever step of a folder's diff it is. Each
+/// repository here makes git hang at one of them, on a named pipe nobody writes to.
+#[cfg(unix)]
+#[test]
+fn a_git_that_hangs_is_stopped_once_its_answer_is_no_longer_wanted() {
+    for (step, pipe, tracked_change) in [
+        ("the changes", "attributes", true),
+        ("the list of new files", "exclude", false),
+        ("a new file", "attributes", false),
+    ] {
+        let repo = make_repo();
+        fs::write(repo.path().join("new.txt"), "new\n").unwrap();
+        if tracked_change {
+            fs::write(repo.path().join("seed.txt"), "2\n").unwrap();
+        }
+        let pipe = repo.path().join(".git/info").join(pipe);
+        let _ = fs::remove_file(&pipe);
+        fs::create_dir_all(pipe.parent().unwrap()).unwrap();
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
+
+        // On its own thread, so that a git that is not stopped fails the test and does not hang it.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let root = repo.path().to_path_buf();
+        std::thread::spawn(move || {
+            // Asked this often about one git command, it is running and does not end.
+            let asked = std::cell::Cell::new((0, 0));
+            let answer = diff_directory_unless(&root, Path::new(""), Baseline::Head, None, &|| {
+                let (command, times) = asked.get();
+                let now = commands_built();
+                asked.set((now, if now == command { times + 1 } else { 0 }));
+                asked.get().1 >= 30
+            });
+            let _ = tx.send((answer, asked.get().1));
+        });
+        let (answer, asked) = rx
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .unwrap_or_else(|_| panic!("{step}: git was not stopped"));
+        assert_eq!(answer, None, "{step}");
+        assert!(
+            asked >= 30,
+            "{step}: git did not hang, so this shows nothing"
+        );
+    }
+}
+
 /// After a diff, git writes the file times it had to look up to the index. A diff that is killed at
 /// that moment would leave `index.lock` behind, and the user's next `git add` would fail.
 #[test]

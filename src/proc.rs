@@ -126,7 +126,7 @@ pub fn capture(
     if give_up() {
         return Err(CaptureError::GaveUp);
     }
-    let captured = run_to_the_end(cmd, cap, give_up)?;
+    let captured = run_to_the_end(cmd, cap, give_up, EXIT_GRACE)?;
     if give_up() {
         return Err(CaptureError::GaveUp);
     }
@@ -141,6 +141,7 @@ fn run_to_the_end(
     cmd: &mut Command,
     cap: u64,
     give_up: &dyn Fn() -> bool,
+    exit_grace: Duration,
 ) -> Result<Captured, CaptureError> {
     let mut child = cmd
         .stdin(Stdio::null())
@@ -196,7 +197,7 @@ fn run_to_the_end(
                     status: Some(status),
                 });
             }
-            Ok(None) if !give_up() => sleep_before_next_poll(started, started + EXIT_GRACE),
+            Ok(None) if !give_up() => sleep_before_next_poll(started, started + exit_grace),
             Ok(None) => {
                 let _ = terminate_and_reap(&mut child);
                 return Err(CaptureError::GaveUp);
@@ -209,7 +210,7 @@ fn run_to_the_end(
                 });
             }
         }
-        if started.elapsed() >= EXIT_GRACE {
+        if started.elapsed() >= exit_grace {
             let status = terminate_and_reap(&mut child);
             return Ok(Captured { stdout, status });
         }
@@ -448,6 +449,24 @@ mod tests {
                 let pid = pid_in(&file.0).expect("the script wrote its process id");
                 assert!(!is_running(&pid), "{name}: the child is still there");
             }
+        }
+
+        /// Nor may it wait for good on a child that has closed its output and stays, when the answer
+        /// is still wanted. The answer is whole, but the child has not said that it succeeded.
+        #[test]
+        fn capture_ends_a_child_that_stays_after_closing_its_output() {
+            assert_eq!(EXIT_GRACE, Duration::from_secs(5));
+            let file = PidFile::new("stays");
+            let script = "echo $$ > \"$1\"; echo said; exec >&-; exec sleep 60";
+            let started = Instant::now();
+            let grace = Duration::from_millis(100);
+            let captured = run_to_the_end(&mut shell(script, &file.0), u64::MAX, &|| false, grace)
+                .expect("the shell runs");
+            assert_did_not_wait_out_the_child(started);
+            assert_eq!(captured.stdout, b"said\n");
+            assert!(!captured.success(), "{captured:?}");
+            let pid = pid_in(&file.0).expect("the script wrote its process id");
+            assert!(!is_running(&pid), "the child is still there");
         }
 
         /// A process the child leaves behind can hold the pipe for as long as it lives. The child's
