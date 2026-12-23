@@ -11,6 +11,7 @@ All notable changes to this project are documented here. The format is based on
 - `double_click_file` configures what double-clicking a file in the tree does: `"activate"` (default zoom, same as `Enter`), `"open_with_app"` (same as `O`), or `"open_in_editor"` (same as `e`); folders always keep expand/collapse. Thanks @erkobg for the request (#232) → [configuration](docs/configuration.md) · [keys](docs/keys.md#mouse)
 
 ### Changed
+- Scrolling a long file no longer slows down with its length, wrapped or not. → [usage](docs/usage.md#viewing-a-file)
 - The `f` finder now ranks matches with fzf-style scoring: consecutive letters and word starts rank higher (e.g. `set` puts `settings.rs` above `sweet.rs`), file-name matches still outrank directory-only matches, shorter paths break ties, and case folding covers non-ASCII letters. Thanks @shakhin85 (#233) → [usage](docs/usage.md#finding-a-file-fast)
 
 ### Fixed
@@ -24,6 +25,7 @@ All notable changes to this project are documented here. The format is based on
 - A filter configured only inside a populated submodule no longer runs when the viewer reads status or a diff. Submodule worktrees are skipped during status and diff; changed submodule commits are still shown, and opening a submodule as the root inspects its files as usual. → [security](SECURITY.md) · [usage](docs/usage.md#git-awareness)
 - The `?` Keybindings list and the remappable-actions table now describe `L` as tree-scroll or line-select, and `Tab` as cycling tree, active preview, and pinned preview. → [keys](docs/keys.md) · [configuration](docs/configuration.md#keybindings)
 - With wrapping on, `:`, `/`, the scroll end and mouse selection now land on the right row in files with Chinese, Japanese or Korean text, emoji or combined characters, and on indented lines in `L`. → [usage](docs/usage.md#navigating-within-a-file)
+- The scrollbar of a wrapped file has the right size as soon as it appears, instead of after the next key press. → [usage](docs/usage.md#viewing-a-file)
 - Reading a repository's filter configuration no longer waits forever when an included file does not return. The read gives up after a short budget and git features are unavailable in that repository, rather than running git with an unknown filter set.
 - A repository `core.worktree` that points at another directory no longer becomes the viewed tree. The viewer stays on the directory that was opened. → [usage](docs/usage.md#the-tree)
 

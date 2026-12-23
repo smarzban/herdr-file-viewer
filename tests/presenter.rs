@@ -841,6 +841,34 @@ fn content_vertical_scrollbar_is_driven_by_rendered_rows_not_raw_lines() {
     );
 }
 
+/// A frame's row count comes from the frame before it, when the text may have been two columns wider.
+/// The thumb has to fit the rows drawn beside it, as nothing may cause another frame for a while.
+#[test]
+fn a_new_scrollbar_is_sized_to_the_rows_drawn_beside_it() {
+    let thumb = |rows: u16| {
+        let mut state = sample_state();
+        state.zoomed = true;
+        // Thirty lines of one row each across the whole pane, and of two beside a scrollbar.
+        state.active = PreviewProjection::new(
+            "file",
+            ratatui::text::Text::raw(vec!["x".repeat(40); 30].join("\n")),
+        );
+        state.active.wrap = true;
+        state.active.rows = rows;
+        let mut terminal = Terminal::new(TestBackend::new(42, 22)).unwrap();
+        terminal
+            .draw(|frame| {
+                draw(frame, &state);
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        (0..22).filter(|y| buffer[(40, *y)].symbol() == "▐").count()
+    };
+    let counted_beside_it = thumb(60);
+    assert!((1..20).contains(&counted_beside_it), "{counted_beside_it}");
+    assert_eq!(thumb(30), counted_beside_it);
+}
+
 #[test]
 fn tree_vertical_thumb_tracks_the_selection() {
     // Review (codex/glm): the tree's vertical thumb reflects the CURSOR position, so dragging it
