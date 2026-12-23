@@ -15,6 +15,7 @@ All notable changes to this project are documented here. The format is based on
 - The `f` finder now ranks matches with fzf-style scoring: consecutive letters and word starts rank higher (e.g. `set` puts `settings.rs` above `sweet.rs`), file-name matches still outrank directory-only matches, shorter paths break ties, and case folding covers non-ASCII letters. Thanks @shakhin85 (#233) → [usage](docs/usage.md#finding-a-file-fast)
 - The viewer opens, refreshes and shows diffs faster: it starts fewer git processes and no longer pauses after each one. → [usage](docs/usage.md#git-awareness)
 - In the `d` view, moving off a folder with many new files shows the next file at once instead of waiting for the whole folder diff. → [usage](docs/usage.md#git-awareness)
+- A long markdown file or diff renders at most twice when you select it, not three times: the scrollbar disappearing behind `Rendering…` no longer counts as a resize. → [usage](docs/usage.md#viewing-a-file)
 
 ### Fixed
 - Untrusted partial clones can no longer trigger lazy fetches or remote transport helpers (`uploadpack`, `ssh`, `ext::`) while browsing, and an inherited `GIT_CONFIG` can no longer hide repository filters from the filter inventory. → [security](SECURITY.md)
@@ -31,6 +32,7 @@ All notable changes to this project are documented here. The format is based on
 - With wrapping on, `:`, `/`, the scroll end and mouse selection now land on the right row in files with Chinese, Japanese or Korean text, emoji or combined characters, and on indented lines in `L`. → [usage](docs/usage.md#navigating-within-a-file)
 - An emoji made of several characters, such as one with a skin tone, is marked and copied as one: a search match or a selection no longer cuts it in two, and the mouse picks the character under the pointer after it. → [usage](docs/usage.md#using-the-mouse)
 - The scrollbar of a wrapped file has the right size as soon as it appears, instead of after the next key press. → [usage](docs/usage.md#viewing-a-file)
+- A markdown file that needs a scrollbar at the full width but not at the narrower one no longer renders over and over at that exact pane height.
 - Reading a repository's filter configuration no longer waits forever when an included file does not return. The read gives up after a short budget and git features are unavailable in that repository, rather than running git with an unknown filter set.
 - A repository `core.worktree` that points at another directory no longer becomes the viewed tree. The viewer stays on the directory that was opened. → [usage](docs/usage.md#the-tree)
 

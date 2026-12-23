@@ -735,6 +735,9 @@ fn content_bars(
     bar_layout(content_area, needs_v, needs_h)
 }
 
+/// The columns [`PreviewProjection::pad_left`] takes from the content pane's text.
+pub(crate) const LEFT_GAP_COLUMNS: u16 = 1;
+
 /// The gutter glyph on the marker (cursor) line — a caret so the active line is visible even with
 /// color stripped (the row also carries [`crate::highlight::CURRENT_HIGHLIGHT`]).
 const LINE_SELECT_MARKER: char = '▶';
@@ -1155,7 +1158,7 @@ fn draw_tree(frame: &mut Frame, area: Rect, state: &ViewState) {
 fn content_block(preview: &PreviewProjection) -> Block<'static> {
     let block = Block::bordered();
     if preview.pad_left {
-        block.padding(Padding::left(1))
+        block.padding(Padding::left(LEFT_GAP_COLUMNS))
     } else {
         block
     }
@@ -1526,6 +1529,15 @@ pub struct PaneGeometry {
     /// widths + `HELP_TAB_SEP`), so a click maps to the tab actually drawn. Empty when the overlay is
     /// closed. The controller hit-tests a left-click against these to switch sections (AC-10).
     pub help_tabs: Vec<(usize, Rect)>,
+}
+
+impl PaneGeometry {
+    /// The rows the content pane has under its notices, a horizontal scrollbar's included.
+    pub(crate) fn content_rows(&self) -> u16 {
+        let bottom = self.content_hbar.or(self.content_inner).map(Rect::bottom);
+        let top = self.content_inner.map(|text| text.y);
+        bottom.unwrap_or(0).saturating_sub(top.unwrap_or(0))
+    }
 }
 
 /// Compute the [`PaneGeometry`] for hit-testing the current frame — the same layout [`draw`]

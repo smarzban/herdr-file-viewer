@@ -345,8 +345,8 @@ fn draw_if_needed<B: Backend>(
             // live layout. `true` means a deferred launch-open zoom armed, a post-draw clamp
             // adjusted an offset, or hiding a pin shifted focus — paint again so the screen
             // reflects the updated state.
-            need_redraw = controller.set_preview_viewports(viewports);
-            controller.set_pane_geometry(presenter::geometry(frame.area(), &view));
+            need_redraw =
+                controller.set_drawn_frame(viewports, presenter::geometry(frame.area(), &view));
         })?;
         *dirty = need_redraw;
         return Ok(true);
