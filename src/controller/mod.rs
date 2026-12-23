@@ -546,7 +546,7 @@ struct RenderJob {
     /// The width to render at, for the delegates that lay out to one: glow's `-w`, so a table fits
     /// the pane instead of being shattered by the Presenter's re-wrap, and delta's `--width`, which
     /// delta cannot detect because its stdout is a pipe. `None` when the result does not depend on
-    /// it, before the first draw has measured the pane, and when `fit` is to choose it.
+    /// it and when `fit` is to choose it, 0 before the first draw has measured the pane.
     width: Option<u16>,
     /// The pane to find the width for, trying `width` first if it is given. `None` renders at `width`
     /// and nothing else.
@@ -562,33 +562,35 @@ impl RenderJob {
     /// scrollbar, which depends on the width.
     ///
     /// The likelier width goes first, and the other only when it could change whether the file fits.
-    /// A wrong choice costs a correction once a frame shows it, never a wrong layout for good.
+    /// A frame that shows another choice corrects it. At worst a file stays two columns narrower than
+    /// it could be: one cut short, or one that delta was configured to break into columns.
     fn render(
         &self,
         content: &dyn ContentProvider,
         raw_diff: Option<&str>,
         superseded: &dyn Fn() -> bool,
     ) -> LaidOut {
-        let run = |width: Option<u16>| LaidOut {
-            result: content.render_at_width(
-                &self.path,
-                self.mode,
-                raw_diff,
+        let run = |width: Option<u16>| {
+            let known = width.filter(|width| *width > 0);
+            LaidOut {
+                result: content.render_at_width(
+                    &self.path,
+                    self.mode,
+                    raw_diff,
+                    known,
+                    known,
+                    self.diff_render_mode,
+                ),
                 width,
-                width,
-                self.diff_render_mode,
-            ),
-            width,
-            too_long_for: None,
+                rows_for_all_columns: None,
+            }
         };
         let Some(pane) = self.fit else {
             return run(self.width);
         };
-        let wrap = self.presentation.wrap();
-        let beside_bar = |laid_out| LaidOut {
-            too_long_for: Some(pane.height),
-            ..laid_out
-        };
+        let height = usize::from(pane.height);
+        let rows_to_fit =
+            |laid_out: &LaidOut| pane.rows_to_fit(&laid_out.result, self.presentation);
         // A renderer that failed or stalled is not waited for again, and a file cut short says little
         // about its length.
         let noticed = |laid_out: &LaidOut| !laid_out.result.notices.is_empty();
@@ -598,27 +600,35 @@ impl RenderJob {
         };
         if likely_long {
             let narrow = run(Some(pane.beside_bar));
-            if noticed(&narrow) {
+            if noticed(&narrow) || superseded() {
                 return narrow;
             }
-            if !pane.may_fit(&narrow.result, self.most_rows_saved(), wrap) || superseded() {
-                return beside_bar(narrow);
+            let at_least = rows_to_fit(&narrow).div_ceil(self.most_rows_saved());
+            if at_least > height {
+                return LaidOut {
+                    rows_for_all_columns: Some(at_least),
+                    ..narrow
+                };
             }
             let whole = run(Some(pane.full));
-            if noticed(&whole) || !pane.may_fit(&whole.result, 1, wrap) {
-                return beside_bar(narrow);
+            let needed = rows_to_fit(&whole);
+            if needed <= height && !noticed(&whole) {
+                return whole;
             }
-            whole
+            LaidOut {
+                rows_for_all_columns: Some(needed.max(height + 1)),
+                ..narrow
+            }
         } else {
             let whole = run(Some(pane.full));
-            if noticed(&whole) || pane.may_fit(&whole.result, 1, wrap) || superseded() {
+            let needed = rows_to_fit(&whole);
+            if noticed(&whole) || needed <= height || superseded() {
                 return whole;
             }
-            let narrow = run(Some(pane.beside_bar));
-            if noticed(&narrow) {
-                return whole;
+            LaidOut {
+                rows_for_all_columns: Some(needed),
+                ..run(Some(pane.beside_bar))
             }
-            beside_bar(narrow)
         }
     }
 
@@ -633,18 +643,14 @@ impl RenderJob {
         2 * bytes > u64::from(pane.full) * u64::from(pane.height)
     }
 
-    /// How many times fewer rows the two columns of a scrollbar can save at most.
+    /// How many times fewer rows the result can take in two columns more: twice where the renderer
+    /// breaks the lines itself, in any pane wide enough to read. A unified diff has the same lines at
+    /// every width.
     fn most_rows_saved(&self) -> usize {
-        most_rows_saved(self.mode, self.diff_render_mode)
+        let markdown = self.mode == ViewMode::RenderedMarkdown;
+        let unified = !markdown && self.diff_render_mode == DiffRenderMode::Delta;
+        if unified { 1 } else { 2 }
     }
-}
-
-/// How many times fewer rows a `mode` render can take in two columns more: twice where the renderer
-/// breaks the lines itself, in any pane wide enough to read. A unified diff has the same lines at
-/// every width.
-fn most_rows_saved(mode: ViewMode, diff_render_mode: DiffRenderMode) -> usize {
-    let unified = mode != ViewMode::RenderedMarkdown && diff_render_mode == DiffRenderMode::Delta;
-    if unified { 1 } else { 2 }
 }
 
 /// The content pane as last measured while it was drawn.
@@ -682,22 +688,23 @@ struct PaneFit {
 }
 
 impl PaneFit {
-    /// Whether `result` could do without a scrollbar if it took `fewer` times fewer rows. With 1 it
-    /// is what the Presenter decides for `result` as it is.
-    fn may_fit(&self, result: &RenderResult, fewer: usize, wrap: bool) -> bool {
-        let lines = &result.content.lines;
-        let rows = usize::from(self.height);
-        if lines.len() > fewer * rows {
-            return false; // without measuring all of a long file
-        }
-        let total = if wrap {
+    /// The rows a pane needs to show `result` in all of its columns without a scrollbar, its notices
+    /// included, by the rule the Presenter goes by.
+    fn rows_to_fit(&self, result: &RenderResult, presentation: PreviewPresentation) -> usize {
+        let (lines, wrap) = (&result.content.lines, presentation.wrap());
+        // Without measuring all of a file that is far too long as it is.
+        let long = lines.len() > 2 * usize::from(self.height);
+        let rows = if wrap && !long {
             RowMap::Wrapped(Arc::new(WrapIndex::new(lines, self.full, None))).total()
         } else {
             lines.len()
         };
-        let pane = (self.full, self.height);
-        let width = result.content.width();
-        crate::presenter::content_text_width(pane, total.div_ceil(fewer), width, wrap) == self.full
+        let sideways = if wrap || long {
+            0
+        } else {
+            crate::presenter::sideways_bar_rows(result.content.width(), self.full, wrap)
+        };
+        result.notices.len() + rows + sideways
     }
 }
 
@@ -711,8 +718,8 @@ struct LaidOut {
     result: RenderResult,
     /// The width it was rendered at.
     width: Option<u16>,
-    /// The rows it is known not to fit in at the pane's full width.
-    too_long_for: Option<u16>,
+    /// The rows it needs in all of the pane's columns, or at least needs, when they are too many.
+    rows_for_all_columns: Option<usize>,
 }
 
 /// One off-thread project-content search request. The root and ignore scope are captured when the
@@ -1064,8 +1071,9 @@ pub struct Controller {
     content_pane: ContentPane,
     /// The width the displayed file was rendered for. `None` when it does not depend on one.
     laid_out_width: Option<u16>,
-    /// The rows the displayed file is known not to fit in at the pane's full width.
-    too_long_for: Option<u16>,
+    /// The rows the displayed file needs, or at least needs, to be shown in all of the pane's columns,
+    /// once it turned out too long for them.
+    rows_for_all_columns: Option<usize>,
     /// Dedicated project-content search worker. Its sequence is bumped synchronously on every query
     /// edit, open, close, and re-root, so [`poll`](Self::poll) can discard results for a superseded
     /// query or closed modal. `project_search_latest` mirrors the sequence for the worker, whose
@@ -1311,7 +1319,7 @@ impl Controller {
             render_latest,
             content_pane: ContentPane::default(),
             laid_out_width: None,
-            too_long_for: None,
+            rows_for_all_columns: None,
             project_search_tx,
             project_search_rx,
             project_search_seq: 0,
@@ -1423,7 +1431,7 @@ impl Controller {
                     Some(LaidOut {
                         result,
                         width: None,
-                        too_long_for: None,
+                        rows_for_all_columns: None,
                     })
                 });
                 let Some(laid_out) = result else {
@@ -2176,7 +2184,7 @@ impl Controller {
         // A width-sensitive delegate must reflow to the new width, preserving scroll and search
         // (unlike a selection-change render). Only the latest render says anything about the current
         // file's scrollbar.
-        if resized {
+        if resized || shown && self.settled() && self.laid_out_for_another_pane() {
             self.rerender_after_resize();
         } else if shown
             && self.settled()
@@ -2203,6 +2211,15 @@ impl Controller {
         )
     }
 
+    /// The rows the pane needs to show the displayed text without a scrollbar, its notices included.
+    fn rows_to_fit(&self) -> usize {
+        let wrap = self.active_wrap();
+        let width = self.active_display.text().max_width();
+        self.active_display.notices().len()
+            + self.rows_without_scrollbar(wrap)
+            + crate::presenter::sideways_bar_rows(width, self.full_text_width(), wrap)
+    }
+
     /// The width the displayed text has when it needs no scrollbar.
     fn full_text_width(&self) -> u16 {
         let pad_left = self
@@ -2212,6 +2229,17 @@ impl Controller {
         self.content_pane.full_width(pad_left)
     }
 
+    /// Whether the displayed text suits neither width this pane can give it. Its render was on its way
+    /// or held back when the pane was resized, or sent before the pane was ever drawn.
+    fn laid_out_for_another_pane(&self) -> bool {
+        let full = self.full_text_width();
+        let beside_bar = full.saturating_sub(crate::presenter::SCROLLBAR_COLUMNS);
+        self.content_pane.framed
+            && self
+                .laid_out_width
+                .is_some_and(|width| width != full && width != beside_bar)
+    }
+
     /// The width to render the settled file for instead, now that it was drawn at `drawn`.
     ///
     /// Some text takes fewer rows in fewer columns. If it is too long for the full width and fits
@@ -2219,29 +2247,22 @@ impl Controller {
     /// for the other would never end. The narrower layout is complete, so it stays.
     fn corrected_width(&mut self, drawn: u16) -> Option<u16> {
         let laid_out = self.laid_out_width?;
-        let (full, rows) = (self.full_text_width(), self.content_pane.rows);
+        let full = self.full_text_width();
+        let height = usize::from(self.content_pane.height);
         if laid_out == drawn {
-            // Laid out beside a scrollbar for a pane with fewer rows than this one has. In all of the
-            // columns it may fit now.
-            let too_long_then = self.too_long_for.is_some_and(|known| known < rows);
-            return (drawn < full && too_long_then && self.may_fit_all_columns()).then_some(full);
+            // Beside a scrollbar, in a pane that has as many rows now as all of the columns took.
+            let fits_now = self.rows_for_all_columns.is_some_and(|rows| rows <= height);
+            return (drawn < full && fits_now).then_some(full);
         }
         if drawn < full {
             if laid_out == full {
-                self.too_long_for = self.too_long_for.max(Some(rows));
+                // The frame has shown that it is too long, whatever the count says.
+                self.rows_for_all_columns = Some(self.rows_to_fit().max(height + 1));
             }
-        } else if self.too_long_for >= Some(rows) {
+        } else if self.rows_for_all_columns.is_some_and(|rows| rows > height) {
             return None;
         }
         Some(drawn)
-    }
-
-    /// Whether the displayed file, laid out beside a scrollbar, could fit in all of the columns.
-    fn may_fit_all_columns(&self) -> bool {
-        let mode = self.active_display.presentation().map(|p| p.view_mode());
-        let fewer = mode.map_or(1, |mode| most_rows_saved(mode, self.diff_render_mode));
-        let total = self.rows_without_scrollbar(self.active_wrap());
-        total <= fewer * usize::from(self.content_pane.rows)
     }
 
     /// Take everything the Presenter measured while drawing one frame. Returns `true` when the run
@@ -3987,12 +4008,12 @@ impl Controller {
 
     // ---- content coordination ----------------------------------------------------------
 
-    /// All of the pane's width, for a `mode` render. `None` when the result does not depend on it, and
-    /// before the first draw has measured the pane.
+    /// All of the pane's width, for a `mode` render: 0 before the first draw has measured the pane.
+    /// `None` when the result does not depend on it.
     fn pane_width(&self, mode: ViewMode) -> Option<u16> {
         let pad_left = self.preview_presentation(mode).pad_left();
-        Some(self.content_pane.full_width(pad_left))
-            .filter(|width| *width > 0 && self.depends_on_width(mode))
+        self.depends_on_width(mode)
+            .then(|| self.content_pane.full_width(pad_left))
     }
 
     /// The pane a `mode` render finds its width for. `None` when the width does not matter to it, or
@@ -4032,7 +4053,7 @@ impl Controller {
     /// Presenter layout there (diffs/code re-wrap in the Presenter alone; `delta`'s own output
     /// is width-, not wrap-, sensitive — see [`rerender_after_resize`](Self::rerender_after_resize)).
     fn rerender_after_wrap_toggle(&mut self) {
-        self.too_long_for = None; // it takes other rows now
+        self.rows_for_all_columns = None; // it takes other rows now
         let Some(node) = self.tree.selected() else {
             return;
         };
@@ -4050,7 +4071,8 @@ impl Controller {
         self.rerender_for_width(None);
     }
 
-    /// Re-render a width-sensitive selection for the pane, or for the `corrected` width.
+    /// Re-render a width-sensitive selection for the pane, or for the `corrected` width. A file that is
+    /// to get all of the columns keeps what it has until it is known to fit in them.
     fn rerender_for_width(&mut self, corrected: Option<u16>) {
         let Some(node) = self.tree.selected() else {
             return;
@@ -4099,7 +4121,7 @@ impl Controller {
         }
         let width = corrected.or_else(|| self.reflow_width(mode));
         if corrected.is_none() {
-            self.too_long_for = None; // the text or the pane is another one now
+            self.rows_for_all_columns = None; // the text or the pane is another one now
         }
         let seq = self.next_render_seq();
         self.reflow_seq = Some(seq);
@@ -4131,7 +4153,9 @@ impl Controller {
             is_git: self.is_git_repo,
             directory_diff,
             width,
-            fit: self.pane_fit(mode).filter(|_| corrected.is_none()),
+            fit: self
+                .pane_fit(mode)
+                .filter(|pane| corrected.is_none_or(|width| width == pane.full)),
             diff_render_mode: self.diff_render_mode,
         });
         if sent.is_err() {
@@ -4174,7 +4198,7 @@ impl Controller {
         self.open_range_flash = None;
         self.preview_stamp = None;
         self.deferred_preview = DeferredPreview::None;
-        self.too_long_for = None;
+        self.rows_for_all_columns = None;
 
         let mut selected = self.tree.selected();
         // A cached row can outlive its file, or lead outside the root once a folder above it became
@@ -4279,7 +4303,7 @@ impl Controller {
             let LaidOut {
                 result,
                 width,
-                too_long_for,
+                rows_for_all_columns,
             } = laid_out;
             let seq = job.seq;
             if seq == self.latest_seq {
@@ -4326,8 +4350,8 @@ impl Controller {
                 self.active_interaction.selection = None;
                 self.laid_out_width = width;
                 // A correction says nothing new about it.
-                if same_wrap && too_long_for.is_some() {
-                    self.too_long_for = too_long_for;
+                if same_wrap && rows_for_all_columns.is_some() {
+                    self.rows_for_all_columns = rows_for_all_columns;
                 }
                 self.applied_seq = seq; // the displayed content is now this render (go-to-line guard)
                 // A reflow keeps the user's scroll position, but the reflowed body may have a
@@ -5345,8 +5369,8 @@ mod tests {
                 content.1.into_inner(),
                 laid_out.width.unwrap()
             );
-            if laid_out.too_long_for.is_some() {
-                found += ", too long";
+            if let Some(rows) = laid_out.rows_for_all_columns {
+                found += &format!(", needs {rows}");
             }
             if !laid_out.result.notices.is_empty() {
                 found += ", failed";
@@ -5358,23 +5382,25 @@ mod tests {
         assert_eq!(find(&fits, md, full, None, false), "[80] -> 80");
         assert_eq!(
             find(&long, md, full, None, false),
-            "[80, 78] -> 78, too long"
+            "[80, 78] -> 78, needs 21"
         );
         assert_eq!(find(&fits, md, narrow, None, false), "[78, 80] -> 80");
         assert_eq!(
             find(&long, md, narrow, None, false),
-            "[78, 80] -> 78, too long"
+            "[78, 80] -> 78, needs 21"
         );
+        // At least half of the 41 rows it takes in fewer columns.
         assert_eq!(
             find(&endless, md, narrow, None, false),
-            "[78] -> 78, too long"
+            "[78] -> 78, needs 21"
         );
 
         // Nobody waits for the second run any more.
         assert_eq!(find(&long, md, full, None, true), "[80] -> 80");
-        assert_eq!(find(&fits, md, narrow, None, true), "[78] -> 78, too long");
+        assert_eq!(find(&fits, md, narrow, None, true), "[78] -> 78");
 
-        // A failed run is neither repeated nor put in the place of a good one.
+        // A first run that failed is not repeated. One that failed second never takes the place of a
+        // good one that fits, and its notice takes a row too.
         assert_eq!(
             find(&failing(true, true), md, full, None, false),
             "[80] -> 80, failed"
@@ -5385,11 +5411,20 @@ mod tests {
         );
         assert_eq!(
             find(&failing(false, true), md, full, None, false),
-            "[80, 78] -> 80"
+            "[80, 78] -> 78, needs 21, failed"
         );
         assert_eq!(
             find(&failing(true, false), md, narrow, None, false),
-            "[78, 80] -> 78, too long"
+            "[78, 80] -> 78, needs 22"
+        );
+        let cut_short = Outcome {
+            rows: (5, 20),
+            failed: (true, false),
+            ..fits
+        };
+        assert_eq!(
+            find(&cut_short, md, narrow, None, false),
+            "[78, 80] -> 78, needs 21"
         );
 
         // With no width to start from, by the length of the raw diff. A unified diff is as long at
@@ -5399,15 +5434,15 @@ mod tests {
         assert_eq!(find(&fits, unified, None, short_diff, false), "[80] -> 80");
         assert_eq!(
             find(&long, unified, None, long_diff, false),
-            "[78] -> 78, too long"
+            "[78] -> 78, needs 30"
         );
         assert_eq!(
             find(&long, side, None, long_diff, false),
-            "[78, 80] -> 78, too long"
+            "[78, 80] -> 78, needs 21"
         );
         assert_eq!(
             find(&wide, unified, None, short_diff, false),
-            "[80, 78] -> 78, too long"
+            "[80, 78] -> 78, needs 21"
         );
     }
 
