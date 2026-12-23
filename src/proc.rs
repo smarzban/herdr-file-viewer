@@ -126,7 +126,7 @@ pub fn capture(
     if give_up() {
         return Err(CaptureError::GaveUp);
     }
-    let captured = run_to_the_end(cmd, cap, give_up, EXIT_GRACE)?;
+    let captured = run_to_the_end(cmd, cap, give_up)?;
     if give_up() {
         return Err(CaptureError::GaveUp);
     }
@@ -141,7 +141,6 @@ fn run_to_the_end(
     cmd: &mut Command,
     cap: u64,
     give_up: &dyn Fn() -> bool,
-    exit_grace: Duration,
 ) -> Result<Captured, CaptureError> {
     let mut child = cmd
         .stdin(Stdio::null())
@@ -187,32 +186,33 @@ fn run_to_the_end(
         let status = terminate_and_reap(&mut child);
         return Ok(Captured { stdout, status });
     }
-    // The end of its output normally means the child is exiting, but it can close stdout and stay.
+    let status = wait_for_exit(&mut child, give_up, EXIT_GRACE)?;
+    Ok(Captured { stdout, status })
+}
+
+/// Wait for a child that has closed its output. That normally means that it is exiting, but it can
+/// also stay: it is killed once `give_up` says so or `grace` is over.
+fn wait_for_exit(
+    child: &mut Child,
+    give_up: &dyn Fn() -> bool,
+    grace: Duration,
+) -> Result<Option<ExitStatus>, CaptureError> {
     let started = Instant::now();
     loop {
         match child.try_wait() {
-            Ok(Some(status)) => {
-                return Ok(Captured {
-                    stdout,
-                    status: Some(status),
-                });
-            }
-            Ok(None) if !give_up() => sleep_before_next_poll(started, started + exit_grace),
-            Ok(None) => {
-                let _ = terminate_and_reap(&mut child);
+            Ok(Some(status)) => return Ok(Some(status)),
+            Ok(None) if give_up() => {
+                let _ = terminate_and_reap(child);
                 return Err(CaptureError::GaveUp);
             }
-            Err(_) => {
-                let _ = terminate_and_reap(&mut child);
-                return Ok(Captured {
-                    stdout,
-                    status: None,
-                });
+            Ok(None) if started.elapsed() < grace => {
+                sleep_before_next_poll(started, started + grace);
             }
-        }
-        if started.elapsed() >= exit_grace {
-            let status = terminate_and_reap(&mut child);
-            return Ok(Captured { stdout, status });
+            Ok(None) => return Ok(terminate_and_reap(child)),
+            Err(_) => {
+                let _ = terminate_and_reap(child);
+                return Ok(None);
+            }
         }
     }
 }
@@ -393,6 +393,25 @@ mod tests {
         );
     }
 
+    /// A child that has closed its output is not waited for past the moment its caller gives up, nor
+    /// past the grace when the answer is still wanted. Either way it is gone afterwards.
+    #[test]
+    fn a_child_that_stays_after_its_output_is_ended() {
+        assert_eq!(EXIT_GRACE, Duration::from_secs(5));
+        for (given_up, grace) in [(true, EXIT_GRACE), (false, Duration::from_millis(100))] {
+            let mut child = fixture_command(true).spawn().expect("stalled child starts");
+            let started = Instant::now();
+            let status = wait_for_exit(&mut child, &|| given_up, grace);
+            assert_did_not_wait_out_the_child(started);
+            if given_up {
+                assert_eq!(status, Err(CaptureError::GaveUp));
+            } else {
+                assert!(status.unwrap().is_some_and(|status| !status.success()));
+            }
+            assert!(child.try_wait().unwrap().is_some(), "the child is reaped");
+        }
+    }
+
     #[cfg(unix)]
     mod with_a_shell {
         use super::*;
@@ -431,42 +450,33 @@ mod tests {
             }
         }
 
-        /// Giving up has to end the child, not only stop waiting for it: silent with its output
-        /// open, and still there after closing it.
+        /// Giving up has to end the child, not only stop waiting for it.
         #[test]
         fn capture_leaves_no_child_behind_when_it_gives_up() {
-            for (name, script) in [
-                ("silent", "echo $$ > \"$1\"; exec sleep 60"),
-                ("closed", "exec >&-; echo $$ > \"$1\"; exec sleep 60"),
-            ] {
-                let file = PidFile::new(name);
-                let started = Instant::now();
-                let result = capture(&mut shell(script, &file.0), u64::MAX, &|| {
-                    pid_in(&file.0).is_some()
-                });
-                assert_eq!(result.map(|_| ()), Err(CaptureError::GaveUp), "{name}");
-                assert_did_not_wait_out_the_child(started);
-                let pid = pid_in(&file.0).expect("the script wrote its process id");
-                assert!(!is_running(&pid), "{name}: the child is still there");
-            }
-        }
-
-        /// Nor may it wait for good on a child that has closed its output and stays, when the answer
-        /// is still wanted. The answer is whole, but the child has not said that it succeeded.
-        #[test]
-        fn capture_ends_a_child_that_stays_after_closing_its_output() {
-            assert_eq!(EXIT_GRACE, Duration::from_secs(5));
-            let file = PidFile::new("stays");
-            let script = "echo $$ > \"$1\"; echo said; exec >&-; exec sleep 60";
+            let file = PidFile::new("silent");
+            let script = "echo $$ > \"$1\"; exec sleep 60";
             let started = Instant::now();
-            let grace = Duration::from_millis(100);
-            let captured = run_to_the_end(&mut shell(script, &file.0), u64::MAX, &|| false, grace)
-                .expect("the shell runs");
+            let result = capture(&mut shell(script, &file.0), u64::MAX, &|| {
+                pid_in(&file.0).is_some()
+            });
+            assert_eq!(result.map(|_| ()), Err(CaptureError::GaveUp));
             assert_did_not_wait_out_the_child(started);
-            assert_eq!(captured.stdout, b"said\n");
-            assert!(!captured.success(), "{captured:?}");
             let pid = pid_in(&file.0).expect("the script wrote its process id");
             assert!(!is_running(&pid), "the child is still there");
+        }
+
+        /// A child can close its output and stay. Its answer is whole, but it has not said that it
+        /// succeeded.
+        #[test]
+        fn capture_does_not_take_a_child_that_never_exits_for_a_success() {
+            let captured = capture(
+                &mut shell("echo said; exec >&-; exec sleep 60", Path::new("")),
+                u64::MAX,
+                &|| false,
+            )
+            .expect("the shell runs");
+            assert_eq!(captured.stdout, b"said\n");
+            assert!(!captured.success(), "{captured:?}");
         }
 
         /// A process the child leaves behind can hold the pipe for as long as it lives. The child's
