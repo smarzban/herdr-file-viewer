@@ -4838,3 +4838,26 @@ fn a_scrolled_tree_paints_the_same_rows_as_an_unscrolled_one() {
         }
     }
 }
+
+/// Scroll offsets are 16 bits wide, so a longer tree stops scrolling there. What is drawn must stop
+/// at the same row that the geometry reports, or a click would open another file.
+#[test]
+fn a_tree_longer_than_the_scroll_range_draws_the_rows_it_reports() {
+    let mut state = sample_state();
+    state.nodes = (0..66_000)
+        .map(|i| node(&format!("/r/n{i}"), NodeKind::File, 0, false, None))
+        .collect();
+    state.selected = 65_999;
+    let area = Rect::new(0, 0, 60, 14);
+    let reported = geometry(area, &state).tree_scroll;
+    assert_eq!(reported, u16::MAX);
+    let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+    terminal
+        .draw(|f| {
+            draw(f, &state);
+        })
+        .unwrap();
+    let frame = terminal.backend().to_string();
+    let first = frame.lines().nth(1).expect("the first tree row");
+    assert!(first.contains(&format!("n{reported} ")), "{first}");
+}

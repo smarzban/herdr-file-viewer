@@ -7,7 +7,10 @@ use common::{TempDir, init_repo_with_commit};
 use herdr_file_viewer::git::Status;
 use herdr_file_viewer::tree::{Node, NodeKind, TreeModel};
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fs;
+#[cfg(unix)]
+use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 
 fn names(model: &TreeModel) -> Vec<String> {
@@ -322,9 +325,11 @@ impl Rng {
     /// Names that sort next to each other, so a prefix (`a`, `a-b`, `a.b`, `ab`) is never mistaken
     /// for a parent, and few enough that one path is often both a file and a directory.
     fn path(&mut self, max_depth: usize) -> PathBuf {
-        const NAMES: [&str; 6] = ["a", "a-b", "a.b", "ab", "B", "é"];
+        let mut names: Vec<OsString> = ["a", "a-b", "a.b", "ab", "B", "é"].map(Into::into).into();
+        #[cfg(unix)] // two names that read the same as text, and are not
+        names.extend([b"\xfe", b"\xff"].map(|raw| OsString::from_vec(raw.to_vec())));
         (0..=self.below(max_depth))
-            .map(|_| NAMES[self.below(NAMES.len())])
+            .map(|_| names[self.below(names.len())].clone())
             .collect()
     }
     fn changes(&mut self, max: usize, depth: usize) -> BTreeMap<PathBuf, Status> {
@@ -462,7 +467,11 @@ fn changed_only_rows_match_their_definition_on_generated_change_sets() {
 fn a_folder_is_dirty_exactly_when_a_change_lies_beneath_it() {
     let dir = TempDir::new();
     for seed in 0..200u64 {
-        fs::create_dir_all(dir.path().join(Rng(seed).path(3))).unwrap();
+        // macOS refuses to create a folder whose name is not text.
+        let on_disk = (seed..)
+            .map(|s| Rng(s).path(3))
+            .find(|p| p.to_str().is_some());
+        fs::create_dir_all(dir.path().join(on_disk.unwrap())).unwrap();
     }
     let mut model = TreeModel::new(dir.path());
     let mut next = 0;

@@ -863,6 +863,7 @@ impl TreeModel {
         // Relax a filter only if it still hides the target after expansion.
         if self.changed_only && !self.visible_nodes().iter().any(|n| n.path == path) {
             self.changed_only = false;
+            self.changed_children = ChildIndex::new();
         }
         if self.hide_hidden && !self.visible_nodes().iter().any(|n| n.path == path) {
             self.hide_hidden = false;
