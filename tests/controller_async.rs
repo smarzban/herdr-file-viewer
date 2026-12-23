@@ -1062,6 +1062,7 @@ impl ContentProvider for LengthByName {
         match name.get(..4) {
             // Two rows each in any of them.
             Some("over") => lines.extend((1..rows).map(|_| "x".repeat(2 * columns - 5))),
+            Some("thou") => lines.extend((1..1_050).map(|_| "x".repeat(100))),
             Some("wrap") => lines.extend((1..10).map(|_| "x".repeat(60))),
             // Fills its rows, which are too many until the pane is zoomed.
             Some("fold") => {
@@ -1398,6 +1399,13 @@ fn a_wrapped_file_has_its_scrollbar_whatever_the_pane_was_before() {
     frames.terminal = FrameLoop::terminal(100);
     frames.settle();
     assert!(!has_scrollbar(&frames), "shown again");
+
+    // A pane with more rows than a long file has lines, which wrap to twice as many.
+    let mut frames = FrameLoop::new(&["thou.rs"], 100);
+    frames.ctrl.handle(Intent::ToggleWrap);
+    frames.terminal = FrameLoop::terminal_of(100, 1_100);
+    frames.settle();
+    assert!(has_scrollbar(&frames));
 }
 
 /// A folder's diff is not rendered again for its width, so it gets that of the last frame.
