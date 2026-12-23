@@ -1998,5 +1998,7 @@ fn a_queued_line_select_never_replaces_a_modal_opened_while_its_render_is_in_fli
             "{opener:?}: the landing render replaced the open modal"
         );
         assert!(!ctrl.line_select_active(), "{opener:?}");
+        // Left queued, the entry would hold the preview for good: no reload, no reflow.
+        assert!(!ctrl.line_select_pending(), "{opener:?}: the entry stayed");
     }
 }
