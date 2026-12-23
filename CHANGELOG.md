@@ -24,6 +24,7 @@ All notable changes to this project are documented here. The format is based on
 - The `c` and `d` views stay responsive with thousands of changed files spread over many folders. → [usage](docs/usage.md#git-awareness)
 - Deleting a file elsewhere while selecting its lines with `L`, or annotating them, no longer attributes the copied reference or the note to another file. → [usage](docs/usage.md#git-awareness)
 - In the `c` and `d` views, `e`, `O` and `R` no longer open a file outside the tree when its folder was replaced by a symlink. → [usage](docs/usage.md#the-tree)
+- A file's content appears sooner after you select it, and holding `j` shows the files that load fast enough instead of only `Rendering…`. → [usage](docs/usage.md#viewing-a-file)
 - A repository can no longer run a program through a submodule `diff.external` (or, on older git, a submodule textconv) while a diff is shown. Nested submodule diffs stay a one-line gitlink summary. → [security](SECURITY.md)
 - A filter configured only inside a populated submodule no longer runs when the viewer reads status or a diff. Submodule worktrees are skipped during status and diff; changed submodule commits are still shown, and opening a submodule as the root inspects its files as usual. → [security](SECURITY.md) · [usage](docs/usage.md#git-awareness)
 - The `?` Keybindings list and the remappable-actions table now describe `L` as tree-scroll or line-select, and `Tab` as cycling tree, active preview, and pinned preview. → [keys](docs/keys.md) · [configuration](docs/configuration.md#keybindings)
