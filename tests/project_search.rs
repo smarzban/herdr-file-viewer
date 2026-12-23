@@ -468,11 +468,14 @@ fn a_crashed_scan_says_so_instead_of_reporting_no_matches() {
     );
 }
 
-/// What a crashed scan had already found stays on screen, and the next edit starts over on the same
-/// worker.
+/// What a crashed scan had already found stays on screen and opens on Enter, and the next edit
+/// starts over on the same worker.
 #[test]
 fn a_crash_keeps_the_hits_already_shown_and_the_next_query_runs() {
     let tmp = TempDir::new();
+    for name in ["0.txt", "a.txt"] {
+        std::fs::write(tmp.path().join(name), "needle\n").unwrap(); // the tree starts on the first
+    }
     let mut controller = controller(tmp.path());
     let (release_tx, release_rx) = mpsc::channel::<()>();
     let release_rx = Mutex::new(release_rx);
@@ -502,7 +505,14 @@ fn a_crash_keeps_the_hits_already_shown_and_the_next_query_runs() {
         controller.project_search_hits(),
         Some(&[hit("a.txt", 1)][..])
     );
+    controller.handle_project_search_key(key(KeyCode::Enter));
+    assert!(!controller.project_search_open(), "Enter opens the hit");
+    let selected = controller.tree().selected().expect("the hit's file");
+    assert!(selected.path.ends_with("a.txt"), "{:?}", selected.path);
 
+    controller.handle(Intent::OpenProjectSearch);
+    type_query(&mut controller, "x");
+    await_status(&mut controller, "Search stopped unexpectedly");
     type_query(&mut controller, "y");
     assert_eq!(status(&controller).as_deref(), Some("Searching…"));
     release_tx.send(()).unwrap();
