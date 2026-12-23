@@ -1926,8 +1926,10 @@ impl Controller {
 
         if let Some(line) = target.goto_line() {
             // Mirror `:` confirm: a transformed view (diff / rendered md) has no 1:1 source row,
-            // so force SyntaxContent and queue the jump for when that render lands.
-            if self.selected_view_mode() != Some(ViewMode::SyntaxContent)
+            // so force SyntaxContent and queue the jump for when that render lands. The same while a
+            // git status is on its way: it could turn the view into a diff.
+            if (self.selected_view_mode() != Some(ViewMode::SyntaxContent)
+                || self.status_refresh_pending())
                 && let Some(path) = self
                     .tree
                     .selected()

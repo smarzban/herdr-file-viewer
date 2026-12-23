@@ -14,6 +14,7 @@ use herdr_file_viewer::controller::{
 use herdr_file_viewer::git::{Baseline, Status};
 use herdr_file_viewer::infile::SearchState;
 use herdr_file_viewer::intent::Intent;
+use herdr_file_viewer::open_target::OpenTarget;
 use herdr_file_viewer::presenter::Focus;
 use herdr_file_viewer::root::Resolved;
 use herdr_file_viewer::search::Match;
@@ -1916,30 +1917,41 @@ fn late_worktree_status_keeps_a_queued_go_to_line() {
     assert!(late.ctrl.content_scroll() > 0, "the jump landed");
 }
 
-/// The same jump typed into a source file while its first render is still running. The jump asks for
-/// a line of the source, so the status must not swap in the diff it would otherwise call for.
+/// The same with a source file that is still loading, for a jump typed with `:` and one that opens
+/// a project-search hit. Both ask for a line of the source, so the status must not swap in the diff
+/// it would otherwise call for.
 #[test]
-fn late_worktree_status_keeps_a_go_to_line_typed_before_a_source_file_loaded() {
-    let mut late = LateStatus::new("b.rs", modified("b.rs"));
-    late.ctrl.handle(Intent::NavDown); // the committed file below it
-    late.next_render();
-    late.ctrl.handle(Intent::NavUp);
-    late.release.send(()).unwrap();
-    late.next_render(); // b.rs again, held open
-    assert!(late.selected("b.rs"));
-    prompt(&mut late.ctrl, Intent::OpenGoToLine, "40");
+fn late_worktree_status_keeps_a_jump_into_a_source_file_that_is_still_loading() {
+    for typed in [true, false] {
+        let mut late = LateStatus::new("b.rs", modified("b.rs"));
+        late.ctrl.handle(Intent::NavDown); // the committed file below it
+        late.next_render();
+        if typed {
+            late.ctrl.handle(Intent::NavUp);
+            prompt(&mut late.ctrl, Intent::OpenGoToLine, "40");
+        } else {
+            late.ctrl.apply_open_target(&OpenTarget {
+                path: "b.rs".into(),
+                line: Some(40),
+                end_line: None,
+            });
+        }
+        late.release.send(()).unwrap();
+        late.next_render(); // b.rs again, held open
+        assert!(late.selected("b.rs"));
 
-    late.land_status();
-    late.release.send(()).unwrap();
-    poll_until(&mut late.ctrl, Duration::from_secs(10), |c| {
-        flatten(c.content()).contains("SyntaxContent L0")
-    });
-    let scroll = late.ctrl.content_scroll();
-    assert!(scroll > 0, "the jump landed");
-    // The file did change, so it is read once more, in place.
-    assert_eq!(late.next_render(), ViewMode::SyntaxContent);
-    assert_eq!(late.ctrl.content_scroll(), scroll);
-    late.release.send(()).unwrap();
+        late.land_status();
+        late.release.send(()).unwrap();
+        poll_until(&mut late.ctrl, Duration::from_secs(10), |c| {
+            flatten(c.content()).contains("SyntaxContent L0")
+        });
+        let scroll = late.ctrl.content_scroll();
+        assert!(scroll > 0, "the jump landed, typed: {typed}");
+        // The file did change, so it is read once more, in place.
+        assert_eq!(late.next_render(), ViewMode::SyntaxContent);
+        assert_eq!(late.ctrl.content_scroll(), scroll);
+        late.release.send(()).unwrap();
+    }
 }
 
 /// The check a late status owes a held document must survive a refocus, whether that comes after the
