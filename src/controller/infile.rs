@@ -380,7 +380,7 @@ impl Controller {
         let first_line = match target {
             PreviewTarget::Active => refresh_search(
                 &mut self.active_interaction,
-                &self.active_display.content().lines,
+                &self.active_display.text().text().lines,
                 q,
             ),
             PreviewTarget::Pinned => self.pinned_snapshot.as_mut().and_then(|pin| {
@@ -405,7 +405,7 @@ impl Controller {
     ///
     /// [`refresh_search`]: Self::refresh_search
     pub(super) fn recompute_committed_search(&mut self) {
-        let lines = &self.active_display.content().lines;
+        let lines = &self.active_display.text().text().lines;
         recompute_search(&mut self.active_interaction, lines);
     }
 

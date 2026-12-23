@@ -3926,6 +3926,10 @@ fn horizontal_edge_burst_reuses_cached_width_and_skips_scans() {
     }
     assert_eq!(ctrl.extent_recomputes(), recomputes_r);
     assert_eq!(ctrl.tree().walk_counts(), walks_r);
+    assert!(
+        ctrl.view_state().active.max_width.is_some(),
+        "a frame gets the measured width too"
+    );
 }
 
 #[test]
