@@ -244,7 +244,7 @@ pub(crate) fn widen_to_graphemes(spans: &[Span<'_>], ranges: &mut [Range<usize>]
         let next = split.partition_point(|whole| whole.end <= cut);
         split.get(next).filter(|whole| whole.start < cut)
     };
-    for range in ranges.iter_mut().filter(|range| !range.is_empty()) {
+    for range in ranges.iter_mut().filter(|range| range.start < range.end) {
         range.start = around(range.start).map_or(range.start, |whole| whole.start);
         range.end = around(range.end).map_or(range.end, |whole| whole.end);
     }
