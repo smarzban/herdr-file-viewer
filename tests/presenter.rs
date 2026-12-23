@@ -841,6 +841,34 @@ fn content_vertical_scrollbar_is_driven_by_rendered_rows_not_raw_lines() {
     );
 }
 
+/// Scroll offsets are 16-bit, so a longer file can be scrolled to row 65,535 and no further. There
+/// the thumb has to be at the bottom, or it would show a way down that does not exist.
+#[test]
+fn the_thumb_reaches_the_bottom_at_the_last_offset_of_an_endless_file() {
+    let mut state = sample_state();
+    state.zoomed = true;
+    let lines = u16::MAX as usize + 5_000;
+    state.active = PreviewProjection::new("file", ratatui::text::Text::raw("x\n".repeat(lines)));
+    assert_eq!(state.active.rows, u16::MAX);
+    let mut thumb_at = |scroll: u16| {
+        state.active.scroll = scroll;
+        let mut terminal = Terminal::new(TestBackend::new(42, 22)).unwrap();
+        terminal
+            .draw(|frame| {
+                draw(frame, &state);
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let thumb: Vec<u16> = (0..22)
+            .filter(|y| buffer[(40, *y)].symbol() == "▐")
+            .collect();
+        (thumb[0], thumb[thumb.len() - 1])
+    };
+    let text_rows = 20;
+    assert_eq!(thumb_at(0).0, 1, "at the top of the track");
+    assert_eq!(thumb_at(u16::MAX - text_rows).1, text_rows, "at its bottom");
+}
+
 /// A frame's row count comes from the frame before it, when the text may have been two columns wider.
 /// The thumb has to fit the rows drawn beside it, as nothing may cause another frame for a while.
 #[test]

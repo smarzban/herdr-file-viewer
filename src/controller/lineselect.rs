@@ -249,8 +249,8 @@ impl Controller {
     /// The char caret is an index into the *displayed* line (gutter included); the copy path strips
     /// the gutter afterward. Wrap-correct: unwrapped, the column indexes the line directly; under
     /// wrap, the clicked display row is located within the line via
-    /// [`WrapIndex::row_starts`] — the same layout the content is drawn from — so the caret lands on
-    /// the character actually under the cursor.
+    /// [`WrapIndex::row_starts`], whose rows break where the drawn ones do, so the caret lands on the
+    /// character actually under the cursor.
     pub(crate) fn char_at_content_col(&self, col: u16, row: u16) -> (usize, usize) {
         if self.active_lines().is_empty() {
             return (1, 0); // no content to index (line-select can't open on an empty pane anyway)

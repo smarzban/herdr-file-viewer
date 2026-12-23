@@ -178,10 +178,14 @@ impl Opener for CountingOpener {
 }
 
 fn controller(root: &Path) -> Controller {
+    controller_with(root, || Box::new(Lines))
+}
+
+fn controller_with(root: &Path, content: fn() -> Box<dyn ContentProvider>) -> Controller {
     let components = Components {
-        providers: Box::new(|_resolved| RootProviders {
+        providers: Box::new(move |_resolved| RootProviders {
             git: Arc::new(StubGit),
-            content: Box::new(Lines),
+            content: content(),
         }),
         editor: Box::new(NoopEditor),
         clipboard: Box::new(common::RecordingClipboard::default()),
@@ -1474,6 +1478,41 @@ fn pinned_horizontal_scroll_at_a_column_edge_does_not_redraw() {
         "h off the right edge redraws"
     );
     assert!(pinned_scroll(&ctrl).1 < right);
+}
+
+/// A pin's wrapped rows are kept while it is drawn and scrolled at one width, and made anew at the
+/// next, whatever width the active preview has.
+#[test]
+fn a_wrapped_pin_keeps_its_rows_until_its_width_changes() {
+    let dir = TempDir::new();
+    let text = "one two three four five six\n".repeat(20);
+    std::fs::write(dir.path().join("preview.rs"), text).unwrap();
+    let mut ctrl = controller_with(dir.path(), || Box::new(DiskContent));
+    await_content(&mut ctrl);
+    ctrl.handle(Intent::ToggleWrap);
+    ctrl.handle(Intent::PinPreview);
+    let show_pin_at = |ctrl: &mut Controller, width| {
+        ctrl.set_preview_viewports(PreviewViewports {
+            active: (20, 4),
+            pinned: Some((width, 4)),
+        });
+    };
+    show_pin_at(&mut ctrl, 20);
+    ctrl.handle(Intent::ToggleFocus);
+    ctrl.handle(Intent::ToggleFocus);
+    assert_eq!(ctrl.focus(), Focus::Pinned);
+    for width in [8, 13, 8] {
+        show_pin_at(&mut ctrl, width);
+        let context = format!("{width} columns");
+        common::assert_rows_are_current(&ctrl.view_state().pinned.unwrap(), width, &context);
+        let laid_out = ctrl.extent_recomputes();
+        for _ in 0..5 {
+            ctrl.handle(Intent::PageDown);
+            ctrl.view_state();
+        }
+        ctrl.handle(Intent::PageUp);
+        assert_eq!(ctrl.extent_recomputes(), laid_out, "{context}");
+    }
 }
 
 #[test]

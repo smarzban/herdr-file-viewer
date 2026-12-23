@@ -2,7 +2,7 @@
 //!
 //! Row layout lives here (not on the Session Controller) so the Presenter can use it without
 //! importing from the controller — the view layer must not depend on the orchestration layer. The
-//! content pane's scroll clamp and mouse mapping (controller), its drawing and the help-overlay body
+//! content pane's scroll clamp and mouse mapping (controller), its scrollbar and the help-overlay body
 //! measurement (presenter) all go through [`RowMap`] / [`line_wrapped_rows`], so their wrapped-row
 //! counts can never drift.
 //! `sanitize_control` lives here for the same reason: the Presenter (every displayed string) and
@@ -12,6 +12,7 @@ use ratatui::buffer::CellWidth;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use std::collections::VecDeque;
+use std::ops::Range;
 use std::sync::Arc;
 
 /// The lines the line-select overlay marks (1-based, `start..=end` plus the marker). The overlay puts
@@ -46,8 +47,8 @@ enum Lead {
 ///
 /// The `reflow` module is private, so it cannot be called. This keeps its state machine step for step
 /// (including the parts that look odd, such as a wide glyph being allowed to overhang the last
-/// column), because the Presenter skips straight to the first row on screen and a count that differs
-/// from the widget's by one would draw the wrong rows.
+/// column), because everything that has to find a row goes by it, and a count that differs from the
+/// widget's by one lands on the wrong line.
 /// `wrapped_rows_match_the_widget_for_any_mix_of_graphemes` holds it to the real widget.
 struct RowBreaker {
     max: usize,
@@ -203,6 +204,52 @@ impl RowBreaker {
     }
 }
 
+/// Widen each of `ranges` (byte ranges of a line's text) to whole graphemes, as ratatui divides the
+/// line's `spans` into them.
+///
+/// An overlay splits a span where its range begins and ends, and ratatui divides every span on its
+/// own. A cut inside an emoji that is made of several characters (a skin tone, a joined family) would
+/// draw its parts side by side, wider than the whole, and the row would then break elsewhere than the
+/// [`WrapIndex`] of the untouched line says.
+pub(crate) fn widen_to_graphemes(spans: &[Span<'_>], ranges: &mut [Range<usize>]) {
+    if spans.iter().all(|span| span.content.is_ascii()) {
+        return;
+    }
+    let mut cuts: Vec<usize> = ranges.iter().flat_map(|r| [r.start, r.end]).collect();
+    cuts.sort_unstable();
+    let mut cuts = cuts.into_iter().peekable();
+    // The graphemes that a cut would split, in order.
+    let mut split: Vec<Range<usize>> = Vec::new();
+    let mut span_start = 0;
+    for span in spans {
+        let text = span.content.as_ref();
+        let mut at = 0;
+        for grapheme in Span::raw(text).styled_graphemes(Style::new()) {
+            if cuts.peek().is_none() {
+                break;
+            }
+            // ratatui leaves control characters out, so the next grapheme can start further on.
+            at += text[at..].find(grapheme.symbol).unwrap_or(0);
+            let whole = span_start + at..span_start + at + grapheme.symbol.len();
+            at += grapheme.symbol.len();
+            while let Some(cut) = cuts.next_if(|&cut| cut < whole.end) {
+                if cut > whole.start && split.last() != Some(&whole) {
+                    split.push(whole.clone());
+                }
+            }
+        }
+        span_start += text.len();
+    }
+    let around = |cut: usize| {
+        let next = split.partition_point(|whole| whole.end <= cut);
+        split.get(next).filter(|whole| whole.start < cut)
+    };
+    for range in ranges {
+        range.start = around(range.start).map_or(range.start, |whole| whole.start);
+        range.end = around(range.end).map_or(range.end, |whole| whole.end);
+    }
+}
+
 /// Wrapped rows a single rendered [`Line`] occupies at `width` columns (at least 1). A plain
 /// `ceil(width / columns)` is wrong both ways: words rarely pack flush to the column, and ratatui
 /// drops the whitespace a row breaks at.
@@ -325,6 +372,28 @@ impl RowMap {
 /// all. Neutral to the view/controller split, so both layers share one definition.
 pub(crate) fn sanitize_control(s: &str) -> String {
     s.chars().filter(|c| !c.is_control()).collect()
+}
+
+/// Lines whose emoji and marks are made of several characters, for tests of what cuts a line up.
+#[cfg(test)]
+pub(crate) fn clustered_lines() -> Vec<Line<'static>> {
+    [
+        "a👍🏽 bc 👍🏽",
+        "👩\u{200d}💻 ab👩\u{200d}💻",
+        "❤\u{fe0f}a ⚠\u{fe0f}",
+        "e\u{301}e\u{301} x",
+        "🇩🇪🇫🇷 1\u{fe0f}\u{20e3}",
+        "\t👍🏽\u{7}👍🏽",
+        "汉字 plain",
+    ]
+    .into_iter()
+    .flat_map(|text| {
+        // Once as one span, once with a span boundary inside, where ratatui divides it anyway.
+        let half = text.char_indices().nth(2).unwrap().0;
+        let split = [text[..half].to_string(), text[half..].to_string()];
+        [Line::raw(text), Line::from(split.map(Span::raw).to_vec())]
+    })
+    .collect()
 }
 
 #[cfg(test)]
@@ -589,7 +658,7 @@ mod tests {
     }
 
     /// Every row count and row start must be the widget's own, for any mix of graphemes, span
-    /// boundaries, widths and overlay columns: the Presenter draws from the row this says is first.
+    /// boundaries, widths and overlay columns.
     #[test]
     fn wrapped_rows_match_the_widget_for_any_mix_of_graphemes() {
         let mut rng = Rng(0x9e37_79b9_7f4a_7c15);

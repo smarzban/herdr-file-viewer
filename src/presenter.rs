@@ -924,40 +924,42 @@ fn apply_char_selection(
 }
 
 /// Rebuild `spans` so the chars at 0-based char indices `[lo, hi)` carry `style` (patched onto
-/// their existing style) and every other char keeps its own. Splits spans at the range boundaries,
-/// grouping consecutive same-selectedness chars so the output stays compact. Char-indexed (not
-/// byte- or column-indexed) to match the caret coordinates the controller produces.
+/// their existing style) and every other char keeps its own, splitting spans at the range
+/// boundaries. A range that begins or ends inside a grapheme is widened to all of it, so the line
+/// takes the columns it takes without the style. Char-indexed (not byte- or column-indexed) to match
+/// the caret coordinates the controller produces.
 fn patch_char_range(
     spans: &[Span<'static>],
     lo: usize,
     hi: usize,
     style: Style,
 ) -> Vec<Span<'static>> {
-    let mut out: Vec<Span<'static>> = Vec::new();
-    let mut idx = 0usize;
+    let line_chars = || spans.iter().flat_map(|span| span.content.chars());
+    let start: usize = line_chars().take(lo).map(char::len_utf8).sum();
+    let len: usize = line_chars()
+        .skip(lo)
+        .take(hi.saturating_sub(lo))
+        .map(char::len_utf8)
+        .sum();
+    let mut range = start..start + len;
+    crate::text_layout::widen_to_graphemes(spans, std::slice::from_mut(&mut range));
+
+    let mut out: Vec<Span<'static>> = Vec::with_capacity(spans.len() + 2);
+    let mut offset = 0usize;
     for s in spans {
-        let mut buf = String::new();
-        let mut buf_selected: Option<bool> = None;
-        for ch in s.content.chars() {
-            let selected = idx >= lo && idx < hi;
-            match buf_selected {
-                Some(b) if b == selected => buf.push(ch),
-                Some(b) => {
-                    out.push(styled_run(&buf, s.style, b, style));
-                    buf.clear();
-                    buf.push(ch);
-                    buf_selected = Some(selected);
-                }
-                None => {
-                    buf.push(ch);
-                    buf_selected = Some(selected);
-                }
+        let text = s.content.as_ref();
+        let start = range.start.saturating_sub(offset).min(text.len());
+        let end = range.end.saturating_sub(offset).min(text.len());
+        for (part, selected) in [
+            (&text[..start], false),
+            (&text[start..end], true),
+            (&text[end..], false),
+        ] {
+            if !part.is_empty() {
+                out.push(styled_run(part, s.style, selected, style));
             }
-            idx += 1;
         }
-        if let Some(b) = buf_selected {
-            out.push(styled_run(&buf, s.style, b, style));
-        }
+        offset += text.len();
     }
     out
 }
@@ -2939,6 +2941,8 @@ fn draw_help_overlay(frame: &mut Frame, area: Rect, help: &HelpView) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::text_layout::{clustered_lines, line_wrapped_rows};
+    use ratatui::layout::Alignment;
 
     /// Flatten a line's spans to plain text (drops styling) so a test can read the result of
     /// `patch_char_range` back as a string.
@@ -3251,12 +3255,23 @@ mod tests {
                     .collect();
                 Span::styled(text, Style::new().fg(colors[self.below(3)]))
             });
-            let line = Line::from(spans.collect::<Vec<_>>());
+            let mut line = Line::from(spans.collect::<Vec<_>>());
             if self.chance() {
-                line.style(Style::new().add_modifier(Modifier::ITALIC))
-            } else {
-                line
+                line = line.style(Style::new().add_modifier(Modifier::ITALIC));
             }
+            line.alignment = self.alignment();
+            line
+        }
+
+        /// Mostly none, as in a real preview.
+        fn alignment(&mut self) -> Option<Alignment> {
+            [
+                None,
+                None,
+                None,
+                Some(Alignment::Center),
+                Some(Alignment::Right),
+            ][self.below(5)]
         }
     }
 
@@ -3269,16 +3284,18 @@ mod tests {
         ranges: &[LineRange],
     ) {
         let annotated = apply_annotation_lines(&preview.content.lines, 0, ranges);
-        let lines = if let Some(ls) = &preview.line_select {
-            apply_line_select(&annotated, 0, ls)
+        let content = if let Some(ls) = &preview.line_select {
+            Text::from(apply_line_select(&annotated, 0, ls))
         } else if let Some(cs) = &preview.selection {
-            apply_char_selection(&annotated, 0, cs)
+            Text::from(apply_char_selection(&annotated, 0, cs))
         } else if let Some(cs) = &preview.search {
-            crate::highlight::apply(&annotated, &cs.matches, cs.current)
+            Text::from(crate::highlight::apply(&annotated, &cs.matches, cs.current))
+        } else if !ranges.is_empty() {
+            Text::from(annotated)
         } else {
-            annotated
+            (*preview.content).clone()
         };
-        let mut content = Paragraph::new(lines).scroll((preview.scroll, preview.hscroll));
+        let mut content = Paragraph::new(content).scroll((preview.scroll, preview.hscroll));
         if preview.wrap {
             content = content.wrap(Wrap { trim: false });
         }
@@ -3288,20 +3305,58 @@ mod tests {
         draw_blank_annotation_cells(frame, text, preview, ranges, &rows, every_line);
     }
 
+    /// What a frame costs must not depend on how long the file is: it builds no more lines than the
+    /// pane has rows, wherever it is scrolled to, and all of those that show.
+    #[test]
+    fn a_frame_builds_only_the_lines_that_show() {
+        let lines = vec![Line::raw("one two three four"); 1_000];
+        for (rows, rows_per_line) in [
+            (RowMap::PerLine(lines.len()), 1),
+            (
+                RowMap::Wrapped(Arc::new(WrapIndex::new(&lines, 8, None))),
+                3,
+            ),
+        ] {
+            assert_eq!(rows.total(), lines.len() * rows_per_line);
+            for height in 1..8 {
+                for scroll in [0, 1, 2, 500, rows.total() - 3, rows.total(), 60_000] {
+                    let (visible, skipped) =
+                        visible_lines(&rows, lines.len(), scroll as u16, height);
+                    let context = format!("{height} rows from {scroll}: {visible:?}");
+                    assert!(visible.len() <= height as usize, "{context}");
+                    let shown = scroll..(scroll + height as usize).min(rows.total());
+                    if !shown.is_empty() {
+                        assert_eq!(visible.start, shown.start / rows_per_line, "{context}");
+                        assert_eq!(
+                            visible.end,
+                            (shown.end - 1) / rows_per_line + 1,
+                            "{context}"
+                        );
+                        assert_eq!(skipped as usize, scroll % rows_per_line, "{context}");
+                    }
+                }
+            }
+        }
+    }
+
     /// Building only the lines on screen must draw the same cells, symbols and styles alike, as
     /// building all of them: for every overlay, wrapped or not, at any scroll offset (past the end
     /// included), pane size, gutter and mix of wide, clustered and breakable text.
     #[test]
     fn drawing_only_the_visible_lines_draws_the_same_cells_as_drawing_every_line() {
-        // A match or a caret that cuts a cluster in two re-wraps that one line, and the row count is
-        // taken before overlays. Overlays that cut text therefore run on text without clusters.
-        let whole = ["word", "a", " ", "    ", "12 ", "汉字", "é", "-"];
-        let clustered = [
+        let units = [
             "word",
+            "a",
             " ",
-            "汉",
+            "    ",
+            "12 ",
+            "汉字",
+            "é",
+            "-",
             "e\u{301}",
             "👩\u{200d}💻",
+            "👍🏽",
+            "❤\u{fe0f}",
             "\u{200b}",
             "\u{a0}",
             "🇩🇪",
@@ -3310,19 +3365,19 @@ mod tests {
         let mut scrolled_into_a_line = 0;
         for case in 0..6_000 {
             let overlay = rng.below(6);
-            let units: &[&str] = if (1..=3).contains(&overlay) {
-                &whole
-            } else {
-                &clustered
-            };
-            let lines: Vec<Line> = (0..rng.below(14)).map(|_| rng.line(units)).collect();
+            let lines: Vec<Line> = (0..rng.below(14)).map(|_| rng.line(&units)).collect();
             let (count, width, height) = (
                 lines.len(),
                 2 + rng.below(18) as u16,
                 1 + rng.below(7) as u16,
             );
             let plain_lines: Vec<String> = lines.iter().map(|line| plain(&line.spans)).collect();
-            let mut preview = PreviewProjection::new("file", Text::from(lines));
+            let mut content = Text::from(lines);
+            if rng.chance() {
+                content = content.style(Style::new().bg(Color::Green));
+                content.alignment = rng.alignment();
+            }
+            let mut preview = PreviewProjection::new("file", content);
             preview.wrap = rng.chance();
             preview.scroll = rng.below(24) as u16;
             preview.hscroll = if preview.wrap {
@@ -3342,7 +3397,8 @@ mod tests {
             };
             match overlay {
                 1 => {
-                    let query = ["word", "a", "汉", "-"][rng.below(4)];
+                    // The last four match a part of a cluster.
+                    let query = ["word", "a", "汉", "-", "💻", "👍", "❤", "🇪"][rng.below(8)];
                     let matches = crate::search::find_matches(query, &plain_lines);
                     let current = rng.below(matches.len() + 1);
                     preview.search = Some(ContentSearch { matches, current });
@@ -3408,5 +3464,104 @@ mod tests {
             scrolled_into_a_line > 200,
             "the cases must reach the middle of wrapped lines, got {scrolled_into_a_line}"
         );
+    }
+
+    /// As `highlight::a_match_on_part_of_an_emoji_does_not_change_the_rows_of_its_line`, for a
+    /// character selection.
+    #[test]
+    fn a_selection_of_part_of_an_emoji_does_not_change_the_rows_of_its_line() {
+        for line in clustered_lines() {
+            let chars = plain(&line.spans).chars().count();
+            for lo in 0..chars {
+                for hi in lo + 1..=chars {
+                    let style = crate::highlight::HIGHLIGHT;
+                    let marked = Line::from(patch_char_range(&line.spans, lo, hi, style));
+                    let context = format!("{line:?} at {lo}..{hi}");
+                    for width in 1..14 {
+                        assert_eq!(
+                            line_wrapped_rows(&marked, width),
+                            line_wrapped_rows(&line, width),
+                            "{context}, {width} columns"
+                        );
+                    }
+                    assert_eq!(plain(&marked.spans), plain(&line.spans), "{context}");
+                    let wanted: String = plain(&line.spans).chars().take(hi).skip(lo).collect();
+                    assert!(
+                        selected_text(&marked.spans, style).contains(&wanted),
+                        "{context}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The rows counted for line-select are those of the lines its overlay draws, whichever lines it
+    /// marks: a row can break at the blank before an unmarked line, never at a marked line's glyph.
+    #[test]
+    fn line_select_rows_are_those_of_the_lines_its_overlay_draws() {
+        let lines: Vec<Line> = ["  abcdefghijkl", "x", "", "    let a = 1;", " y z"]
+            .into_iter()
+            .map(Line::raw)
+            .collect();
+        for width in 1..20 {
+            for start in 1..=lines.len() {
+                for end in start..=lines.len() {
+                    for marker in [start, end] {
+                        let select = LineSelectView {
+                            marker,
+                            start,
+                            end,
+                            char_sel: None,
+                            passive: false,
+                        };
+                        let index = WrapIndex::new(&lines, width, select.marked_lines());
+                        let rows = RowMap::Wrapped(Arc::new(index));
+                        for (at, drawn) in apply_line_select(&lines, 0, &select).iter().enumerate()
+                        {
+                            assert_eq!(
+                                rows.row_of(at + 1) - rows.row_of(at),
+                                line_wrapped_rows(drawn, width.into()),
+                                "line {at} at {width} columns, {start}..={end} from {marker}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The caller's layout is used as it is when it is for the width and the marks being drawn, so a
+    /// frame does not lay the file out again, and never otherwise.
+    #[test]
+    fn only_a_layout_for_the_width_and_marks_being_drawn_is_reused() {
+        let mut preview = PreviewProjection::new("file", Text::raw("  abcdefghijkl\nx"));
+        preview.wrap = true;
+        let mut select = LineSelectView {
+            marker: 1,
+            start: 1,
+            end: 1,
+            char_sel: None,
+            passive: false,
+        };
+        preview.line_select = Some(select.clone());
+        let kept = Arc::new(WrapIndex::new(
+            &preview.content.lines,
+            10,
+            select.marked_lines(),
+        ));
+        preview.wrap_index = Some(Arc::clone(&kept));
+        let index_at = |preview: &PreviewProjection, width| {
+            preview.rows_at(width).into_wrap_index().expect("it wraps")
+        };
+        assert!(Arc::ptr_eq(&index_at(&preview, 10), &kept));
+
+        let lines = preview.content.lines.clone();
+        let fresh =
+            |width, select: &LineSelectView| WrapIndex::new(&lines, width, select.marked_lines());
+        assert_eq!(*index_at(&preview, 11), fresh(11, &select));
+        (select.marker, select.start, select.end) = (2, 2, 2);
+        preview.line_select = Some(select.clone());
+        assert_ne!(*kept, fresh(10, &select), "the marks decide the rows here");
+        assert_eq!(*index_at(&preview, 10), fresh(10, &select));
     }
 }
