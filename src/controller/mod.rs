@@ -605,7 +605,8 @@ struct ProjectSearchJob {
 /// scan runs) or the final result (`done == true`).
 struct ProjectSearchCompletion {
     seq: u64,
-    output: crate::repo_search::SearchOutput,
+    /// `None` when the scan crashed.
+    output: Option<crate::repo_search::SearchOutput>,
     done: bool,
 }
 
@@ -1371,7 +1372,7 @@ impl Controller {
                 let partial = |output: &crate::repo_search::SearchOutput| {
                     let _ = result_tx.send(ProjectSearchCompletion {
                         seq,
-                        output: output.clone(),
+                        output: Some(output.clone()),
                         done: false,
                     });
                 };
@@ -1382,9 +1383,9 @@ impl Controller {
                 let output = match std::panic::catch_unwind(AssertUnwindSafe(|| {
                     searcher(&job.request, &control)
                 })) {
-                    Ok(Some(output)) => output,
+                    Ok(Some(output)) => Some(output),
                     Ok(None) => continue, // cancelled: a newer job (or a close) superseded it
-                    Err(_) => crate::repo_search::SearchOutput::default(),
+                    Err(_) => None,
                 };
                 if result_tx
                     .send(ProjectSearchCompletion {
@@ -4247,7 +4248,10 @@ impl Controller {
             if completion.seq == self.project_search_seq
                 && let Some(state) = self.modal.project_search_mut()
             {
-                state.apply(completion.output, completion.done);
+                match completion.output {
+                    Some(output) => state.apply(output, completion.done),
+                    None => state.fail(),
+                }
                 confirm_project_search |= state.take_pending_confirm() == Some(true);
                 applied = true;
             }

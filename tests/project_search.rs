@@ -436,3 +436,34 @@ fn an_early_enter_opens_the_first_result_once_it_arrives() {
         Some("ab.txt")
     );
 }
+
+/// A scan that crashed found nothing because it stopped, not because nothing is there.
+#[test]
+fn a_crashed_scan_says_so_instead_of_reporting_no_matches() {
+    let tmp = TempDir::new();
+    let mut controller = controller(tmp.path());
+    let searcher: Searcher = Arc::new(|_: &SearchRequest, _: &SearchControl| panic!("scan"));
+    controller.set_project_searcher(searcher);
+    controller.handle(Intent::OpenProjectSearch);
+    type_query(&mut controller, "x");
+    controller.handle_project_search_key(key(KeyCode::Enter));
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while status(&controller).is_some_and(|s| s.starts_with("Searching")) {
+        controller.poll();
+        assert!(Instant::now() < deadline, "the crash was never reported");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        status(&controller).as_deref(),
+        Some("Search stopped unexpectedly")
+    );
+    assert!(
+        controller.project_search_open(),
+        "a pending Enter opens nothing"
+    );
+
+    // The next edit starts over; the worker survived.
+    controller.handle_project_search_key(key(KeyCode::Backspace));
+    assert_eq!(status(&controller), None);
+}
