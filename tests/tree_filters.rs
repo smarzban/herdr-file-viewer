@@ -325,9 +325,13 @@ impl Rng {
     /// Names that sort next to each other, so a prefix (`a`, `a-b`, `a.b`, `ab`) is never mistaken
     /// for a parent, and few enough that one path is often both a file and a directory.
     fn path(&mut self, max_depth: usize) -> PathBuf {
-        let mut names: Vec<OsString> = ["a", "a-b", "a.b", "ab", "B", "é"].map(Into::into).into();
-        #[cfg(unix)] // two names that read the same as text, and are not
-        names.extend([b"\xfe", b"\xff"].map(|raw| OsString::from_vec(raw.to_vec())));
+        // Two names that read the same as text, and are not.
+        #[cfg(unix)]
+        let raw = [b"\xfe", b"\xff"].map(|raw| OsString::from_vec(raw.to_vec()));
+        #[cfg(not(unix))]
+        let raw = [OsString::from("y"), OsString::from("z")];
+        let text = ["a", "a-b", "a.b", "ab", "B", "é"].map(OsString::from);
+        let names = [&text[..], &raw[..]].concat();
         (0..=self.below(max_depth))
             .map(|_| names[self.below(names.len())].clone())
             .collect()
