@@ -279,8 +279,9 @@ impl Rng {
     }
 }
 
-/// `apply` against a model that knows nothing of how it walks: every byte takes the style of the
-/// match covering it, and a line is cut at exactly the original span edges plus the match edges.
+/// `apply` against a model that knows nothing of how it walks: a span is cut at every match edge
+/// inside it and nowhere else, and each piece takes the style of the match covering it. An empty
+/// span stays one piece and takes the style of the first match it lies in or touches.
 /// Lines mix one- to four-byte characters; matches include unusable ones and arrive in any order.
 #[test]
 fn highlighting_matches_a_per_byte_model_on_generated_lines() {
@@ -301,10 +302,6 @@ fn highlighting_matches_a_per_byte_model_on_generated_lines() {
             })
             .collect();
         let text: String = spans.iter().map(|s| s.content.as_ref()).collect();
-        let byte_styles: Vec<Style> = spans
-            .iter()
-            .flat_map(|s| std::iter::repeat_n(s.style, s.content.len()))
-            .collect();
 
         // Disjoint candidate ranges in order, a few of them unusable, then shuffled.
         let (mut matches, mut at) = (Vec::new(), 0);
@@ -340,39 +337,47 @@ fn highlighting_matches_a_per_byte_model_on_generated_lines() {
                 && text.is_char_boundary(m.start)
                 && text.is_char_boundary(m.end)
         };
-        let expected_style = |byte: usize| {
-            let covering = matches
-                .iter()
-                .position(|m| usable(m) && m.start <= byte && byte < m.end);
+        let styled = |base: Style, from: usize, to: usize| {
+            let covering = (0..matches.len())
+                .filter(|&i| usable(&matches[i]))
+                .filter(|&i| matches[i].start <= from && to <= matches[i].end)
+                .min_by_key(|&i| matches[i].start);
             match covering {
-                Some(i) if i == current => byte_styles[byte].patch(CURRENT_HIGHLIGHT),
-                Some(_) => byte_styles[byte].patch(HIGHLIGHT),
-                None => byte_styles[byte],
+                Some(i) if i == current => base.patch(CURRENT_HIGHLIGHT),
+                Some(_) => base.patch(HIGHLIGHT),
+                None => base,
             }
         };
-        let mut expected_edges: std::collections::BTreeSet<usize> = [0, text.len()].into();
-        let mut at = 0;
+        let mut expected: Vec<(String, Style)> = Vec::new();
+        let mut lo = 0;
         for span in &spans {
-            at += span.content.len();
-            expected_edges.insert(at);
-        }
-        for m in matches.iter().filter(|m| usable(m)) {
-            expected_edges.extend([m.start, m.end]);
+            let hi = lo + span.content.len();
+            let mut edges: Vec<usize> = matches
+                .iter()
+                .filter(|m| usable(m))
+                .flat_map(|m| [m.start, m.end])
+                .filter(|&edge| lo < edge && edge < hi)
+                .chain([lo, hi])
+                .collect();
+            edges.sort_unstable();
+            if lo < hi {
+                edges.dedup();
+            }
+            for piece in edges.windows(2) {
+                expected.push((
+                    text[piece[0]..piece[1]].to_owned(),
+                    styled(span.style, piece[0], piece[1]),
+                ));
+            }
+            lo = hi;
         }
 
-        let out = apply(&[Line::from(spans)], &matches, current);
-        let mut edges: std::collections::BTreeSet<usize> = [0].into();
-        let mut at = 0;
-        for span in &out[0].spans {
-            for byte in at..at + span.content.len() {
-                assert_eq!(span.style, expected_style(byte), "seed {seed}, byte {byte}");
-            }
-            at += span.content.len();
-            edges.insert(at);
-        }
-        let painted: String = out[0].spans.iter().map(|s| s.content.as_ref()).collect();
-        assert_eq!(painted, text, "seed {seed}");
-        assert_eq!(edges, expected_edges, "seed {seed}");
+        let out: Vec<(String, Style)> = apply(&[Line::from(spans)], &matches, current)[0]
+            .spans
+            .iter()
+            .map(|s| (s.content.to_string(), s.style))
+            .collect();
+        assert_eq!(out, expected, "seed {seed}");
     }
 }
 

@@ -134,12 +134,9 @@ fn resegment(spans: &[Span<'static>], intervals: &[(usize, usize, bool)]) -> Vec
         let text = span.content.as_ref();
         let lo = pos;
         let hi = lo + text.len();
-        if lo == hi {
-            result.push(span.clone());
-            continue;
-        }
-        while pos < hi {
-            while pending.next_if(|&(_, end, _)| end <= pos).is_some() {}
+        loop {
+            // An empty span drops nothing: it takes the style of a match it lies in or touches.
+            while pos < hi && pending.next_if(|&(_, end, _)| end <= pos).is_some() {}
             let (cut, style) = match pending.peek() {
                 Some(&(start, end, is_current)) if start <= pos => {
                     let highlight = if is_current {
@@ -159,6 +156,9 @@ fn resegment(spans: &[Span<'static>], intervals: &[(usize, usize, bool)]) -> Vec
             };
             result.push(Span { content, style });
             pos = cut;
+            if pos == hi {
+                break;
+            }
         }
     }
 
