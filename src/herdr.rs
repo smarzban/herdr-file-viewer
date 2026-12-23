@@ -95,7 +95,7 @@ impl LiveHerdr<RealRunner> {
     }
 
     /// [`from_env`](Self::from_env) for a caller whose request must not be reported as failed while
-    /// herdr may still carry it out: it waits for the answer however long that takes.
+    /// herdr may still carry it out: it waits for as long as herdr takes to answer.
     pub fn patient_from_env() -> Self {
         Self::from_env_waiting(None)
     }
