@@ -628,7 +628,9 @@ fn bar_layout(inner: Rect, vbar: bool, hbar: bool) -> (Rect, Option<Rect>, Optio
     let text = Rect {
         x: inner.x,
         y: inner.y,
-        width: inner.width.saturating_sub(if vbar { 2 } else { 0 }),
+        width: inner
+            .width
+            .saturating_sub(if vbar { SCROLLBAR_COLUMNS } else { 0 }),
         height: inner.height.saturating_sub(if hbar { 2 } else { 0 }),
     };
     let vbar_rect = (vbar && inner.width > 0).then(|| Rect {
@@ -735,8 +737,23 @@ fn content_bars(
     bar_layout(content_area, needs_v, needs_h)
 }
 
+/// The columns a vertical scrollbar takes from the text beside it, gap included.
+pub(crate) const SCROLLBAR_COLUMNS: u16 = 2;
 /// The columns [`PreviewProjection::pad_left`] takes from the content pane's text.
 pub(crate) const LEFT_GAP_COLUMNS: u16 = 1;
+
+/// The width text is drawn at when the content pane has `width` by `height` for it and `notices`:
+/// all of it, or less the scrollbar when `rows` do not fit under the notices.
+pub(crate) fn content_text_width(
+    (width, height): (u16, u16),
+    notices: usize,
+    rows: usize,
+    max_line_width: usize,
+    wrap: bool,
+) -> u16 {
+    let (_, area) = content_notice_split(Rect::new(0, 0, width, height), notices);
+    content_bars(area, rows, max_line_width, wrap).0.width
+}
 
 /// The gutter glyph on the marker (cursor) line — a caret so the active line is visible even with
 /// color stripped (the row also carries [`crate::highlight::CURRENT_HIGHLIGHT`]).
@@ -1532,6 +1549,14 @@ pub struct PaneGeometry {
 }
 
 impl PaneGeometry {
+    /// `(width, height)` inside the content pane's border: text, left gap, notices and scrollbars
+    /// together. `None` when the pane is not drawn.
+    pub(crate) fn content_interior(&self) -> Option<(u16, u16)> {
+        let (text, title) = (self.content_inner?, self.content_title_rect?);
+        let bottom = self.content_hbar.map_or(text.bottom(), Rect::bottom);
+        Some((title.width, bottom.saturating_sub(title.bottom())))
+    }
+
     /// The rows the content pane has under its notices, a horizontal scrollbar's included.
     pub(crate) fn content_rows(&self) -> u16 {
         let bottom = self.content_hbar.or(self.content_inner).map(Rect::bottom);

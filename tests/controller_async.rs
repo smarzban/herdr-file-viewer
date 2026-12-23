@@ -1028,6 +1028,7 @@ impl LengthByName {
             // Some text takes fewer rows in fewer columns: too long in all of them, not in fewer.
             Some("quot") if all_columns => PANE_ROWS + 2,
             Some("quot") => PANE_ROWS,
+            Some("cut1") => PANE_ROWS + 2,
             Some("over") => PANE_ROWS / 2 + 1,
             _ => 3,
         }
@@ -1065,9 +1066,10 @@ impl ContentProvider for LengthByName {
             }
             _ => lines.extend((1..rows).map(|i| format!("line{i}"))),
         }
+        let cut_short = name.starts_with("cut");
         RenderResult {
             content: Text::raw(lines.join("\n")),
-            notices: Vec::new(),
+            notices: cut_short.then(|| "truncated".into()).into_iter().collect(),
             source: None,
         }
     }
@@ -1104,7 +1106,14 @@ impl FrameLoop {
         for file in files {
             let path = dir.path().join(file);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(&path, "x").unwrap();
+            // As many bytes as its rows would fill halfway: the worker goes by size at first.
+            let name = path.file_name().unwrap().to_str().unwrap();
+            let bytes = match name.get(..4) {
+                Some("cut1") => 5,
+                Some("cut2") => 5000,
+                _ => LengthByName::rows(name, false) * usize::from(columns) / 2,
+            };
+            std::fs::write(&path, "x".repeat(bytes)).unwrap();
         }
         let git: Arc<dyn GitService> = if changed {
             Arc::new(AllChanged(files.iter().map(PathBuf::from).collect()))
@@ -1217,13 +1226,13 @@ impl FrameLoop {
 }
 
 /// `Rendering…` is one line, so between two long files the scrollbar goes and comes back. That is
-/// not a resize: each file is rendered for the pane and then beside its scrollbar, and that is all.
+/// not a resize: each file is rendered once, at the width it is shown at.
 #[test]
-fn a_scrollbar_that_comes_and_goes_is_not_taken_for_a_resize() {
+fn a_scrollbar_that_comes_and_goes_does_not_render_a_file_again() {
     let mut frames = FrameLoop::new(&["long1.md", "long2.md", "long3.md"], 100);
     let beside_bar = frames.width();
     for name in ["long2.md", "long3.md", "long2.md", "long1.md"] {
-        assert_eq!(frames.select(name), (2, 2), "{name}");
+        assert_eq!(frames.select(name), (1, 1), "{name}");
         assert_eq!(frames.width(), beside_bar);
     }
 
@@ -1233,26 +1242,28 @@ fn a_scrollbar_that_comes_and_goes_is_not_taken_for_a_resize() {
         frames.frame();
         frames.ctrl.handle(Intent::NavUp);
     });
-    assert_eq!(renders, 3, "one per selection, one for the scrollbar");
+    assert_eq!(renders, 2, "one per selection");
     assert_eq!(frames.width(), beside_bar);
 }
 
 /// Every file gets the width it would get on its own, whatever was open before it: the scrollbar's
-/// columns too when it fits without one.
+/// columns too when it fits without one. It appears once, already at that width.
 #[test]
-fn a_file_gets_the_width_that_suits_it() {
+fn a_file_is_shown_once_at_the_width_that_suits_it() {
     let files = ["edge.md", "long.md", "medium.md", "short.md"];
     let mut frames = FrameLoop::new(&files, 100);
     let full = frames.width();
-    assert_eq!(frames.select("long.md"), (2, 2));
+    // A file well over two screens, or well under one, takes a single run even after the other kind:
+    // laying a long file out twice would double the wait for it.
+    assert_eq!(frames.select("long.md"), (1, 1));
     let beside_bar = frames.width();
     assert_eq!(full - beside_bar, 2, "the scrollbar and its gap");
 
-    assert_eq!(frames.select("edge.md"), (1, 1));
+    assert_eq!(frames.select("edge.md"), (1, 2), "tried in both");
     assert_eq!(frames.width(), full, "it fits without a scrollbar");
-    assert_eq!(frames.select("long.md"), (2, 2));
+    assert_eq!(frames.select("long.md"), (1, 1));
     assert_eq!(frames.width(), beside_bar);
-    assert_eq!(frames.select("medium.md"), (2, 2));
+    assert_eq!(frames.select("medium.md"), (1, 2), "tried in both");
     assert_eq!(frames.width(), beside_bar);
     assert_eq!(frames.select("short.md"), (1, 1));
     assert_eq!(frames.width(), full);
@@ -1268,10 +1279,22 @@ fn a_file_that_fits_neither_width_settles_on_the_narrower() {
     let cost = frames.cost(|frames| {
         frames.ctrl.handle(Intent::NavDown);
     });
-    assert_eq!(cost, (2, 2), "once at each width");
+    assert_eq!(cost, (1, 2), "tried in both");
     let shown = frames.ctrl.content().lines[0].to_string();
     assert_eq!(shown, format!("w=Some({}):quote.md", full - 2));
     assert_eq!(frames.width(), full, "with no scrollbar to make room for");
+}
+
+/// A line limit makes a file's size a poor guess of its length: many short lines can still be cut
+/// short of a screen's end or past it.
+#[test]
+fn a_file_cut_short_is_laid_out_at_the_width_it_is_drawn_at() {
+    let mut frames = FrameLoop::new(&["a.md", "cut1.md", "cut2.md"], 100);
+    let full = frames.width();
+    frames.select("cut1.md"); // small, and too long for the pane
+    assert_eq!(full - frames.width(), 2);
+    frames.select("cut2.md"); // large, and it fits
+    assert_eq!(full, frames.width());
 }
 
 /// The first frame after a resize still has the rows counted at the old width. That says nothing
@@ -1321,23 +1344,37 @@ fn the_left_gap_is_not_taken_for_a_resize() {
     let step = |frames: &mut FrameLoop| {
         frames.ctrl.handle(Intent::NavDown);
     };
-    assert_eq!(frames.cost(step).0, 1, "no width to correct");
+    assert_eq!(frames.cost(step).0, 1);
     assert_eq!(frames.width(), markdown + 1);
-    assert_eq!(frames.select("long3.md"), (2, 2));
+    assert_eq!(frames.select("long3.md"), (1, 1));
     assert_eq!(frames.width(), markdown);
+}
+
+/// Nothing renders a folder's diff again once it is shown, so it has to be right the first time.
+#[test]
+fn a_folder_diff_is_rendered_at_the_width_it_is_drawn_at() {
+    let files = ["long/long/long/a.rs", "long/long/long/b.rs"];
+    let mut frames = FrameLoop::launch(&files, 100, true);
+    for step in [Intent::NavUp, Intent::NavUp, Intent::NavUp, Intent::NavDown] {
+        frames.cost(|frames| {
+            frames.ctrl.handle(step);
+        });
+        let shown = frames.ctrl.content().lines[0].to_string();
+        let drawn = frames.width();
+        assert_eq!(shown, format!("w=Some({drawn}):long"), "after {step:?}");
+    }
 }
 
 /// A resize renders at the new width, whatever is on screen when it happens. Hiding the pane is not
 /// a resize, so neither hiding it nor showing it again renders anything.
 #[test]
-fn a_resize_renders_for_the_new_width_and_hiding_the_pane_renders_nothing() {
+fn a_resize_renders_once_and_hiding_the_pane_renders_nothing() {
     let resize =
         |columns: u16| move |frames: &mut FrameLoop| frames.terminal = FrameLoop::terminal(columns);
-    // A long file takes one more render each time, beside its scrollbar.
-    for (first, second, bar) in [("long1.md", "long2.md", 1), ("short1.md", "short2.md", 0)] {
+    for (first, second) in [("long1.md", "long2.md"), ("short1.md", "short2.md")] {
         let mut frames = FrameLoop::new(&[first, second], 100);
         let narrow = frames.width();
-        assert_eq!(frames.cost(resize(130)).0, 1 + bar);
+        assert_eq!(frames.cost(resize(130)).0, 1);
         assert!(frames.width() > narrow);
 
         // Resized while the next file is still rendering.
@@ -1346,7 +1383,7 @@ fn a_resize_renders_for_the_new_width_and_hiding_the_pane_renders_nothing() {
             frames.frame();
             frames.terminal = FrameLoop::terminal(100);
         });
-        assert_eq!(renders, 2 + bar, "the selection, then the new width");
+        assert_eq!(renders, 2, "the selection, then the new width");
         assert_eq!(frames.width(), narrow);
 
         // Narrow enough that the tree is all that fits while it has focus.
@@ -1355,7 +1392,7 @@ fn a_resize_renders_for_the_new_width_and_hiding_the_pane_renders_nothing() {
         assert_eq!(frames.cost(resize(100)), (0, 0), "shown again");
         assert_eq!(frames.width(), narrow);
         frames.cost(resize(30));
-        assert_eq!(frames.cost(resize(130)).0, 1 + bar, "back at another width");
+        assert_eq!(frames.cost(resize(130)).0, 1, "back at another width");
     }
 }
 
