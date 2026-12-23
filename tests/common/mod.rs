@@ -8,7 +8,9 @@ use herdr_file_viewer::controller::{
     Clipboard, ContentProvider, EditorHandoff, EditorOutcome, GitService, RenderResult,
 };
 use herdr_file_viewer::git::{Baseline, Status};
+use herdr_file_viewer::presenter::PreviewProjection;
 use herdr_file_viewer::root::Resolved;
+use herdr_file_viewer::text_layout::{MarkedLines, WrapIndex};
 use herdr_file_viewer::view_policy::ViewMode;
 use ratatui::text::Text;
 use std::collections::BTreeMap;
@@ -98,6 +100,23 @@ impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.path);
     }
+}
+
+/// Assert that a preview carries the wrapped rows of exactly what it draws at `width` columns: its
+/// text, and the lines its line-select marks.
+pub fn assert_rows_are_current(preview: &PreviewProjection, width: u16, context: &str) {
+    let marked = preview
+        .line_select
+        .as_ref()
+        .filter(|select| !select.passive)
+        .map(|select| MarkedLines {
+            marker: select.marker,
+            start: select.start,
+            end: select.end,
+        });
+    let fresh = WrapIndex::new(&preview.content.lines, width, marked);
+    let carried = preview.wrap_index.as_deref();
+    assert_eq!(carried, Some(&fresh), "{context}");
 }
 
 /// A Clipboard stub that records every copied string instead of touching a real clipboard,

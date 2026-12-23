@@ -2063,9 +2063,9 @@ impl Controller {
         // scrolling stay in lockstep without rebuilding the rows on every scroll), and falls
         // back to the selected node while a render is still in flight or no file is loaded.
         let wrap = self.active_wrap_with(nodes.get(selected));
-        // The wrapped-aware row layout, so the content is drawn from, and its scrollbar sized by,
-        // the SAME rows the scroll clamp uses (raw `lines.len()` undercounts under wrap). Built with
-        // the wrap we already have — no extra tree walk.
+        // The wrapped-aware row layout, so the scrollbar is sized by the SAME rows the scroll clamp
+        // uses (raw `lines.len()` undercounts under wrap). Built with the wrap we already have — no
+        // extra tree walk.
         let rows = self.active_rows_for(wrap);
         // Inset the transformed views (rendered markdown / diff) one column from the left border so
         // their delegate output — which starts at column 0 — doesn't hug it; syntax/plain files

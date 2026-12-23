@@ -3747,7 +3747,7 @@ fn toggle_wrap_while_code_render_is_in_flight_survives_render_landing() {
 fn line_select_overlay_invalidates_cached_wrapped_scroll_extent() {
     let dir = TempDir::new();
     // Source-mapped `.rs` with `w` (wrap ON) enters line-select synchronously on the SAME `Arc`,
-    // so only `overlay` (0 -> 1) changes in `VerticalExtentKey`.
+    // so only the marked lines change the rows.
     std::fs::write(dir.path().join("a.rs"), "code\n").unwrap();
     let components = Components {
         providers: Box::new(|_resolved| RootProviders {
@@ -3947,6 +3947,81 @@ fn a_jump_in_wrapped_wide_text_lands_on_the_line_that_is_drawn() {
             "drawing and scrolling must reuse the wrapped rows"
         );
     }
+}
+
+/// Everything that changes what a wrapped preview draws gives it other rows: another file, another
+/// width, line-select and each move of its marker. Nothing else does.
+#[test]
+fn wrapped_rows_follow_the_file_the_width_and_the_marked_lines() {
+    struct IndentedLines;
+    impl ContentProvider for IndentedLines {
+        fn render(&self, path: &Path, _mode: ViewMode, _diff: Option<&str>) -> RenderResult {
+            let lines = if path.ends_with("a.rs") { 4 } else { 40 };
+            RenderResult {
+                content: Text::raw(vec!["  abcdefghijkl"; lines].join("\n")),
+                notices: Vec::new(),
+                source: None,
+            }
+        }
+    }
+    let dir = TempDir::new();
+    std::fs::write(dir.path().join("a.rs"), "a\n").unwrap();
+    std::fs::write(dir.path().join("b.rs"), "b\n").unwrap();
+    let components = Components {
+        providers: Box::new(|_resolved| RootProviders {
+            git: Arc::new(StubGit::default()),
+            content: Box::new(IndentedLines),
+        }),
+        editor: Box::new(StubEditor {
+            fail: false,
+            opened: Arc::new(Mutex::new(Vec::new())),
+            ..Default::default()
+        }),
+        clipboard: Box::new(common::RecordingClipboard::default()),
+        renderers: None,
+    };
+    let mut ctrl = Controller::new(
+        common::resolved(dir.path().to_path_buf(), false),
+        Baseline::Head,
+        components,
+    );
+    await_marker(&mut ctrl, "abcdefghijkl");
+    ctrl.handle(Intent::ToggleWrap);
+    ctrl.set_content_viewport(10, 6);
+    let check = |ctrl: &Controller, width: u16, context: &str| {
+        let laid_out = ctrl.extent_recomputes();
+        let shown = ctrl.view_state().active;
+        common::assert_rows_are_current(&shown, width, context);
+        ctrl.view_state();
+        assert!(ctrl.extent_recomputes() <= laid_out + 1, "{context}");
+        shown.content.lines.len()
+    };
+    assert_eq!(check(&ctrl, 10, "a.rs"), 4);
+
+    ctrl.handle(Intent::NavDown);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while check(&ctrl, 10, "b.rs, or a.rs until it is in") != 40 {
+        assert!(std::time::Instant::now() < deadline, "b.rs never came");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        ctrl.poll();
+    }
+    ctrl.set_content_viewport(12, 6);
+    check(&ctrl, 12, "after a resize");
+    ctrl.set_content_viewport(10, 6);
+    check(&ctrl, 10, "after a resize back");
+
+    ctrl.handle(Intent::ToggleFocus);
+    ctrl.handle(Intent::TreeScrollRight);
+    assert!(ctrl.line_select_active());
+    let with_marker = ctrl.view_state().active;
+    check(&ctrl, 10, "in line-select");
+    ctrl.handle_line_select_key(key(KeyCode::Down));
+    check(&ctrl, 10, "after moving the marker");
+    assert_ne!(
+        ctrl.view_state().active.wrap_index,
+        with_marker.wrap_index,
+        "the rows of an indented line depend on whether it is marked"
+    );
 }
 
 #[test]
