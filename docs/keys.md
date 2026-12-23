@@ -133,7 +133,7 @@ The viewer is keyboard-first; the mouse is additive and on by default:
 | --- | --- |
 | **Click** a tree row | Select it (focus the tree) |
 | **Double-click** a folder | Expand / collapse it (same as `Enter`) |
-| **Double-click** a file | Open it in **zoom mode**: content full-screen (same as `Enter`); the editor is the `e` key |
+| **Double-click** a file | Open it in **zoom mode**: content full-screen (same as `Enter`) by default; configurable via [`double_click_file`](configuration.md) to `"open_with_app"` (`O`) or `"open_in_editor"` (`e`) |
 | **Double-click** the content title | Toggle zoom: hide or show the tree (same as `z`). The filename sits on the content pane's top border, so this works even when the tree is already hidden |
 | **Wheel** over the content pane | Scroll it vertically; over the tree, move the selection |
 | **Horizontal wheel / swipe** | Scroll the content, or the tree, sideways (terminal-dependent, see below) |
@@ -150,7 +150,8 @@ horizontal-scroll events (`ScrollLeft` / `ScrollRight`); many terminals send not
 sideways trackpad swipe. The `←` / `→` keys always scroll the content sideways, and `H` / `L`
 always scroll the tree sideways, regardless of terminal.
 
-Configure the mouse-wheel step with [`scroll_lines`](configuration.md).
+Configure the mouse-wheel step with [`scroll_lines`](configuration.md) and the tree file
+double-click action with [`double_click_file`](configuration.md).
 
 ## Opening in an editor
 

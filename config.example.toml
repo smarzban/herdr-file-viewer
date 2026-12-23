@@ -128,6 +128,17 @@
 # effective speed is this times that. Default:
 #scroll_lines = 3
 
+# What double-clicking a FILE row in the tree does (folders always expand or
+# collapse):
+#
+#   "activate"       (default) -- open the file in zoom mode, same as `Enter`
+#   "open_with_app"            -- open with the OS default app, same as `O`
+#   "open_in_editor"           -- open in the external editor, same as `e`
+#
+# Values are trimmed and case-insensitive; an unrecognized value falls back to
+# "activate". Default:
+#double_click_file = "activate"
+
 # --- Layout ------------------------------------------------------------------
 
 # TWO keys size the directory tree, and the SMALLER of the two wins:

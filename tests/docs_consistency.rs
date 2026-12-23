@@ -160,6 +160,7 @@ fn config_example_documents_every_config_key() {
         "update_check",
         "confirm_discard",
         "scroll_lines",
+        "double_click_file",
         "tree_width",
         "tree_position",
         "tree_max_cols",
@@ -212,6 +213,14 @@ fn configuration_doc_and_example_document_scroll_lines() {
     assert!(
         CONFIG_EXAMPLE.contains("scroll_lines"),
         "config.example.toml must document the `scroll_lines` config key"
+    );
+}
+
+#[test]
+fn configuration_doc_documents_double_click_file() {
+    assert!(
+        CONFIG_DOC.contains("double_click_file"),
+        "docs/configuration.md must document the `double_click_file` config key"
     );
 }
 

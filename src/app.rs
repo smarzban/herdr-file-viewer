@@ -1045,14 +1045,21 @@ fn initial_baseline(default: Baseline, configured: Option<Baseline>) -> Baseline
 }
 
 /// Build the initial controller from the resolved root and settings. Keeping this seam pure over
-/// its injected components makes the config-to-controller baseline handoff directly testable.
+/// its injected components makes the config-to-controller startup handoff directly testable.
 fn startup_controller(
     resolved: root::Resolved,
     eff: &crate::config::EffectiveSettings,
     components: Components,
 ) -> Controller {
     let baseline = initial_baseline(git::default_baseline(&resolved), eff.baseline);
-    Controller::new_with_changed_file_view(resolved, baseline, components, eff.changed_file_view)
+    let mut controller = Controller::new_with_changed_file_view(
+        resolved,
+        baseline,
+        components,
+        eff.changed_file_view,
+    );
+    controller.apply_double_click_file(eff.double_click_file);
+    controller
 }
 
 /// Re-enter raw mode + the alternate screen after the editor returns, and re-arm mouse capture
@@ -2248,6 +2255,120 @@ mod tests {
             "the compact diff does NOT add line numbers: {:?}",
             r.diff
         );
+    }
+
+    #[test]
+    fn configured_double_click_file_reaches_the_initial_controller() {
+        use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        use ratatui::layout::Rect;
+        use std::sync::{Arc, Mutex};
+
+        struct RecordingEditor(Arc<Mutex<Vec<PathBuf>>>);
+        impl EditorHandoff for RecordingEditor {
+            fn open(&mut self, file: &Path) -> EditorOutcome {
+                self.0.lock().unwrap().push(file.to_path_buf());
+                EditorOutcome::NoTakeover
+            }
+        }
+
+        struct RecordingOpener(Arc<Mutex<Vec<PathBuf>>>);
+        impl crate::opener::Opener for RecordingOpener {
+            fn open(&mut self, path: &Path) -> crate::opener::OpenerOutcome {
+                self.0.lock().unwrap().push(path.to_path_buf());
+                crate::opener::OpenerOutcome::Launched
+            }
+            fn reveal(&mut self, _path: &Path) -> crate::opener::OpenerOutcome {
+                crate::opener::OpenerOutcome::Launched
+            }
+        }
+
+        let geom = crate::presenter::PaneGeometry {
+            tree_inner: Some(Rect::new(1, 1, 30, 10)),
+            ..Default::default()
+        };
+        let click = MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: 5,
+            row: 1,
+            modifiers: KeyModifiers::NONE,
+        };
+
+        // 1. open_in_editor flows through startup_controller into Controller.
+        let root_ed = tmp("double-click-editor");
+        let file_ed = root_ed.join("note.rs");
+        std::fs::write(&file_ed, "fn main() {}\n").unwrap();
+        let (cfg_ed, _) = crate::config::parse_config("double_click_file = \"open_in_editor\"\n");
+        let eff_ed = crate::config::resolve(&cfg_ed, |_| None);
+        let edited = Arc::new(Mutex::new(Vec::new()));
+        let mut ctrl_ed = startup_controller(
+            crate::root::Resolved {
+                root: root_ed.clone(),
+                is_git_repo: false,
+                repo_root: None,
+                is_worktree: false,
+                base_branch: None,
+            },
+            &eff_ed,
+            Components {
+                providers: Box::new(|_| RootProviders {
+                    git: Arc::new(RouteGit),
+                    content: Box::new(RouteContent),
+                }),
+                editor: Box::new(RecordingEditor(Arc::clone(&edited))),
+                clipboard: Box::new(RouteClipboard),
+                renderers: None,
+            },
+        );
+        ctrl_ed.set_pane_geometry(geom.clone());
+        ctrl_ed.handle_mouse(click);
+        ctrl_ed.handle_mouse(click);
+        assert_eq!(
+            *edited.lock().unwrap(),
+            vec![file_ed],
+            "startup_controller must wire double_click_file = open_in_editor"
+        );
+        assert!(!ctrl_ed.zoomed(), "open_in_editor must not zoom");
+        drop(ctrl_ed);
+        let _ = std::fs::remove_dir_all(root_ed);
+
+        // 2. open_with_app flows through startup_controller into Controller.
+        let root_app = tmp("double-click-app");
+        let file_app = root_app.join("note.rs");
+        std::fs::write(&file_app, "fn main() {}\n").unwrap();
+        let (cfg_app, _) = crate::config::parse_config("double_click_file = \"open_with_app\"\n");
+        let eff_app = crate::config::resolve(&cfg_app, |_| None);
+        let opened = Arc::new(Mutex::new(Vec::new()));
+        let mut ctrl_app = startup_controller(
+            crate::root::Resolved {
+                root: root_app.clone(),
+                is_git_repo: false,
+                repo_root: None,
+                is_worktree: false,
+                base_branch: None,
+            },
+            &eff_app,
+            Components {
+                providers: Box::new(|_| RootProviders {
+                    git: Arc::new(RouteGit),
+                    content: Box::new(RouteContent),
+                }),
+                editor: Box::new(RouteEditor),
+                clipboard: Box::new(RouteClipboard),
+                renderers: None,
+            },
+        );
+        ctrl_app.set_opener(Box::new(RecordingOpener(Arc::clone(&opened))));
+        ctrl_app.set_pane_geometry(geom);
+        ctrl_app.handle_mouse(click);
+        ctrl_app.handle_mouse(click);
+        assert_eq!(
+            *opened.lock().unwrap(),
+            vec![file_app],
+            "startup_controller must wire double_click_file = open_with_app"
+        );
+        assert!(!ctrl_app.zoomed(), "open_with_app must not zoom");
+        drop(ctrl_app);
+        let _ = std::fs::remove_dir_all(root_app);
     }
 
     /// Exercises the real Windows `OpenerSpawner::spawn_raw_arg` hand-off end to end: if

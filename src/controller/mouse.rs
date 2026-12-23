@@ -259,29 +259,88 @@ impl Controller {
     }
 
     /// A completed left-click: select the tree row it landed on (or focus the content pane). A
-    /// double-click [`activate`](Self::activate)s the row — a directory toggles expand/collapse,
-    /// a file opens in zoom mode (the editor hand-off is the `e` key, not the mouse).
+    /// double-click on a directory toggles expand/collapse via [`activate`](Self::activate); a
+    /// double-click on a file follows `double_click_file` (default: [`activate`](Self::activate)
+    /// into zoom mode, or hand off via [`open_with_app`](Self::open_with_app) /
+    /// [`open_in_editor`](Self::open_in_editor)).
     fn handle_click(&mut self, col: u16, row: u16) -> Effects {
         let region = self.hit_test(col, row);
         let now = Instant::now();
         match region {
             MouseRegion::TreeRow(idx) => {
-                if idx >= self.tree.visible_nodes().len() {
+                let Some(clicked) = self
+                    .tree
+                    .visible_nodes()
+                    .get(idx)
+                    .map(|n| (n.path.clone(), n.kind))
+                else {
                     self.last_click = None; // empty area below the nodes — inert, and breaks any
+                    self.last_tree_click = None;
                     return Effects::noop(); // pending double-click sequence
+                };
+                // Double-click: same tree origin + same screen row within the window while the
+                // cursor is still on that row AND the row still names the same `(path, kind)` that
+                // click 1 landed on (moving away via keyboard/wheel, or a vanished/refreshed row
+                // shifting another entry into the same index, breaks the pair). Origin is required
+                // so a content-title click cannot pair with a tree click that happens to share a
+                // row (geometry is not the safety net). Column is ignored within the tree origin
+                // for touchpad jitter — see [`is_double_click`].
+                let double = self.tree.cursor() == idx
+                    && self.last_tree_click.as_ref() == Some(&clicked)
+                    && is_double_click(self.last_click, (col, row), now, ClickOrigin::Tree);
+                if double {
+                    // Consume the pair so a rapid third click cannot immediately fire the action a
+                    // second time (matters especially for external hand-offs, where the tree stays
+                    // visible under the pointer; mirrors `ContentTitle` below).
+                    self.last_click = None;
+                    self.last_tree_click = None;
+                } else {
+                    self.last_click = Some((col, row, now, ClickOrigin::Tree));
+                    self.last_tree_click = Some(clicked.clone());
                 }
-                // Double-click: same tree origin + same screen row within the window. Origin is
-                // required so a content-title click cannot pair with a tree click that happens
-                // to share a row (geometry is not the safety net). Column is ignored within the
-                // tree origin for touchpad jitter — see [`is_double_click`].
-                let double = is_double_click(self.last_click, (col, row), now, ClickOrigin::Tree);
-                self.last_click = Some((col, row, now, ClickOrigin::Tree));
-                self.action_notice = None;
+                let had_notice = self.action_notice.take().is_some();
                 self.focus = Focus::Tree;
                 self.tree.set_cursor(idx);
-                self.dispatch_render(); // selection changed → re-render the content pane
                 if double {
-                    return self.activate(); // folder → expand/collapse, file → zoom mode
+                    let is_file = self
+                        .tree
+                        .selected()
+                        .is_some_and(|n| n.kind == NodeKind::File);
+                    return match (is_file, self.double_click_file) {
+                        // External hand-offs run BEFORE `dispatch_render()`: if the clicked file
+                        // vanished or moved behind a symlink since click 1, `dispatch_render`
+                        // would drop it and move the cursor onto the fallback row, causing the
+                        // hand-off to open a file the user never clicked. `hand_off_target()`
+                        // validates the clicked row first, sets the notice, and dispatches the
+                        // fallback render itself.
+                        (true, crate::config::DoubleClickFile::OpenWithApp) => {
+                            let mut fx = self.open_with_app();
+                            if had_notice {
+                                fx.redraw = true;
+                            }
+                            fx
+                        }
+                        (true, crate::config::DoubleClickFile::OpenInEditor) => {
+                            let mut fx = self.open_in_editor();
+                            if had_notice {
+                                fx.redraw = true;
+                            }
+                            fx
+                        }
+                        _ => {
+                            self.dispatch_render(); // selection changed → re-render the content pane
+                            self.activate() // folder → expand/collapse, file → zoom mode
+                        }
+                    };
+                }
+                self.dispatch_render(); // selection changed → re-render the content pane
+                if self.tree.selected().map(|n| (n.path, n.kind)) != Some(clicked) {
+                    // `dispatch_render` dropped a vanished or symlink-escaped row and moved the
+                    // selection to another entry (which may now occupy the same screen row): clear
+                    // the pending pair so click 2 of a double-click on the vanished row cannot
+                    // launch the fallback entry instead.
+                    self.last_click = None;
+                    self.last_tree_click = None;
                 }
                 Effects::redraw()
             }
@@ -337,6 +396,7 @@ impl Controller {
                 self.focus = Focus::Tree;
                 let moved = self.tree.move_cursor_changed(delta.signum());
                 if moved {
+                    self.last_click = None;
                     self.dispatch_render();
                 }
                 scroll_effects(focus_changed || moved)
@@ -625,8 +685,8 @@ impl Controller {
     }
 }
 
-/// Two left-clicks at the same cell within this window are a double-click (a folder toggles
-/// expand/collapse; a file opens in zoom mode — the editor hand-off is the `e` key).
+/// Two left-clicks on the same row within this window are a double-click (a folder toggles
+/// expand/collapse; a file follows `double_click_file`, defaulting to zoom mode).
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 
 /// Two left-clicks on the same **origin** and same **row** within [`DOUBLE_CLICK`] are a

@@ -119,6 +119,33 @@ impl OpenDirection {
     }
 }
 
+/// What double-clicking a **file** row in the tree does (`double_click_file` config key).
+/// Directories always keep expand/collapse. A lenient `Option<String>` in [`Config`] resolved into
+/// this by [`resolve`] (trimmed, case-insensitive), so this enum is never deserialized directly.
+/// `Activate` is the default (today's zoom behavior).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DoubleClickFile {
+    /// Open the file in zoom mode, matching `Enter` (the default).
+    #[default]
+    Activate,
+    /// Hand the file off to the OS default application, matching `O`.
+    OpenWithApp,
+    /// Hand the file off to the external editor, matching `e`.
+    OpenInEditor,
+}
+
+impl DoubleClickFile {
+    /// The lowercase label shown in the read-only Settings overlay (`activate` / `open_with_app` /
+    /// `open_in_editor`).
+    pub fn label(self) -> &'static str {
+        match self {
+            DoubleClickFile::Activate => "activate",
+            DoubleClickFile::OpenWithApp => "open_with_app",
+            DoubleClickFile::OpenInEditor => "open_in_editor",
+        }
+    }
+}
+
 /// A `[keys]` entry's value: the key(s) an intent binds to, written **either** as a single string
 /// (`refresh = "g"`) **or** as a TOML array of strings (`nav_up = ["w", "Up"]`). `#[serde(untagged)]`
 /// tries the variants in order, so `One(String)` must come first: a bare string deserializes to
@@ -188,6 +215,12 @@ pub struct Config {
     /// number still clamps into range instead of tripping the parse; only a negative / non-integer /
     /// astronomically large value fails to parse and degrades the whole config to defaults.
     pub scroll_lines: Option<u32>,
+    /// What double-clicking a **file** row in the tree does: `"activate"` (default: zoom mode,
+    /// matching `Enter`), `"open_with_app"` (OS default app, matching `O`), or `"open_in_editor"`
+    /// (external editor, matching `e`). Directories always expand/collapse. A lenient string
+    /// resolved into [`DoubleClickFile`] by [`resolve`]; absent or unrecognized values fall back
+    /// to [`DoubleClickFile::Activate`].
+    pub double_click_file: Option<String>,
     /// The **tree width**: the directory tree column's share of the viewer pane, in percent, at
     /// startup. `None` falls back to [`DEFAULT_TREE_WIDTH`]; the resolver clamps any present value
     /// into `MIN_TREE_WIDTH..=MAX_TREE_WIDTH`. Held as `u32` (like `scroll_lines`) so an
@@ -366,6 +399,10 @@ pub struct EffectiveSettings {
     /// `1..=`[`MAX_SCROLL_LINES`] when present, else [`DEFAULT_SCROLL_LINES`]. No environment
     /// variable participates — this is a config-or-default UI preference.
     pub scroll_lines: u16,
+    /// The effective action when double-clicking a **file** row in the tree: `"activate"` (zoom,
+    /// default), `"open_with_app"` (`O`), or `"open_in_editor"` (`e`). Config-or-default (no env
+    /// var).
+    pub double_click_file: DoubleClickFile,
     /// The effective **tree width**: the config `tree_width` clamped to
     /// `MIN_TREE_WIDTH..=MAX_TREE_WIDTH` when present, else [`DEFAULT_TREE_WIDTH`]. Seeds the
     /// controller's startup split percent. Config-or-default (no env var).
@@ -497,6 +534,20 @@ pub fn resolve(config: &Config, get_env: impl Fn(&str) -> Option<String>) -> Eff
         .map(|n| n.clamp(1, MAX_SCROLL_LINES as u32) as u16)
         .unwrap_or(DEFAULT_SCROLL_LINES);
 
+    // Config > default; no env var. Lenient string match (trimmed, case-insensitive): values mirror
+    // the `[keys]` intent names (`activate`, `open_with_app`, `open_in_editor`), and anything
+    // absent or unrecognized falls back to `Activate` so a typo never breaks mouse navigation.
+    let double_click_file = match config
+        .double_click_file
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("open_with_app") => DoubleClickFile::OpenWithApp,
+        Some("open_in_editor") => DoubleClickFile::OpenInEditor,
+        _ => DoubleClickFile::Activate,
+    };
+
     // Config > default; no env var. Clamp to `MIN_TREE_WIDTH..=MAX_TREE_WIDTH` — the same range the
     // live keyboard/drag resize enforces — so neither column can collapse (AC-3). A value that isn't
     // a representable non-negative integer never reaches here: it failed the parse and arrived as
@@ -576,6 +627,7 @@ pub fn resolve(config: &Config, get_env: impl Fn(&str) -> Option<String>) -> Eff
         update_check,
         confirm_discard,
         scroll_lines,
+        double_click_file,
         tree_width,
         tree_position,
         open_direction,
@@ -1238,6 +1290,7 @@ mod tests {
         assert_eq!(effective.open, None);
         assert_eq!(effective.reveal, None);
         assert_eq!(effective.scroll_lines, 3);
+        assert_eq!(effective.double_click_file, DoubleClickFile::Activate);
     }
 
     // --- resolve: AC-16 partial config -- unset fields fall to their own default ---
@@ -1259,6 +1312,7 @@ mod tests {
         assert_eq!(effective.open, None);
         assert_eq!(effective.reveal, None);
         assert_eq!(effective.scroll_lines, 3);
+        assert_eq!(effective.double_click_file, DoubleClickFile::Activate);
     }
 
     // --- resolve: AC-12 tokenized argv, no shell ---
@@ -1394,6 +1448,77 @@ mod tests {
         }
         let effective = resolve(&config, |_| None);
         assert_eq!(effective.scroll_lines, 3);
+    }
+
+    // --- double_click_file: tree file double-click action ---
+
+    #[test]
+    fn double_click_file_parses_as_string() {
+        let (config, outcome) = parse_config("double_click_file = \"open_with_app\"\n");
+        assert_eq!(config.double_click_file.as_deref(), Some("open_with_app"));
+        assert_eq!(outcome, LoadOutcome::Loaded);
+    }
+
+    #[test]
+    fn resolve_double_click_file_config_value_wins() {
+        for (value, want) in [
+            ("activate", DoubleClickFile::Activate),
+            ("open_with_app", DoubleClickFile::OpenWithApp),
+            ("open_in_editor", DoubleClickFile::OpenInEditor),
+        ] {
+            let cfg = Config {
+                double_click_file: Some(value.to_string()),
+                ..Default::default()
+            };
+            let got = resolve(&cfg, |_| None).double_click_file;
+            assert_eq!(got, want, "{value:?} must resolve to {want:?}");
+            assert_eq!(got.label(), value, "label must match config value");
+        }
+    }
+
+    #[test]
+    fn resolve_double_click_file_lenient_and_case_insensitive() {
+        for (value, want) in [
+            (" OPEN_WITH_APP ", DoubleClickFile::OpenWithApp),
+            ("Open_In_Editor", DoubleClickFile::OpenInEditor),
+            (" ACTIVATE ", DoubleClickFile::Activate),
+            ("", DoubleClickFile::Activate),
+            ("reveal_in_file_manager", DoubleClickFile::Activate),
+            ("unknown", DoubleClickFile::Activate),
+        ] {
+            let cfg = Config {
+                double_click_file: Some(value.to_string()),
+                ..Default::default()
+            };
+            assert_eq!(
+                resolve(&cfg, |_| None).double_click_file,
+                want,
+                "{value:?} must resolve to {want:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn double_click_file_wrong_type_degrades_whole_config_to_default() {
+        for src in [
+            "double_click_file = true\nhide_dotfiles = true\n",
+            "double_click_file = 42\nhide_dotfiles = true\n",
+        ] {
+            let (config, outcome) = parse_config(src);
+            assert_eq!(config.double_click_file, None);
+            assert_eq!(
+                config.hide_dotfiles, None,
+                "{src:?} must default the WHOLE config (the valid hide_dotfiles is dropped too)"
+            );
+            match outcome {
+                LoadOutcome::Malformed(_) => {}
+                other => panic!("expected Malformed for {src:?}, got {other:?}"),
+            }
+            assert_eq!(
+                resolve(&config, |_| None).double_click_file,
+                DoubleClickFile::Activate
+            );
+        }
     }
 
     #[test]

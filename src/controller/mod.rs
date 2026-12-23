@@ -905,6 +905,11 @@ pub struct Controller {
     /// (it advances one row per event via the delta's sign), so this only affects the content pane,
     /// the finder list, and the help overlay.
     wheel_step: isize,
+    /// What double-clicking a **file** row in the tree does (`double_click_file` config key).
+    /// Seeded once at startup via [`apply_double_click_file`](Self::apply_double_click_file) and
+    /// carried across a re-root (like `wheel_step` and `tree_position`). Directories always keep
+    /// expand/collapse.
+    double_click_file: crate::config::DoubleClickFile,
     /// The tree column's share of the width, as a percentage (the rest is the content pane).
     /// Adjustable from the keyboard since the viewer owns both columns (ADR-0002). Seeded at
     /// startup from the effective config via [`apply_tree_width`](Self::apply_tree_width).
@@ -1020,6 +1025,10 @@ pub struct Controller {
     /// `origin` is a [`ClickOrigin`] so tree / title / finder pairs cannot cross-match on the same
     /// screen row (same-row matching is intentional within one origin for touchpad column jitter).
     last_click: Option<(u16, u16, Instant, ClickOrigin)>,
+    /// The `(path, kind)` of the tree row hit by click 1 of a pending tree double-click, so click
+    /// 2 only pairs when the row still names that exact entry (a vanished row shifting the next
+    /// file into the same index cannot accidentally open or activate the fallback row).
+    last_tree_click: Option<(PathBuf, NodeKind)>,
     /// What the held left button is dragging (divider resize or a scrollbar), so the release is
     /// treated as the end of the drag, not a click. `None` ⇒ no drag in progress.
     drag: Option<Drag>,
@@ -1203,6 +1212,7 @@ impl Controller {
             pinned_snapshot: None,
             preview_split_pct: 50,
             wheel_step: crate::config::DEFAULT_SCROLL_LINES as isize,
+            double_click_file: crate::config::DoubleClickFile::default(),
             split_pct: SPLIT_DEFAULT,
             tree_position: crate::config::TreePosition::Left,
             tree_max_cols: crate::config::DEFAULT_TREE_MAX_COLS,
@@ -1235,6 +1245,7 @@ impl Controller {
             head_oid,
             geom: PaneGeometry::default(),
             last_click: None,
+            last_tree_click: None,
             drag: None,
             notice_snapshot: NoticeSnapshot::default(),
             settings_display: None,
@@ -1512,13 +1523,14 @@ impl Controller {
         // future re-root trigger.
         self.modal = Modal::None;
         self.last_click = None;
+        self.last_tree_click = None;
         self.bump_project_search(); // cancel a scan of the old root
 
         // PREFERENCES ARE CARRIED (AC-12) — deliberately NOT reset: show_ignored, hide_hidden,
-        // changed_only, status_mode, changed_file_view, split_pct, tree_position, tree_max_cols,
-        // split_manual, wrap_override, baseline, pinned_snapshot, and preview_split_pct keep their
-        // current values. The frozen pin is a root-independent reference; active/root-bound content above
-        // is reset. The fresh
+        // changed_only, status_mode, changed_file_view, wheel_step, double_click_file, split_pct,
+        // tree_position, tree_max_cols, split_manual, wrap_override, baseline, pinned_snapshot,
+        // and preview_split_pct keep their current values. The frozen pin is a root-independent
+        // reference; active/root-bound content above is reset. The fresh
         // TreeModel starts with default filter flags. `show_ignored` and `hide_hidden` are
         // git-independent, so apply them now. The changed-only *filter* is NOT applied here: it
         // must be applied against the REAL changed-set, which `dispatch_status_refresh` computes
@@ -1975,6 +1987,13 @@ impl Controller {
         // reaching here (a future caller, a direct test) would freeze wheel scrolling — guard it
         // locally so the invariant holds regardless of how the value arrives.
         self.wheel_step = lines.max(1) as isize;
+    }
+
+    /// Seed the tree file double-click action from the effective config (`double_click_file`).
+    /// Called once at startup, mirroring [`apply_scroll_lines`](Self::apply_scroll_lines).
+    /// Directories always keep expand/collapse regardless of this setting.
+    pub fn apply_double_click_file(&mut self, action: crate::config::DoubleClickFile) {
+        self.double_click_file = action;
     }
 
     /// Seed the startup split ratio from the effective config (`tree_width`). Called once at
