@@ -629,7 +629,9 @@ fn bar_layout(inner: Rect, vbar: bool, hbar: bool) -> (Rect, Option<Rect>, Optio
         x: inner.x,
         y: inner.y,
         width: inner.width.saturating_sub(if vbar { 2 } else { 0 }),
-        height: inner.height.saturating_sub(if hbar { 2 } else { 0 }),
+        height: inner
+            .height
+            .saturating_sub(if hbar { SIDEWAYS_BAR_ROWS } else { 0 }),
     };
     let vbar_rect = (vbar && inner.width > 0).then(|| Rect {
         x: inner.x + inner.width - 1,
@@ -737,6 +739,19 @@ fn content_bars(
 
 /// The columns [`PreviewProjection::pad_left`] takes from the content pane's text.
 pub(crate) const LEFT_GAP_COLUMNS: u16 = 1;
+
+/// The rows a horizontal scrollbar takes from the text above it, gap included.
+const SIDEWAYS_BAR_ROWS: u16 = 2;
+
+/// The rows the horizontal scrollbar of such text takes in a content area `width` columns wide.
+pub(crate) fn sideways_bar_rows(max_line_width: usize, width: u16, wrap: bool) -> usize {
+    let overflows = !wrap && max_line_width > usize::from(width);
+    if overflows {
+        SIDEWAYS_BAR_ROWS.into()
+    } else {
+        0
+    }
+}
 
 /// The width text of `total_rows` rows is drawn at in a content area of `width` by `height`: all of
 /// it, or what a vertical scrollbar leaves.

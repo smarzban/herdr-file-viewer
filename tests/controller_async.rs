@@ -1032,6 +1032,7 @@ impl LengthByName {
             Some("deep") if all_columns => PANE_ROWS + 12,
             Some("deep") => PANE_ROWS + 10,
             Some("over") => PANE_ROWS / 2 + 1,
+            Some("fail") => PANE_ROWS,
             Some("side") if all_columns => 3 * PANE_ROWS,
             Some("side") => 4 * PANE_ROWS,
             _ => 3,
@@ -1073,9 +1074,10 @@ impl ContentProvider for LengthByName {
             }
             _ => lines.extend((1..rows).map(|i| format!("line{i}"))),
         }
+        let failed = name.starts_with("fail") && width >= widest;
         RenderResult {
             content: Text::raw(lines.join("\n")),
-            notices: Vec::new(),
+            notices: failed.then(|| "it failed".into()).into_iter().collect(),
             source: None,
         }
     }
@@ -1330,6 +1332,20 @@ fn a_file_on_the_narrower_width_gets_all_columns_once_it_fits_them() {
     frames.terminal = FrameLoop::terminal_of(100, FRAME_ROWS + 10);
     frames.settle();
     assert_eq!(laid_out(&frames), format!("w=Some({full}):quote.md"));
+}
+
+/// A renderer that fails at one width and works at the other. Its notice takes a row, so what is too
+/// long with it may look as if it fits without it, and would be tried again for ever.
+#[test]
+fn a_file_that_fails_in_all_columns_settles_too() {
+    let mut frames = FrameLoop::new(&["a.md", "fail.md"], 100);
+    let full = frames.width();
+    let cost = frames.cost(|frames| {
+        frames.ctrl.handle(Intent::NavDown);
+    });
+    assert_eq!(cost, (2, 2), "once at each width");
+    let shown = frames.ctrl.content().lines[0].to_string();
+    assert_eq!(shown, format!("w=Some({}):fail.md", full - 2));
 }
 
 /// What one file was too long for says nothing about the next.

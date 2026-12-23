@@ -930,8 +930,9 @@ pub struct Controller {
     content_pane: ContentPane,
     /// The width the displayed file was rendered for. `None` when it does not depend on one.
     laid_out_width: Option<u16>,
-    /// The rows the displayed file is known not to fit in at the pane's full width.
-    too_long_for: Option<u16>,
+    /// The rows the displayed file needs to be shown in all of the pane's columns, once a layout for
+    /// them turned out too long.
+    rows_for_all_columns: Option<usize>,
     /// Dedicated project-content search worker. Its sequence is bumped synchronously on every query
     /// edit, open, close, and re-root, so [`poll`](Self::poll) can discard results for a superseded
     /// query or closed modal. `project_search_latest` mirrors the sequence for the worker, whose
@@ -1177,7 +1178,7 @@ impl Controller {
             render_latest,
             content_pane: ContentPane::default(),
             laid_out_width: None,
-            too_long_for: None,
+            rows_for_all_columns: None,
             project_search_tx,
             project_search_rx,
             project_search_seq: 0,
@@ -2069,6 +2070,15 @@ impl Controller {
         )
     }
 
+    /// The rows the pane needs to show the displayed text without a scrollbar, its notices included.
+    fn rows_to_fit(&self) -> usize {
+        let wrap = self.active_wrap();
+        let width = self.active_display.text().max_width();
+        self.active_display.notices().len()
+            + self.rows_without_scrollbar(wrap)
+            + crate::presenter::sideways_bar_rows(width, self.full_text_width(), wrap)
+    }
+
     /// The width the displayed text has when it needs no scrollbar.
     fn full_text_width(&self) -> u16 {
         let pad_left = self
@@ -2088,9 +2098,9 @@ impl Controller {
         let (full, rows) = (self.full_text_width(), self.content_pane.rows);
         if drawn < full {
             if laid_out == full {
-                self.too_long_for = self.too_long_for.max(Some(rows));
+                self.rows_for_all_columns = Some(self.rows_to_fit());
             }
-        } else if self.too_long_for >= Some(rows) {
+        } else if self.rows_for_all_columns > Some(rows.into()) {
             return None;
         }
         Some(drawn)
@@ -3873,7 +3883,7 @@ impl Controller {
     /// Presenter layout there (diffs/code re-wrap in the Presenter alone; `delta`'s own output
     /// is width-, not wrap-, sensitive — see [`rerender_after_resize`](Self::rerender_after_resize)).
     fn rerender_after_wrap_toggle(&mut self) {
-        self.too_long_for = None; // it takes other rows now
+        self.rows_for_all_columns = None; // it takes other rows now
         let Some(node) = self.tree.selected() else {
             return;
         };
@@ -3938,7 +3948,7 @@ impl Controller {
         }
         let width = corrected.or_else(|| self.reflow_width(mode));
         if corrected.is_none() {
-            self.too_long_for = None; // the text or the pane is another one now
+            self.rows_for_all_columns = None; // the text or the pane is another one now
         }
         let seq = self.next_render_seq();
         self.reflow_seq = Some(seq);
@@ -4011,7 +4021,7 @@ impl Controller {
         self.open_range_flash = None;
         self.preview_stamp = None;
         self.deferred_preview = DeferredPreview::None;
-        self.too_long_for = None;
+        self.rows_for_all_columns = None;
 
         let mut selected = self.tree.selected();
         // A cached row can outlive its file, or lead outside the root once a folder above it became
