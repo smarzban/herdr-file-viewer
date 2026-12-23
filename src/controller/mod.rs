@@ -3889,9 +3889,10 @@ impl Controller {
     /// fit; `None` when unwrapped (the `w` horizontal-scroll view) so glow keeps its base `-w 0`
     /// natural-width layout and the pane scrolls to reveal the whole table, and `None` before the
     /// first draw has measured the pane (`content_width == 0`). Only the markdown delegate uses it.
-    fn md_wrap_width(&self) -> Option<u16> {
-        (self.active_interaction.viewport_width > 0 && self.effective_wrap())
-            .then_some(self.active_interaction.viewport_width)
+    fn md_wrap_width(&self, mode: ViewMode) -> Option<u16> {
+        // `mode` is the job's own: looking it up from the tree would rebuild every row of it.
+        let fit = mode == ViewMode::RenderedMarkdown && self.wrap_override.unwrap_or(true);
+        self.pane_width().filter(|_| fit)
     }
 
     /// The content pane's drawable text width, unconditional (unlike
@@ -3990,7 +3991,7 @@ impl Controller {
             baseline,
             is_git: self.is_git_repo,
             directory_diff: false,
-            wrap_width: self.md_wrap_width(),
+            wrap_width: self.md_wrap_width(mode),
             pane_width: self.pane_width(),
             diff_render_mode: self.diff_render_mode,
         });
@@ -4083,7 +4084,7 @@ impl Controller {
                 baseline,
                 is_git: self.is_git_repo,
                 directory_diff,
-                wrap_width: self.md_wrap_width(),
+                wrap_width: self.md_wrap_width(mode),
                 pane_width: self.pane_width(),
                 diff_render_mode: self.diff_render_mode,
             })

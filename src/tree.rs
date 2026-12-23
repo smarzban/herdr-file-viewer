@@ -8,9 +8,10 @@ use crate::git::Status;
 use crate::index::walk_builder;
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::io::ErrorKind;
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -153,12 +154,40 @@ fn file_name_of(path: &Path) -> String {
         .into_owned()
 }
 
-/// The members of `set` whose parent is exactly `parent` — the synthesized changed-only tree's
-/// "immediate children of", shared by the emitter and the chain fold.
-fn children_of<'a>(set: &'a BTreeSet<PathBuf>, parent: &Path) -> Vec<&'a PathBuf> {
-    set.iter()
-        .filter(|p| p.parent().unwrap_or(Path::new("")) == parent)
-        .collect()
+/// The rows of the changed-only tree by parent: each folder's immediate children, in row order.
+/// Paths are root-relative and the root itself is the empty path.
+type ChildIndex = HashMap<PathBuf, Vec<(PathBuf, NodeKind)>>;
+
+/// Index a changed-set once, so listing a folder's children costs its children and not a scan of
+/// every change. One path can appear twice, as a folder and as the deleted file it replaced.
+fn index_children(changed: &BTreeMap<PathBuf, Status>) -> ChildIndex {
+    let mut index = ChildIndex::new();
+    let mut dirs: HashSet<&Path> = HashSet::new();
+    for file in changed.keys() {
+        let mut child = (file.as_path(), NodeKind::File);
+        while let Some(parent) = child.0.parent() {
+            let siblings = index.entry(parent.to_path_buf()).or_default();
+            siblings.push((child.0.to_path_buf(), child.1));
+            // The folders above one already seen are in the index.
+            if parent.as_os_str().is_empty() || !dirs.insert(parent) {
+                break;
+            }
+            child = (parent, NodeKind::Dir);
+        }
+    }
+    for siblings in index.values_mut() {
+        sort_entries(siblings);
+    }
+    index
+}
+
+/// Whether `paths` holds one strictly beneath `dir`. Paths compare component by component, so
+/// everything beneath a folder sorts directly after it, ahead of any sibling: the next key decides.
+fn holds_beneath(paths: &BTreeMap<PathBuf, Status>, dir: &Path) -> bool {
+    paths
+        .range::<Path, _>((Bound::Excluded(dir), Bound::Unbounded))
+        .next()
+        .is_some_and(|(next, _)| next.starts_with(dir))
 }
 
 /// The browsable file tree rooted at `root`.
@@ -213,6 +242,9 @@ pub struct TreeModel {
     /// The baseline changed-set driving the changed-only filter (AC-6) and fallback markers,
     /// also retained while the filter is off. Status mode supplies working-tree status instead.
     changed_filter: BTreeMap<PathBuf, Status>,
+    /// [`Self::changed_filter`] by parent folder, for the changed-only rows. Rebuilt with it, and
+    /// empty while that filter is off.
+    changed_children: ChildIndex,
 }
 
 impl TreeModel {
@@ -233,6 +265,7 @@ impl TreeModel {
             probe_reads: Cell::new(0),
             markers: BTreeMap::new(),
             changed_filter: BTreeMap::new(),
+            changed_children: ChildIndex::new(),
         }
     }
 
@@ -387,6 +420,11 @@ impl TreeModel {
     pub fn set_changed_only(&mut self, on: bool, changed: &BTreeMap<PathBuf, Status>) {
         self.changed_only = on;
         self.changed_filter = changed.clone();
+        self.changed_children = if on {
+            index_children(changed)
+        } else {
+            ChildIndex::new()
+        };
         self.clamp_cursor();
     }
 
@@ -512,56 +550,22 @@ impl TreeModel {
     /// Build the changed-only tree from the changed-set's paths (not the filesystem), so
     /// deletions — including whole deleted directories — are reviewable.
     fn changed_only_nodes(&self) -> Vec<Node> {
-        let files: BTreeSet<PathBuf> = self.changed_filter.keys().cloned().collect();
-        let mut dirs: BTreeSet<PathBuf> = BTreeSet::new();
-        for rel in &files {
-            let mut ancestor = rel.parent();
-            while let Some(p) = ancestor {
-                if p.as_os_str().is_empty() {
-                    break;
-                }
-                dirs.insert(p.to_path_buf());
-                ancestor = p.parent();
-            }
-        }
         let mut out = Vec::new();
-        self.emit_synthetic(Path::new(""), 0, &dirs, &files, &mut out);
+        self.emit_synthetic(Path::new(""), 0, &mut out);
         out
     }
 
-    fn emit_synthetic(
-        &self,
-        parent_rel: &Path,
-        depth: usize,
-        dirs: &BTreeSet<PathBuf>,
-        files: &BTreeSet<PathBuf>,
-        out: &mut Vec<Node>,
-    ) {
-        let mut children: Vec<(&PathBuf, NodeKind)> = children_of(dirs, parent_rel)
-            .into_iter()
-            .map(|d| (d, NodeKind::Dir))
-            .chain(
-                children_of(files, parent_rel)
-                    .into_iter()
-                    .map(|f| (f, NodeKind::File)),
-            )
-            .collect();
-        // Sorted BEFORE the fold below, on each child's own name — so compaction can only ever
-        // change a row's label and where it leads, never where it sits among its siblings.
-        children.sort_by(|a, b| {
-            cmp_sibling(
-                (a.0.file_name().unwrap_or_default(), a.1),
-                (b.0.file_name().unwrap_or_default(), b.1),
-            )
-        });
-
-        for (rel, kind) in children {
+    fn emit_synthetic(&self, parent_rel: &Path, depth: usize, out: &mut Vec<Node>) {
+        // Indexed in row order on each child's own name, BEFORE the fold below — so compaction can
+        // only ever change a row's label and where it leads, never where it sits among its siblings.
+        for (rel, kind) in self.changed_children_of(parent_rel) {
+            let kind = *kind;
             // Same fold as the full tree, over the synthesized set instead of the filesystem: while
             // a directory's only child is one directory and it holds no changed file of its own,
             // the chain becomes a single row. This is where it pays most — a changed-set tree is
             // all path, so `src/main/java/br/com/…` is otherwise one row per segment.
             let (rel, label) = if kind == NodeKind::Dir && self.compact_dirs {
-                self.compact_synthetic_chain(rel, dirs, files)
+                self.compact_synthetic_chain(rel)
             } else {
                 (rel.clone(), None)
             };
@@ -576,29 +580,24 @@ impl TreeModel {
                 label,
             });
             if kind == NodeKind::Dir {
-                self.emit_synthetic(&rel, depth + 1, dirs, files, out);
+                self.emit_synthetic(&rel, depth + 1, out);
             }
         }
+    }
+
+    fn changed_children_of(&self, dir: &Path) -> &[(PathBuf, NodeKind)] {
+        self.changed_children.get(dir).map_or(&[], Vec::as_slice)
     }
 
     /// [`compact_chain`](Self::compact_chain) for the synthesized changed-only tree: fold `start`
     /// down while its only child is a single directory and it holds no changed file directly, and
     /// return the deepest directory plus its `a/b/c` label (`None` when nothing folded).
-    fn compact_synthetic_chain(
-        &self,
-        start: &Path,
-        dirs: &BTreeSet<PathBuf>,
-        files: &BTreeSet<PathBuf>,
-    ) -> (PathBuf, Option<String>) {
+    fn compact_synthetic_chain(&self, start: &Path) -> (PathBuf, Option<String>) {
         let mut deepest = start.to_path_buf();
         let mut segments: Vec<String> = Vec::new();
-        loop {
-            let sub_dirs = children_of(dirs, &deepest);
-            if sub_dirs.len() != 1 || !children_of(files, &deepest).is_empty() {
-                break;
-            }
-            deepest = sub_dirs[0].clone();
-            segments.push(file_name_of(&deepest));
+        while let [(only, NodeKind::Dir)] = self.changed_children_of(&deepest) {
+            segments.push(file_name_of(only));
+            deepest = only.clone();
         }
         if segments.is_empty() {
             return (deepest, None);
@@ -628,10 +627,7 @@ impl TreeModel {
         let Ok(rel) = path.strip_prefix(&self.root) else {
             return false;
         };
-        self.markers
-            .keys()
-            .chain(self.changed_filter.keys())
-            .any(|k| k != rel && k.starts_with(rel))
+        holds_beneath(&self.markers, rel) || holds_beneath(&self.changed_filter, rel)
     }
 
     /// The `ignore` walk both readers below share: `dir`'s immediate children, gitignore-filtered
