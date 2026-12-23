@@ -1001,7 +1001,8 @@ fn a_width_change_reflows_markdown_at_the_new_width_but_a_height_change_does_not
 
 /// Draws real frames and settles each selection, for tests about what a frame's own measurements
 /// cause. A file's length comes from its name: `long*` is several screens, `medium*` one and a half,
-/// `short*` a few lines, and `edge*` fits only in the columns a scrollbar would take.
+/// `short*` a few lines, and `edge*` fits only in the columns a scrollbar would take. `side*` is
+/// several screens too, but fewer in more columns, as a side-by-side diff is.
 struct FrameLoop {
     ctrl: Controller,
     /// The width of every delegate run, a job's second one included.
@@ -1028,7 +1029,11 @@ impl LengthByName {
             // Some text takes fewer rows in fewer columns: too long in all of them, not in fewer.
             Some("quot") if all_columns => PANE_ROWS + 2,
             Some("quot") => PANE_ROWS,
+            Some("deep") if all_columns => PANE_ROWS + 12,
+            Some("deep") => PANE_ROWS + 10,
             Some("over") => PANE_ROWS / 2 + 1,
+            Some("side") if all_columns => 3 * PANE_ROWS,
+            Some("side") => 4 * PANE_ROWS,
             _ => 3,
         }
     }
@@ -1057,6 +1062,7 @@ impl ContentProvider for LengthByName {
         match name.get(..4) {
             // Two rows each in any of them.
             Some("over") => lines.extend((1..rows).map(|_| "x".repeat(2 * columns - 5))),
+            Some("wrap") => lines.extend((1..10).map(|_| "x".repeat(60))),
             // Fills its rows, which are too many until the pane is zoomed.
             Some("fold") => {
                 let columns = usize::from(width.unwrap());
@@ -1143,28 +1149,36 @@ impl FrameLoop {
     }
 
     fn terminal(columns: u16) -> ratatui::Terminal<ratatui::backend::TestBackend> {
-        ratatui::Terminal::new(ratatui::backend::TestBackend::new(columns, FRAME_ROWS)).unwrap()
+        Self::terminal_of(columns, FRAME_ROWS)
     }
 
-    /// Draw one frame and feed its measurements back, as the run loop does.
-    fn frame(&mut self) {
+    fn terminal_of(columns: u16, rows: u16) -> ratatui::Terminal<ratatui::backend::TestBackend> {
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(columns, rows)).unwrap()
+    }
+
+    /// Draw one frame and feed its measurements back, as the run loop does. Returns whether it asks
+    /// for another one.
+    fn frame(&mut self) -> bool {
         let view = self.ctrl.view_state();
         let (ctrl, terminal) = (&mut self.ctrl, &mut self.terminal);
+        let mut again = false;
         terminal
             .draw(|frame| {
                 let viewports = herdr_file_viewer::presenter::draw(frame, &view);
                 let geometry = herdr_file_viewer::presenter::geometry(frame.area(), &view);
-                ctrl.set_drawn_frame(viewports, geometry);
+                again = ctrl.set_drawn_frame(viewports, geometry);
             })
             .unwrap();
+        again
     }
 
     /// Draw and poll as the run loop does until a frame causes no more work.
     fn settle(&mut self) {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            self.frame();
-            if !self.ctrl.awaiting_worker() {
+            let again = self.frame();
+            assert!(Instant::now() < deadline, "the pane never settles");
+            if !again && !self.ctrl.awaiting_worker() {
                 return;
             }
             while self.ctrl.awaiting_worker() {
@@ -1282,10 +1296,124 @@ fn a_file_that_fits_the_zoomed_pane_gets_all_of_its_columns() {
     let full = frames.width();
     frames.select("fold.md");
     assert_eq!(full - frames.width(), 2, "long beside the tree");
-    frames.ctrl.handle(Intent::ToggleZoom);
-    frames.settle();
+    let (renders, _) = frames.cost(|frames| {
+        frames.ctrl.handle(Intent::ToggleZoom);
+    });
+    assert_eq!(renders, 2, "beside the scrollbar it had, and without");
     frames.assert_laid_out_as_drawn("fold.md");
     assert_eq!(frames.width(), 97);
+}
+
+/// The layout for fewer columns stays only as long as the file is too long for all of them.
+#[test]
+fn a_file_on_the_narrower_width_gets_all_columns_once_it_fits_them() {
+    let mut frames = FrameLoop::new(&["a.rs", "quote.md"], 100);
+    // From a code file, whose view is one column wider: the rows are still counted at the right width.
+    let cost = frames.cost(|frames| {
+        frames.ctrl.handle(Intent::NavDown);
+    });
+    assert_eq!(cost, (2, 2), "once at each width");
+    let full = frames.width();
+    let laid_out = |frames: &FrameLoop| frames.ctrl.content().lines[0].to_string();
+    assert_eq!(laid_out(&frames), format!("w=Some({}):quote.md", full - 2));
+
+    // A frame that changes nothing about the pane renders nothing.
+    assert_eq!(frames.cost(|_| ()), (0, 0));
+
+    frames.terminal = FrameLoop::terminal_of(100, FRAME_ROWS + 10);
+    frames.settle();
+    assert_eq!(laid_out(&frames), format!("w=Some({full}):quote.md"));
+}
+
+/// What one file was too long for says nothing about the next.
+#[test]
+fn a_file_that_fits_all_columns_gets_them_after_one_that_did_not() {
+    let mut frames = FrameLoop::new(&["a.md", "deep.md", "quote.md"], 100);
+    let mut down_at = |rows: u16| {
+        frames.terminal = FrameLoop::terminal_of(100, rows);
+        frames.settle();
+        frames.cost(|frames| {
+            frames.ctrl.handle(Intent::NavDown);
+        });
+    };
+    down_at(FRAME_ROWS + 10); // `deep.md` is too long for all columns here
+    down_at(FRAME_ROWS); // and `quote.md` here, but not in two rows more
+    frames.terminal = FrameLoop::terminal_of(100, FRAME_ROWS + 2);
+    frames.settle();
+    frames.assert_laid_out_as_drawn("quote.md");
+}
+
+/// A file that changed on disk is laid out again at the width it already has. With more columns, and
+/// so fewer rows, in between, a reader at the end of it would be moved up.
+#[test]
+fn a_reload_keeps_the_place_at_the_end_of_a_long_file() {
+    let mut frames = FrameLoop::launch(&["a.rs", "side.rs"], 100, true);
+    frames.select("side.rs");
+    frames.ctrl.handle(Intent::ToggleFocus);
+    for _ in 0..8 {
+        frames.ctrl.handle(Intent::PageDown);
+    }
+    frames.settle();
+    let end = frames.ctrl.content_scroll();
+    assert_eq!(
+        usize::from(end),
+        3 * PANE_ROWS,
+        "four screens, the last one shown"
+    );
+
+    std::fs::write(frames._dir.path().join("side.rs"), "changed").unwrap();
+    let (renders, _) = frames.cost(|frames| {
+        frames.ctrl.handle_focus_gained();
+    });
+    assert_eq!(renders, 1);
+    assert_eq!(frames.ctrl.content_scroll(), end);
+    frames.assert_laid_out_as_drawn("side.rs");
+}
+
+/// Whether a wrapped file has a scrollbar depends on the file and the pane, not on the frame before.
+/// Nothing may be pressed for a while, so the frame that shows it wrong has to ask for the next one.
+#[test]
+fn a_wrapped_file_has_its_scrollbar_whatever_the_pane_was_before() {
+    // Each line fits a row in 100 columns, and takes two in 85: ten rows, or nineteen.
+    let mut frames = FrameLoop::new(&["wrap.rs"], 100);
+    frames.ctrl.handle(Intent::ToggleWrap);
+    frames.settle();
+    let has_scrollbar = |frames: &FrameLoop| {
+        let buffer = frames.terminal.backend().buffer();
+        buffer.content().iter().any(|cell| cell.symbol() == "▐")
+    };
+    assert!(!has_scrollbar(&frames), "at first");
+    // At 30 columns only the tree shows.
+    for (columns, scrollbar) in [
+        (85, true),
+        (100, false),
+        (30, false),
+        (85, true),
+        (30, false),
+    ] {
+        frames.terminal = FrameLoop::terminal(columns);
+        frames.settle();
+        assert_eq!(has_scrollbar(&frames), scrollbar, "{columns} columns");
+    }
+    frames.terminal = FrameLoop::terminal(100);
+    frames.settle();
+    assert!(!has_scrollbar(&frames), "shown again");
+}
+
+/// A folder's diff is not rendered again for its width, so it gets that of the last frame.
+#[test]
+fn a_folders_diff_goes_by_the_width_of_the_text_before_it() {
+    let mut frames = FrameLoop::launch(&["dir/long1.rs", "dir/long2.rs"], 100, true);
+    let full = frames.width();
+    frames.select("long1.rs");
+    let beside_bar = frames.width();
+    assert_eq!(full - beside_bar, 2);
+    let (renders, runs) = frames.cost(|frames| {
+        frames.ctrl.handle(Intent::NavUp);
+    });
+    assert_eq!((renders, runs), (1, 1));
+    let shown = frames.ctrl.content().lines[0].to_string();
+    assert_eq!(shown, format!("w=Some({beside_bar}):dir"));
 }
 
 /// Wrapping changes how many rows a diff takes without rendering it again.
@@ -1333,11 +1461,11 @@ fn the_left_gap_is_not_taken_for_a_resize() {
 fn a_resize_renders_for_the_new_width_and_hiding_the_pane_renders_nothing() {
     let resize =
         |columns: u16| move |frames: &mut FrameLoop| frames.terminal = FrameLoop::terminal(columns);
-    // A long file takes one more render each time, beside its scrollbar.
+    // Only a file that was not on screen yet takes one more, beside its scrollbar.
     for (first, second, bar) in [("long1.md", "long2.md", 1), ("short1.md", "short2.md", 0)] {
         let mut frames = FrameLoop::new(&[first, second], 100);
         let narrow = frames.width();
-        assert_eq!(frames.cost(resize(130)).0, 1 + bar);
+        assert_eq!(frames.cost(resize(130)).0, 1);
         assert!(frames.width() > narrow);
 
         // Resized while the next file is still rendering.
@@ -1355,7 +1483,7 @@ fn a_resize_renders_for_the_new_width_and_hiding_the_pane_renders_nothing() {
         assert_eq!(frames.cost(resize(100)), (0, 0), "shown again");
         assert_eq!(frames.width(), narrow);
         frames.cost(resize(30));
-        assert_eq!(frames.cost(resize(130)).0, 1 + bar, "back at another width");
+        assert_eq!(frames.cost(resize(130)).0, 1, "back at another width");
     }
 }
 
