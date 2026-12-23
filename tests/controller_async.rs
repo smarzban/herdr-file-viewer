@@ -1461,24 +1461,52 @@ fn status_mode_forces_working_tree_file_diff() {
 }
 
 /// A Git stub whose directory diff goes on until it is told nobody wants it, the way a folder of
-/// thousands of new files does.
-struct EndlessDirectoryDiff {
+/// thousands of new files does, and so does the diff of `stuck.rs`, the way a git that hangs does.
+struct EndlessDiffs {
     root: PathBuf,
     started_tx: mpsc::Sender<()>,
     stopped_tx: mpsc::Sender<PathBuf>,
 }
-impl GitService for EndlessDirectoryDiff {
+impl EndlessDiffs {
+    fn until_superseded(&self, superseded: &dyn Fn() -> bool) -> Option<String> {
+        self.started_tx.send(()).expect("test observes the start");
+        // Only bounds a failure: the test ends this by moving the selection.
+        let give_up = Instant::now() + Duration::from_secs(20);
+        while !superseded() {
+            if Instant::now() > give_up {
+                return Some("never told to stop".into());
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        self.stopped_tx
+            .send(self.root.clone())
+            .expect("test observes the stop");
+        None
+    }
+}
+impl GitService for EndlessDiffs {
     fn status(&self) -> BTreeMap<PathBuf, Status> {
-        BTreeMap::from([
-            (PathBuf::from("src/a.rs"), Status::Modified),
-            (PathBuf::from("src/b.rs"), Status::Modified),
-        ])
+        ["src/a.rs", "src/b.rs", "src/stuck.rs"]
+            .map(|path| (PathBuf::from(path), Status::Modified))
+            .into()
     }
     fn changed_set(&self, _: Baseline) -> BTreeMap<PathBuf, Status> {
         self.status()
     }
-    fn diff(&self, rel: &Path, _: Baseline, _full: bool) -> String {
-        format!("FILEDIFF:{}", rel.display())
+    fn diff(&self, _: &Path, _: Baseline, _full: bool) -> String {
+        unreachable!("the worker asks for a diff it can abandon")
+    }
+    fn diff_unless(
+        &self,
+        rel: &Path,
+        _: Baseline,
+        _full: bool,
+        superseded: &dyn Fn() -> bool,
+    ) -> Option<String> {
+        if rel.ends_with("stuck.rs") {
+            return self.until_superseded(superseded);
+        }
+        Some(format!("FILEDIFF:{}", rel.display()))
     }
     fn diff_directory(&self, _: &Path, _: Baseline) -> String {
         unreachable!("the worker asks for a diff it can abandon")
@@ -1489,24 +1517,13 @@ impl GitService for EndlessDirectoryDiff {
         _: Baseline,
         superseded: &dyn Fn() -> bool,
     ) -> Option<String> {
-        self.started_tx.send(()).expect("test observes the start");
-        // Only bounds a failure: the test ends this by moving the selection.
-        let give_up = Instant::now() + Duration::from_secs(20);
-        while !superseded() {
-            if Instant::now() > give_up {
-                return Some("DIRDIFF: never told to stop".into());
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        self.stopped_tx
-            .send(self.root.clone())
-            .expect("test observes the stop");
-        None
+        self.until_superseded(superseded)
     }
 }
 
 /// Moving off a folder in the `d` view must stop its diff, not wait behind it: there is one render
-/// worker, so the next file could not show until the whole folder had been read. Switching worktree
+/// worker, so the next file could not show until the whole folder had been read. The same goes for a
+/// file whose diff hangs. Switching worktree
 /// stops it too, and the new root's worker stops for the next selection just as the first one did.
 #[test]
 fn leaving_a_folder_abandons_its_diff_and_shows_the_next_file() {
@@ -1516,12 +1533,13 @@ fn leaving_a_folder_abandons_its_diff_and_shows_the_next_file() {
         std::fs::create_dir_all(root.path().join("src")).unwrap();
         std::fs::write(root.path().join("src/a.rs"), "a\n").unwrap();
         std::fs::write(root.path().join("src/b.rs"), "b\n").unwrap();
+        std::fs::write(root.path().join("src/stuck.rs"), "c\n").unwrap();
     }
     let (started_tx, started_rx) = mpsc::channel();
     let (stopped_tx, stopped_rx) = mpsc::channel();
     let components = Components {
         providers: Box::new(move |resolved| RootProviders {
-            git: Arc::new(EndlessDirectoryDiff {
+            git: Arc::new(EndlessDiffs {
                 root: resolved.root.clone(),
                 started_tx: started_tx.clone(),
                 stopped_tx: stopped_tx.clone(),
@@ -1588,6 +1606,12 @@ fn leaving_a_folder_abandons_its_diff_and_shows_the_next_file() {
             select(&mut ctrl, "src", Intent::NavUp);
             started();
         }
+        select(&mut ctrl, "stuck.rs", Intent::NavDown);
+        started();
+        select(&mut ctrl, "b.rs", Intent::NavUp);
+        await_contains(&mut ctrl, "diff=FILEDIFF:src/b.rs");
+        select(&mut ctrl, "src", Intent::NavUp);
+        started();
     }
 }
 

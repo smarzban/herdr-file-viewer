@@ -485,6 +485,7 @@ mod tests {
         /// up.
         #[test]
         fn capture_returns_the_answer_of_a_child_whose_pipe_outlives_it() {
+            assert_eq!(LEFTOVER_GRACE, Duration::from_secs(1));
             let started = Instant::now();
             let captured = capture(
                 &mut shell("sleep 60 & echo $!", Path::new("")),

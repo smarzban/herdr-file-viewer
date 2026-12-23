@@ -417,24 +417,21 @@ fn a_git_that_hangs_is_stopped_once_its_answer_is_no_longer_wanted() {
         let (tx, rx) = std::sync::mpsc::channel();
         let root = repo.path().to_path_buf();
         std::thread::spawn(move || {
-            // Asked this often about one git command, it is running and does not end.
-            let asked = std::cell::Cell::new((0, 0));
-            let start = commands_built();
+            // Each query is a filter inventory and the query itself. Only the one that hangs is given
+            // up on, after it has had time to start: one that is merely slow is waited for.
+            let hanging = commands_built() + commands_before + 2;
+            let asked = std::cell::Cell::new(0);
             let answer = diff_directory_unless(&root, Path::new(""), Baseline::Head, None, &|| {
-                let (command, times) = asked.get();
-                let now = commands_built();
-                asked.set((now, if now == command { times + 1 } else { 0 }));
-                asked.get().1 >= 30
+                asked.set(asked.get() + usize::from(commands_built() >= hanging));
+                asked.get() >= 30
             });
-            let _ = tx.send((answer, asked.get().1, commands_built() - start));
+            let _ = tx.send((answer, commands_built() == hanging));
         });
-        let (answer, asked, commands) = rx
+        let (answer, stopped_there) = rx
             .recv_timeout(std::time::Duration::from_secs(30))
             .unwrap_or_else(|_| panic!("{step}: git was not stopped"));
-        assert_eq!(answer, None, "{step}");
-        assert!(asked >= 30, "{step}: git did not hang");
-        // Each query is a filter inventory and the query itself.
-        assert_eq!(commands, commands_before + 2, "{step}: it hung elsewhere");
+        assert_eq!(answer, None, "{step}: git did not hang");
+        assert!(stopped_there, "{step}: another git was started");
     }
 }
 
