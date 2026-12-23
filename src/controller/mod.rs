@@ -72,7 +72,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak, mpsc};
 use std::time::{Duration, Instant};
 
@@ -139,6 +139,9 @@ const PREVIEW_SPLIT_STEP: u16 = 5;
 const SPLIT_DRAG_MIN: u16 = 10;
 /// How many columns one horizontal-scroll keypress moves the content pane.
 const HSCROLL_STEP: u16 = 8;
+/// How long a preview waits for git to name the branch it is read on. Git takes that from a file or
+/// two, so one that needs longer is stuck.
+const BRANCH_PATIENCE: Duration = Duration::from_secs(1);
 /// How long a [`Flash`] stays at full brightness before it starts to dim.
 const FLASH_FULL: Duration = Duration::from_millis(1600);
 /// How long a [`Flash`] lingers dimmed after [`FLASH_FULL`] before it disappears entirely. The
@@ -539,9 +542,6 @@ struct RenderJob {
     root: PathBuf,
     /// Branch identity captured with `root`; never inferred from the cursor when the result lands.
     branch: BranchState,
-    /// Whether git is still being asked which branch this is, as after a checkout elsewhere. The
-    /// worker then finds out itself: the document, and any pin made of it, keeps the name for good.
-    branch_unsettled: bool,
     /// Repo-root-relative path for the git diff query (`None` if outside the root).
     rel: Option<PathBuf>,
     mode: ViewMode,
@@ -1143,9 +1143,11 @@ pub struct Controller {
     spotlight_dismissal_store: Option<Box<dyn update::dismissal::SpotlightDismissalStore>>,
     /// One-shot receiver for a background notice replacement (`None` when no check ran).
     notice_rx: Option<mpsc::Receiver<NoticeSnapshot>>,
-    /// One-shot receiver for a re-root's off-thread status/changed-set computation (AC-17).
-    /// `Some` between a re-root and the tick that applies the result; `None` otherwise.
+    /// The git query running off the input thread, for a refresh or a re-root (AC-17). `Some` until
+    /// the tick that takes its answer, or until something newer makes that worthless.
     pending_git: Option<PendingGit>,
+    /// Whether `pending_git` is `Some`, for the render worker.
+    branch_unsettled: Arc<AtomicBool>,
     /// Whether focus, `r` and editor return read git off the input thread.
     background_refresh: bool,
     /// The currently open modal overlay, or [`Modal::None`] when the columns have focus.
@@ -1263,8 +1265,13 @@ impl Controller {
         // channel (AC-23). The worker exits when the job sender (held by the controller) is
         // dropped — which is also how a re-root retires the old worker.
         let render_latest = Arc::new(AtomicU64::new(0));
-        let (job_tx, result_rx) =
-            Self::spawn_worker(Arc::clone(&git), content, Arc::clone(&render_latest));
+        let branch_unsettled = Arc::new(AtomicBool::new(false));
+        let (job_tx, result_rx) = Self::spawn_worker(
+            Arc::clone(&git),
+            content,
+            Arc::clone(&render_latest),
+            Arc::clone(&branch_unsettled),
+        );
         let project_search_latest = Arc::new(AtomicU64::new(0));
         let (project_search_tx, project_search_rx) = Self::spawn_project_search_worker(
             Arc::new(crate::repo_search::search_with),
@@ -1342,6 +1349,7 @@ impl Controller {
             spotlight_dismissal_store: None,
             notice_rx: None,
             pending_git: None,
+            branch_unsettled,
             background_refresh: false,
             modal: Modal::None,
             pending_goto: None,
@@ -1376,6 +1384,7 @@ impl Controller {
         git: Arc<dyn GitService>,
         content: Box<dyn ContentProvider>,
         latest: Arc<AtomicU64>,
+        branch_unsettled: Arc<AtomicBool>,
     ) -> (mpsc::Sender<RenderJob>, mpsc::Receiver<RenderCompletion>) {
         let (job_tx, job_rx) = mpsc::channel::<RenderJob>();
         let (result_tx, result_rx) = mpsc::channel::<RenderCompletion>();
@@ -1385,9 +1394,6 @@ impl Controller {
                 // matters, so skip superseded jobs rather than render each in turn.
                 while let Ok(newer) = job_rx.try_recv() {
                     job = newer;
-                }
-                if job.branch_unsettled {
-                    job.branch = branch_state(crate::git::head_state(&job.root).0);
                 }
                 // Contain a panic anywhere in the per-job work (the diff read and the render)
                 // so the worker thread always survives to send a result. The diff is read here,
@@ -1402,7 +1408,18 @@ impl Controller {
                 // Only git is abandoned part-way. A superseded job that has its diff goes on through
                 // the renderer, which has a time limit of its own, and `poll` drops its result by
                 // seq.
-                let superseded = || latest.load(Ordering::Acquire) > job.seq;
+                let seq = job.seq;
+                let superseded = || latest.load(Ordering::Acquire) > seq;
+                // A file read while a refresh waits for git may be on another branch than the last
+                // answer said. A git that does not say so soon must not keep the file from showing;
+                // it is then named after the branch known so far, until the refresh is answered.
+                if branch_unsettled.load(Ordering::Acquire) {
+                    let asked = Instant::now();
+                    let give_up = || superseded() || asked.elapsed() > BRANCH_PATIENCE;
+                    if let Some((branch, _)) = crate::git::head_state_unless(&job.root, &give_up) {
+                        job.branch = branch_state(branch);
+                    }
+                }
                 let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
                     let raw_diff = if matches!(job.mode, ViewMode::Diff | ViewMode::FullDiff)
                         && job.is_git
@@ -1574,8 +1591,12 @@ impl Controller {
         // `job_tx` drops the old sender, so the old worker (holding the old git Arc + content)
         // exits; the new worker owns the new providers.
         let RootProviders { git, content } = (self.providers)(&resolved);
-        let (job_tx, result_rx) =
-            Self::spawn_worker(Arc::clone(&git), content, Arc::clone(&self.render_latest));
+        let (job_tx, result_rx) = Self::spawn_worker(
+            Arc::clone(&git),
+            content,
+            Arc::clone(&self.render_latest),
+            Arc::clone(&self.branch_unsettled),
+        );
         self.git = git;
         self.job_tx = job_tx;
         self.result_rx = result_rx;
@@ -1655,9 +1676,8 @@ impl Controller {
 
     /// Compute the new root's working-tree status + changed-set OFF the input thread (AC-17),
     /// to be applied by [`poll`]. A non-repo has no git state — apply the (empty) changed-only
-    /// filter synchronously and clear any pending fetch. Unlike `refresh_git_state` (which runs
-    /// synchronously on launch / editor-return / refresh / focus-gain), this is
-    /// the re-root path, where the heavier status/changed-set work must not block input.
+    /// filter synchronously and clear any pending fetch. Unlike at launch, nothing waits for git: this
+    /// happens mid-session, where the heavier status/changed-set work must not block input.
     fn dispatch_status_refresh(&mut self) {
         if !self.is_git_repo {
             // Non-repo: both filters collapse to empty. Prefer the active mode's set.
@@ -1666,10 +1686,10 @@ impl Controller {
             } else {
                 self.tree.set_changed_only(self.changed_only, &self.changed); // empty
             }
-            self.pending_git = None;
+            self.drop_pending_status();
             return;
         }
-        self.pending_git = None; // the old root's
+        self.drop_pending_status(); // the old root's
         self.request_git_state(GitRefresh::Late);
     }
 
@@ -4125,7 +4145,6 @@ impl Controller {
             seq,
             root: self.root.clone(),
             branch: self.captured_branch(),
-            branch_unsettled: self.pending_git.is_some(),
             presentation: self.preview_presentation(mode),
             path,
             rel,
@@ -4223,7 +4242,6 @@ impl Controller {
                 seq,
                 root: self.root.clone(),
                 branch: self.captured_branch(),
-                branch_unsettled: self.pending_git.is_some(),
                 presentation: self.preview_presentation(mode),
                 path: node.path,
                 rel,
@@ -5308,7 +5326,6 @@ mod tests {
                 path: PathBuf::from("/none/a.md"),
                 root: PathBuf::from("/none"),
                 branch: BranchState::Detached,
-                branch_unsettled: false,
                 rel: None,
                 mode,
                 baseline: Baseline::Head,

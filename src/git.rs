@@ -776,9 +776,22 @@ pub fn current_branch(repo_root: &Path) -> Option<String> {
 /// The current branch (as [`current_branch`]) and HEAD's commit id, from ONE `git rev-parse`.
 /// Both `None` outside a repo or before the first commit (an unborn HEAD fails the call).
 pub fn head_state(repo_root: &Path) -> (Option<String>, Option<String>) {
-    let Some(out) = run_trimmed(repo_root, &["rev-parse", "HEAD", "--abbrev-ref", "HEAD"]) else {
-        return (None, None);
-    };
+    run_trimmed(repo_root, HEAD_STATE_ARGS).map_or((None, None), |out| parse_head_state(&out))
+}
+
+/// [`head_state`] for a caller that may stop waiting for the answer: `None` once `give_up` says so,
+/// and when git has none.
+pub(crate) fn head_state_unless(
+    repo_root: &Path,
+    give_up: &dyn Fn() -> bool,
+) -> Option<(Option<String>, Option<String>)> {
+    let answer = run_bytes_unless(repo_root, HEAD_STATE_ARGS, give_up)?;
+    Some(parse_head_state(&trimmed(answer)))
+}
+
+const HEAD_STATE_ARGS: &[&str] = &["rev-parse", "HEAD", "--abbrev-ref", "HEAD"];
+
+fn parse_head_state(out: &str) -> (Option<String>, Option<String>) {
     let mut lines = out.lines();
     let oid = lines.next().map(str::to_owned);
     let branch = lines.next().filter(|b| *b != "HEAD").map(str::to_owned);

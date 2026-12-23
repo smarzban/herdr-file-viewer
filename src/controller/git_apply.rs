@@ -56,11 +56,11 @@ impl Controller {
     /// made while one runs may be about a change that one has already read past, so git is asked again
     /// when it is done, once, however many requests came in between.
     pub(super) fn request_git_state(&mut self, cause: GitRefresh) {
-        // `Fresh` has had its render when it was asked for, so what is left of it is `Late`.
-        let cause = if cause == GitRefresh::Fresh {
-            GitRefresh::Late
-        } else {
-            cause
+        // `Fresh` has had its render when it was asked for, so what is left of it is `Late`. And a
+        // hold that begins while git runs puts off what the answer finds, it does not cancel it.
+        let cause = match cause {
+            GitRefresh::Focus if self.preview_held() => GitRefresh::Focus,
+            _ => GitRefresh::Late,
         };
         if let Some(pending) = &mut self.pending_git {
             // One answer will stand for every request so far, so it does what the most demanding
@@ -75,7 +75,7 @@ impl Controller {
         let baseline = self.baseline;
         let root = self.root.clone();
         let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
+        let query = std::thread::Builder::new().spawn(move || {
             // Contain a git-query panic so the thread can't abort the process — parity with the
             // render worker. On panic we simply don't send; `poll` handles the `Disconnected`
             // channel, so the markers just don't change rather than the viewer crashing.
@@ -87,11 +87,18 @@ impl Controller {
                 let _ = tx.send(answer); // receiver may be gone if re-rooted again — fine
             }
         });
-        self.pending_git = Some(PendingGit {
+        // With no thread to be had, it is as with a query that crashed: the next refresh asks again.
+        self.set_pending_git(query.is_ok().then_some(PendingGit {
             rx,
             cause,
             ask_again: false,
-        });
+        }));
+    }
+
+    fn set_pending_git(&mut self, pending: Option<PendingGit>) {
+        self.branch_unsettled
+            .store(pending.is_some(), Ordering::Release);
+        self.pending_git = pending;
     }
 
     /// Apply git state that was asked for off-thread, if it has arrived. Returns whether it had.
@@ -115,6 +122,7 @@ impl Controller {
         else {
             return false;
         };
+        self.set_pending_git(None);
         if ask_again {
             self.request_git_state(cause);
             return false;
@@ -172,17 +180,16 @@ impl Controller {
         }
     }
 
-    /// Re-render the selected file if its preview is stale. Returns whether it was.
-    fn refresh_stale_preview(&mut self) -> bool {
+    /// Re-render the selected file if its preview is stale.
+    fn refresh_stale_preview(&mut self) {
         let Some(node) = self.tree.selected().filter(|n| n.kind == NodeKind::File) else {
-            return false;
+            return;
         };
         match self.preview_refresh(&node.path) {
             Some(PreviewRefresh::Render) => self.dispatch_render(),
             Some(PreviewRefresh::Reflow(mode)) => self.dispatch_reflow(node.path, mode),
-            None => return false,
+            None => {}
         }
-        true
     }
 
     /// Whether replacing the displayed document now would clobber something the user is in the
@@ -211,12 +218,8 @@ impl Controller {
         match std::mem::take(&mut self.deferred_preview) {
             DeferredPreview::None => {}
             DeferredPreview::Reflow => self.rerender_after_resize(),
-            DeferredPreview::Recheck => {
-                // A resize may have been put off under the same hold; a re-render covers it.
-                if !self.refresh_stale_preview() {
-                    self.rerender_after_resize();
-                }
-            }
+            // A resize put off under the same hold shows in the next frame, which corrects it.
+            DeferredPreview::Recheck => self.refresh_stale_preview(),
             DeferredPreview::Render => self.dispatch_render(),
         }
     }
@@ -258,8 +261,8 @@ impl Controller {
         let stale = stamp.file != FileStamp::of(path)
             || stamp.status != self.change_status(path)
             || stamp.head != self.head_token(mode)
-            // The document names the branch it came from.
-            || stamp.branch != self.captured_branch();
+            // The document names the branch it came from. Until git answers it knows better.
+            || (self.pending_git.is_none() && stamp.branch != self.captured_branch());
         stale.then_some(PreviewRefresh::Reflow(mode))
     }
 
@@ -297,7 +300,7 @@ impl Controller {
     ///
     /// A new changed-set can name files the cached listings predate, so they are dropped first,
     /// before anything reads the tree against it. That covers the callers that do not go through
-    /// [`refresh_git_state`](Self::refresh_git_state): `b`, and the off-thread re-root status.
+    /// [`refresh_git_state`](Self::refresh_git_state): `b`, and an answer from off the input thread.
     pub(super) fn set_changed(&mut self, changed: BTreeMap<PathBuf, Status>) {
         self.changed = changed;
         self.tree.invalidate_disk_cache();
@@ -348,9 +351,9 @@ impl Controller {
     /// Re-query git for the working-tree status (tree markers, AC-7) and the changed-set
     /// against the active baseline (AC-16), updating the tree caches. Without a repo only the
     /// tree's cached directory listings and fold shapes are dropped (AC-26 — no git is queried).
-    /// Runs on the calling thread, but only on deliberate, infrequent actions — launch, editor
-    /// return, the `r` refresh key, focus-gain, and `b` while a switched worktree's first status is
-    /// pending — never the hot navigation path, where the diff is fetched off-thread (AC-23).
+    /// Runs on the calling thread: at launch, for `b` while an answer is still on its way, and for
+    /// every refresh of a controller without [`set_background_refresh`](Self::set_background_refresh).
+    /// Never on the hot navigation path, where the diff is fetched off-thread (AC-23).
     pub(super) fn refresh_git_state(&mut self) {
         // Before the repo guard: this is the viewer's "the world may have moved" moment, and a
         // directory without a repo still gains and loses files. The tree caches its directory
@@ -368,18 +371,17 @@ impl Controller {
         // even when the root is a subdir; `None` on a detached HEAD (border omits the branch).
         // One `git rev-parse` reads HEAD's commit alongside it, for the focus-gain diff check.
         (self.current_branch, self.head_oid) = crate::git::head_state(&self.root);
-        // Drop any pending re-root async status fetch: this sync
-        // refresh has just produced the authoritative status/changed-set, so an older in-flight
-        // async result must not later clobber it in `poll`. Invariant: every synchronous
-        // git-state recompute invalidates a pending re-root async fetch.
+        // This has just produced the authoritative status/changed-set, so an older answer still on
+        // its way must not later clobber it in `poll`. Invariant: every synchronous git-state
+        // recompute invalidates a pending query.
         self.drop_pending_status();
     }
 
-    /// Drop any pending re-root async status/changed-set fetch so a stale in-flight result
-    /// cannot later overwrite a freshly-recomputed synchronous git state in [`poll`]. Must be
-    /// called after every synchronous git-state recompute.
+    /// Drop any pending query so its answer cannot later overwrite a freshly-recomputed synchronous
+    /// git state in [`poll`], or another root's. Must be called after every synchronous git-state
+    /// recompute.
     pub(super) fn drop_pending_status(&mut self) {
-        self.pending_git = None;
+        self.set_pending_git(None);
     }
 }
 

@@ -25,6 +25,53 @@ use expectrl::process::unix::WaitStatus;
 use expectrl::{Eof, Expect, Session};
 use std::time::Duration;
 
+/// Regaining focus asks git again. One that never answers must not take anything else with it: not the
+/// keys, and not the next file, which needs nothing from git.
+#[test]
+fn a_git_that_hangs_after_launch_leaves_the_viewer_usable() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (dir, tools) = (TempDir::new(), TempDir::new());
+    init_repo_with_commit(dir.path());
+    for (name, text) in [("a.txt", "AMARK"), ("b.txt", "BMARK"), ("c.txt", "CMARK")] {
+        std::fs::write(dir.path().join(name), text).unwrap();
+    }
+    git(dir.path(), &["add", "."]);
+    git(dir.path(), &["commit", "-q", "-m", "three files"]);
+
+    // Waits for as long as the file `stuck` exists, so nothing is left running after the test.
+    let path = std::env::var_os("PATH").expect("git is found through it");
+    let real = std::env::split_paths(&path).map(|dir| dir.join("git"));
+    let real = real.into_iter().find(|git| git.is_file()).unwrap();
+    let (wrapper, stuck) = (tools.path().join("git"), tools.path().join("stuck"));
+    let script = format!(
+        "#!/bin/sh\nwhile [ -e '{}' ]; do sleep 0.05; done\nexec '{}' \"$@\"\n",
+        stuck.display(),
+        real.display()
+    );
+    std::fs::write(&wrapper, script).unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let first = std::iter::once(tools.path().to_path_buf());
+    let path = std::env::join_paths(first.chain(std::env::split_paths(&path))).unwrap();
+
+    let mut cmd = viewer_command(dir.path());
+    cmd.env("PATH", path);
+    let mut s = Session::spawn(cmd).expect("spawn the viewer in a pty");
+    s.set_expect_timeout(Some(Duration::from_secs(15)));
+    s.expect("AMARK").expect("the first file");
+
+    std::fs::write(&stuck, "").unwrap();
+    s.send("\x1b[I").expect("the pane regains focus");
+    s.send("j").expect("send j");
+    s.expect("BMARK").expect("the next file, without git");
+    s.send("j").expect("send j");
+    s.expect("CMARK").expect("and the one after");
+    std::fs::remove_file(&stuck).unwrap();
+
+    s.send("q").expect("send q");
+    s.expect(Eof).expect("the viewer ends");
+}
+
 /// AC-7 e2e oracle: the go-to-file finder routes printable keys to the query (not the tree),
 /// and Enter confirms the selection while Esc cancels. We drive `f`, then type `j` and `w`
 /// (keys that are otherwise NavDown and ToggleWrap in the viewer), and assert the overlay shows
