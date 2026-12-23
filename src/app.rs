@@ -38,9 +38,11 @@ use std::time::{Duration, Instant};
 /// How long the input poll blocks each tick before draining finished off-thread renders, so
 /// late content appears promptly without the loop busy-spinning.
 const TICK: Duration = Duration::from_millis(50);
-/// The poll interval while the finder is indexing or matching, so a result that outlasted the
-/// keystroke's settle budget paints soon after it lands instead of up to a full `TICK` later.
-const FINDER_BUSY_TICK: Duration = Duration::from_millis(10);
+/// The poll interval while a worker owes a result, so it paints soon after it lands instead of up
+/// to a full `TICK` later. It also lets a held `j` show the files it passes: at a key-repeat rate
+/// faster than `TICK`, every wait would otherwise end in the next key, which supersedes the render
+/// that had just finished.
+const BUSY_TICK: Duration = Duration::from_millis(10);
 
 /// Per-render wall-clock budget for an external renderer before the plain-text fallback.
 const RENDER_TIMEOUT: Duration = Duration::from_secs(5);
@@ -431,8 +433,8 @@ where
             // `draw_if_needed` asked for an immediate follow-up paint (e.g. post-draw scroll
             // clamp or deferred launch zoom); poll non-blockingly so it paints right away.
             Duration::ZERO
-        } else if controller.finder_busy() {
-            FINDER_BUSY_TICK
+        } else if controller.awaiting_worker() {
+            BUSY_TICK
         } else {
             TICK
         };
@@ -1741,6 +1743,139 @@ mod tests {
             },
         );
         (controller, root)
+    }
+
+    /// The short tick must end with the work it waits for. Each state here either owes a result or
+    /// looks as if it might: a selection that bumps the render sequence without a job, a reflow that
+    /// was superseded, a renderer that crashed, a search that was closed.
+    #[test]
+    fn the_loop_polls_quickly_only_while_a_worker_result_is_due() {
+        use crate::intent::Intent;
+        use ratatui::backend::TestBackend;
+        use std::sync::{Condvar, Mutex};
+
+        #[derive(Clone, Default)]
+        struct Gate(Arc<(Mutex<bool>, Condvar)>);
+        impl Gate {
+            fn set(&self, open: bool) {
+                *self.0.0.lock().unwrap() = open;
+                self.0.1.notify_all();
+            }
+            fn pass(&self) {
+                let open = self.0.0.lock().unwrap();
+                drop(self.0.1.wait_while(open, |open| !*open).unwrap());
+            }
+        }
+        struct GatedRender(Gate);
+        impl ContentProvider for GatedRender {
+            fn render(&self, path: &Path, _: ViewMode, _: Option<&str>) -> RenderResult {
+                self.0.pass();
+                assert!(!path.ends_with("crash.rs"), "a renderer that panics");
+                RenderResult {
+                    content: ratatui::text::Text::raw("body"),
+                    notices: Vec::new(),
+                    source: None,
+                }
+            }
+        }
+
+        let root = tmp("busy-tick");
+        std::fs::create_dir(root.join("a-folder")).unwrap();
+        std::fs::write(root.join("crash.rs"), "x").unwrap();
+        std::fs::write(root.join("doc.md"), "x").unwrap();
+        let gate = Gate::default();
+        let provider_gate = gate.clone();
+        let mut controller = Controller::new(
+            root::Resolved {
+                root: root.clone(),
+                is_git_repo: false,
+                repo_root: None,
+                is_worktree: false,
+                base_branch: None,
+            },
+            Baseline::Head,
+            Components {
+                providers: Box::new(move |_| RootProviders {
+                    git: Arc::new(RouteGit),
+                    content: Box::new(GatedRender(provider_gate.clone())),
+                }),
+                editor: Box::new(RouteEditor),
+                clipboard: Box::new(RouteClipboard),
+                renderers: None,
+            },
+        );
+        let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
+        let mut state = EventLoopState::new(Instant::now());
+        // How long the loop is prepared to sleep in the controller's current state.
+        let mut tick = |controller: &mut Controller| {
+            loop {
+                let mut waited = Duration::ZERO;
+                run_event_loop_step(
+                    &mut terminal,
+                    controller,
+                    &mut state,
+                    Instant::now,
+                    |wait| {
+                        waited = wait;
+                        Ok(false)
+                    },
+                    || unreachable!("no event is ever ready"),
+                )
+                .unwrap();
+                if !waited.is_zero() {
+                    return waited; // a zero wait is a follow-up paint, not a sleep
+                }
+            }
+        };
+        let settle = |controller: &mut Controller| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while controller.awaiting_worker() {
+                controller.poll();
+                assert!(Instant::now() < deadline, "the result never landed");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+
+        controller.handle(Intent::NavDown); // crash.rs
+        controller.handle(Intent::NavDown); // doc.md
+        assert_eq!(tick(&mut controller), BUSY_TICK, "a render is due");
+        gate.set(true);
+        settle(&mut controller);
+        assert_eq!(tick(&mut controller), TICK, "it landed");
+
+        gate.set(false);
+        controller.set_content_viewport(40, 10);
+        assert_eq!(tick(&mut controller), BUSY_TICK, "a reflow is due");
+        controller.handle(Intent::NavUp);
+        controller.handle(Intent::NavUp); // a-folder: a new sequence number, but no job
+        assert_eq!(tick(&mut controller), TICK, "nothing is due for a folder");
+        gate.set(true);
+        controller.handle(Intent::NavDown); // crash.rs
+        settle(&mut controller);
+        assert_eq!(
+            tick(&mut controller),
+            TICK,
+            "a crashed render has landed too"
+        );
+
+        let scan = gate.clone();
+        controller.set_project_searcher(Arc::new(move |_, _| {
+            scan.pass();
+            None
+        }));
+        gate.set(false);
+        controller.handle(Intent::OpenProjectSearch);
+        controller.handle_project_search_key(route_key(crossterm::event::KeyCode::Char('x')));
+        assert_eq!(tick(&mut controller), BUSY_TICK, "a scan is running");
+        controller.handle_project_search_key(route_key(crossterm::event::KeyCode::Esc));
+        assert_eq!(
+            tick(&mut controller),
+            TICK,
+            "closing the search ends the wait"
+        );
+        gate.set(true);
+        drop(controller);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     fn route_key(code: crossterm::event::KeyCode) -> crossterm::event::KeyEvent {

@@ -3798,6 +3798,21 @@ impl Controller {
         self.modal.finder().is_some_and(FinderState::busy)
     }
 
+    /// Whether a worker owes a result that will change the screen, so the run loop should check for
+    /// it soon. Every term must clear when its result lands or stops mattering, or the loop never
+    /// goes back to its idle interval. `latest_seq != applied_seq` would not do: selecting a folder
+    /// takes a sequence number without sending a job.
+    pub fn awaiting_worker(&self) -> bool {
+        self.finder_busy()
+            || self
+                .modal
+                .project_search()
+                .is_some_and(ProjectSearchState::searching)
+            || self.active_display.is_loading()
+            || self.reflow_seq == Some(self.latest_seq)
+            || self.status_refresh_pending()
+    }
+
     /// Whether the help overlay is currently open.
     pub fn help_open(&self) -> bool {
         self.modal.help().is_some()
@@ -3977,9 +3992,9 @@ impl Controller {
         } else {
             self.baseline
         };
-        // Ignore a send error: if the worker is gone the current content simply stays; `poll` will
-        // never receive a result for this seq, which is fine (nothing was cleared).
-        let _ = self.job_tx.send(RenderJob {
+        // On a send error the worker is gone: the current content simply stays (nothing was cleared),
+        // and no reflow is recorded as due.
+        let sent = self.job_tx.send(RenderJob {
             seq,
             root: self.root.clone(),
             branch: self.captured_branch(),
@@ -3994,6 +4009,9 @@ impl Controller {
             pane_width: self.pane_width(),
             diff_render_mode: self.diff_render_mode,
         });
+        if sent.is_err() {
+            self.reflow_seq = None;
+        }
     }
 
     /// Dispatch a render of the current selection to the worker thread (AC-23) — never
