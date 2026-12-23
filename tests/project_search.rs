@@ -114,6 +114,19 @@ fn status(controller: &Controller) -> Option<String> {
     controller.view_state().finder.and_then(|f| f.status)
 }
 
+fn await_status(controller: &mut Controller, wanted: &str) {
+    let deadline = Instant::now() + SIGNAL_TIMEOUT;
+    while status(controller).as_deref() != Some(wanted) {
+        controller.poll();
+        assert!(
+            Instant::now() < deadline,
+            "still {:?}, not {wanted:?}",
+            status(controller)
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 #[test]
 fn search_scope_follows_the_current_i_state() {
     let tmp = TempDir::new();
@@ -448,22 +461,89 @@ fn a_crashed_scan_says_so_instead_of_reporting_no_matches() {
     type_query(&mut controller, "x");
     controller.handle_project_search_key(key(KeyCode::Enter));
 
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while status(&controller).is_some_and(|s| s.starts_with("Searching")) {
-        controller.poll();
-        assert!(Instant::now() < deadline, "the crash was never reported");
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    assert_eq!(
-        status(&controller).as_deref(),
-        Some("Search stopped unexpectedly")
-    );
+    await_status(&mut controller, "Search stopped unexpectedly");
     assert!(
         controller.project_search_open(),
         "a pending Enter opens nothing"
     );
+}
 
-    // The next edit starts over; the worker survived.
-    controller.handle_project_search_key(key(KeyCode::Backspace));
-    assert_eq!(status(&controller), None);
+/// What a crashed scan had already found stays on screen, and the next edit starts over on the same
+/// worker.
+#[test]
+fn a_crash_keeps_the_hits_already_shown_and_the_next_query_runs() {
+    let tmp = TempDir::new();
+    let mut controller = controller(tmp.path());
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let release_rx = Mutex::new(release_rx);
+    let searcher: Searcher = Arc::new(move |req: &SearchRequest, control: &SearchControl| {
+        if req.query == "x" {
+            (control.partial)(&SearchOutput {
+                hits: vec![hit("a.txt", 1)],
+                limited: false,
+            });
+            panic!("scan");
+        }
+        release_rx
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the test releases the scan");
+        Some(SearchOutput {
+            hits: vec![hit("b.txt", 2)],
+            limited: false,
+        })
+    });
+    controller.set_project_searcher(searcher);
+    controller.handle(Intent::OpenProjectSearch);
+    type_query(&mut controller, "x");
+    await_status(&mut controller, "Search stopped unexpectedly");
+    assert_eq!(
+        controller.project_search_hits(),
+        Some(&[hit("a.txt", 1)][..])
+    );
+
+    type_query(&mut controller, "y");
+    assert_eq!(status(&controller).as_deref(), Some("Searching…"));
+    release_tx.send(()).unwrap();
+    await_status(&mut controller, "1 match");
+    assert_eq!(
+        controller.project_search_hits(),
+        Some(&[hit("b.txt", 2)][..])
+    );
+}
+
+/// The scan for "a" is held open while "ab" replaces it, then crashes: its crash is not the current
+/// query's. The worker takes jobs in order, so "ab" starting proves the crash was already sent.
+#[test]
+fn a_crash_of_a_replaced_query_is_not_reported() {
+    let tmp = TempDir::new();
+    let mut controller = controller(tmp.path());
+    let (started_tx, started) = mpsc::channel::<String>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let release_rx = Mutex::new(release_rx);
+    let searcher: Searcher = Arc::new(move |req: &SearchRequest, _: &SearchControl| {
+        started_tx.send(req.query.clone()).unwrap();
+        release_rx
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the test releases the scan");
+        assert_ne!(req.query, "a", "the replaced scan crashes");
+        Some(SearchOutput {
+            hits: vec![hit("ab.txt", 1)],
+            limited: false,
+        })
+    });
+    controller.set_project_searcher(searcher);
+    controller.handle(Intent::OpenProjectSearch);
+    type_query(&mut controller, "a");
+    assert_eq!(started.recv_timeout(SIGNAL_TIMEOUT).unwrap(), "a");
+    type_query(&mut controller, "b");
+    release_tx.send(()).unwrap();
+    assert_eq!(started.recv_timeout(SIGNAL_TIMEOUT).unwrap(), "ab");
+    controller.poll();
+    assert_eq!(status(&controller).as_deref(), Some("Searching…"));
+    release_tx.send(()).unwrap();
+    await_status(&mut controller, "1 match");
 }
