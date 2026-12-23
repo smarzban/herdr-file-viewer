@@ -259,15 +259,29 @@ mod tests {
                             "{context}, {width} columns"
                         );
                     }
-                    let mut at = 0;
-                    for span in &marked.spans {
-                        let next = at + span.content.len();
-                        if at < end && next > start {
-                            assert_eq!(span.style, CURRENT_HIGHLIGHT, "{context}");
+                    // What ratatui draws as one is marked exactly when a part of it matched.
+                    let marks = |byte: usize| {
+                        let mut ends = marked.spans.iter().scan(0, |end, span| {
+                            *end += span.content.len();
+                            Some((*end, span.style == CURRENT_HIGHLIGHT))
+                        });
+                        ends.find(|&(end, _)| byte < end)
+                            .expect("no text is lost")
+                            .1
+                    };
+                    let mut span_start = 0;
+                    for span in &line.spans {
+                        let mut at = span_start;
+                        for grapheme in span.styled_graphemes(Style::new()) {
+                            at += text[at..].find(grapheme.symbol).unwrap();
+                            let next = at + grapheme.symbol.len();
+                            let matched = at < end && next > start;
+                            assert_eq!(marks(at), matched, "{context}: {grapheme:?}");
+                            assert_eq!(marks(next - 1), matched, "{context}: {grapheme:?}");
+                            at = next;
                         }
-                        at = next;
+                        span_start += span.content.len();
                     }
-                    assert_eq!(at, text.len(), "{context}: no text is lost");
                 }
             }
         }
