@@ -1037,6 +1037,7 @@ impl LengthByName {
             Some("deep") => PANE_ROWS + 10,
             Some("cut1") => PANE_ROWS + 2,
             Some("over") => PANE_ROWS / 2 + 1,
+            Some("fail" | "flop") => PANE_ROWS,
             Some("side") if all_columns => 3 * PANE_ROWS,
             Some("side") => 4 * PANE_ROWS,
             _ => 3,
@@ -1079,10 +1080,13 @@ impl ContentProvider for LengthByName {
             }
             _ => lines.extend((1..rows).map(|i| format!("line{i}"))),
         }
-        let cut_short = name.starts_with("cut");
+        // One that is cut short has a notice at both widths, one that fails only at the full one.
+        let fails = name.starts_with("fail") || name.starts_with("flop");
+        let failed = fails && width.is_none_or(|width| width >= all_columns);
+        let noticed = failed || name.starts_with("cut");
         RenderResult {
             content: Text::raw(lines.join("\n")),
-            notices: cut_short.then(|| "truncated".into()).into_iter().collect(),
+            notices: noticed.then(|| "a notice".into()).into_iter().collect(),
             source: None,
         }
     }
@@ -1119,6 +1123,12 @@ impl FrameLoop {
     }
 
     fn launch(files: &[&str], columns: u16, changed: bool) -> Self {
+        let mut frames = Self::before_the_first_frame(files, columns, changed);
+        frames.settle();
+        frames
+    }
+
+    fn before_the_first_frame(files: &[&str], columns: u16, changed: bool) -> Self {
         let dir = TempDir::new();
         for file in files {
             let path = dir.path().join(file);
@@ -1126,7 +1136,7 @@ impl FrameLoop {
             // As many bytes as its rows would fill halfway: the worker goes by size at first.
             let name = path.file_name().unwrap().to_str().unwrap();
             let bytes = match name.get(..4) {
-                Some("cut1") => 5,
+                Some("cut1" | "flop") => 5,
                 Some("cut2") => 5000,
                 _ => LengthByName::rows(name, false) * usize::from(columns) / 2,
             };
@@ -1160,15 +1170,13 @@ impl FrameLoop {
         if changed {
             ctrl.handle(Intent::ToggleStatusMode);
         }
-        let mut frames = Self {
+        Self {
             ctrl,
             runs,
             all_columns,
             terminal: Self::terminal(columns),
             _dir: dir,
-        };
-        frames.settle();
-        frames
+        }
     }
 
     fn terminal(columns: u16) -> ratatui::Terminal<ratatui::backend::TestBackend> {
@@ -1208,11 +1216,17 @@ impl FrameLoop {
             if !again && !self.ctrl.awaiting_worker() {
                 return;
             }
-            while self.ctrl.awaiting_worker() {
-                self.ctrl.poll();
-                assert!(Instant::now() < deadline, "the pane never settles");
-                std::thread::sleep(Duration::from_millis(1));
-            }
+            self.land();
+        }
+    }
+
+    /// Take the render on its way without drawing it.
+    fn land(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while self.ctrl.awaiting_worker() {
+            self.ctrl.poll();
+            assert!(Instant::now() < deadline, "nothing lands");
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
 
@@ -1384,6 +1398,38 @@ fn a_file_on_the_narrower_width_gets_all_columns_once_it_fits_them() {
     assert_eq!(frames.cost(taller), (0, 0));
 }
 
+/// A pane that gains rows renders nothing until the file may fit without its scrollbar, and shows
+/// nothing else until it does. A reader at the end of the file stays there.
+#[test]
+fn a_pane_that_gains_rows_keeps_a_long_file_as_it_is_until_it_fits() {
+    // The rows in all of the columns, the rows beside a scrollbar, and the pane heights that render.
+    // In fewer columns one file takes the same rows. The other could take up to twice as many, so it
+    // is tried at half of them.
+    let medium = (27, 27, vec![27]);
+    let side = (54, 72, vec![36, 54]);
+    for (name, (fits_in, beside_bar, expected)) in [("medium.md", medium), ("side.md", side)] {
+        let mut frames = FrameLoop::new(&["a.md", name], 100);
+        frames.select(name);
+        frames.ctrl.handle(Intent::ToggleFocus);
+        for _ in 0..8 {
+            frames.ctrl.handle(Intent::PageDown);
+        }
+        let mut rendered = Vec::new();
+        for rows in PANE_ROWS..=fits_in {
+            let (renders, _) = frames.cost(|frames| {
+                frames.terminal = FrameLoop::terminal_of(100, rows as u16 + 2);
+            });
+            assert!(renders <= 1, "{name} in {rows} rows");
+            rendered.extend((renders == 1).then_some(rows));
+            let end = if rows < fits_in { beside_bar - rows } else { 0 };
+            assert_eq!(usize::from(frames.ctrl.content_scroll()), end, "{name}");
+            frames.assert_laid_out_as_drawn(name);
+        }
+        assert_eq!(rendered, expected, "{name}");
+        assert!(!frames.has_scrollbar());
+    }
+}
+
 /// The pane the next file gets is all of it, whatever notices and scrollbars the last one had.
 #[test]
 fn the_file_before_does_not_change_the_room_for_the_next() {
@@ -1402,6 +1448,24 @@ fn the_file_before_does_not_change_the_room_for_the_next() {
             "after {before}: once in each width, before it is shown"
         );
         frames.assert_laid_out_as_drawn("edge.md");
+    }
+}
+
+/// A renderer that fails at one width and works at the other. Its notice takes a row, so what is too
+/// long with it may look as if it fits without it, and would be tried again for ever.
+#[test]
+fn a_file_that_fails_in_all_columns_settles_too() {
+    // By its size the first one is long and gets the narrower width first. The other is tried in all of
+    // the columns, and a frame has to show that its fallback is too long for them.
+    for (name, renders) in [("fail.md", 1), ("flop.md", 2)] {
+        let mut frames = FrameLoop::new(&["a.md", name], 100);
+        let full = frames.width();
+        let cost = frames.cost(|frames| {
+            frames.ctrl.handle(Intent::NavDown);
+        });
+        assert_eq!(cost, (renders, 2), "{name}: once at each width");
+        let shown = frames.ctrl.content().lines[0].to_string();
+        assert_eq!(shown, format!("w=Some({}):{name}", full - 2));
     }
 }
 
@@ -1560,6 +1624,38 @@ fn a_folder_diff_follows_the_pane() {
     assert_eq!(frames.cost(narrower), (1, 1));
     assert!(!frames.has_scrollbar());
     frames.assert_laid_out_as_drawn("fill");
+}
+
+/// A folder's diff on its way is not started over when the pane changes, so it is laid out for the
+/// pane there was. The frame that shows it sees that.
+#[test]
+fn a_folder_diff_lands_in_another_pane_than_it_was_made_for() {
+    // Before the pane was drawn at all.
+    let mut frames = FrameLoop::before_the_first_frame(&["long/a.rs"], 100, true);
+    frames.ctrl.handle(Intent::NavUp);
+    frames.land();
+    assert_eq!(
+        frames.ctrl.content().lines[0].to_string(),
+        "w=None:long",
+        "the width is not known yet"
+    );
+    assert_eq!(frames.cost(|_| ()).0, 1);
+    frames.assert_laid_out_as_drawn("long");
+
+    // One is too long for any of these panes, the other only for the narrower ones.
+    for name in ["long", "fold"] {
+        let mut frames = FrameLoop::launch(&[&format!("{name}/a.rs")], 100, true);
+        for columns in [130, 100, 90] {
+            let (renders, _) = frames.cost(|frames| {
+                frames.ctrl.handle(Intent::NavUp);
+                frames.terminal = FrameLoop::terminal(columns);
+            });
+            assert_eq!(renders, 2, "the folder's, then the new width");
+            frames.assert_laid_out_as_drawn(name);
+            frames.ctrl.handle(Intent::NavDown);
+            frames.settle();
+        }
+    }
 }
 
 /// Wrapping changes how many rows a diff takes without rendering it again.
