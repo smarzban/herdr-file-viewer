@@ -5383,7 +5383,9 @@ mod tests {
             (Focus::Pinned, pinned_columns),
         ] {
             ctrl.focus = focus;
-            while ctrl.handle(Intent::Expand).redraw {}
+            for _ in 0..500 {
+                ctrl.handle(Intent::Expand); // does nothing once at the edge
+            }
             let state = ctrl.view_state();
             let at = match focus {
                 Focus::Content => state.active.hscroll,

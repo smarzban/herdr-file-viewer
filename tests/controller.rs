@@ -3871,7 +3871,7 @@ fn switching_files_invalidates_vertical_and_horizontal_extent_caches() {
 }
 
 #[test]
-fn horizontal_edge_burst_reuses_cached_width_and_skips_scans() {
+fn horizontal_edge_burst_reuses_the_measured_width_and_skips_scans() {
     let dir = TempDir::new();
     std::fs::write(dir.path().join("a.rs"), "code\n").unwrap();
     let components = Components {
