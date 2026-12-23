@@ -965,6 +965,9 @@ fn patch_char_range(
         .sum();
     let mut range = start..start + len;
     crate::text_layout::widen_to_graphemes(spans, std::slice::from_mut(&mut range));
+    if range.start >= range.end {
+        return spans.to_vec(); // cut nowhere, as a cut inside an emoji would draw it in parts
+    }
 
     let mut out: Vec<Span<'static>> = Vec::with_capacity(spans.len() + 2);
     let mut offset = 0usize;
@@ -3060,6 +3063,9 @@ mod tests {
         // Empty range highlights nothing.
         assert_eq!(selected_text(&patch_char_range(&spans, 3, 3, hl), hl), "");
         assert_eq!(plain(&patch_char_range(&spans, 3, 3, hl)), "hello");
+        // Nor does it cut the line, which inside an emoji would draw that in parts.
+        let emoji = vec![Span::raw("👩\u{200d}💻")];
+        assert_eq!(patch_char_range(&emoji, 1, 1, hl), emoji);
     }
 
     #[test]
