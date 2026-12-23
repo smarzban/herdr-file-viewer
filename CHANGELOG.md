@@ -14,6 +14,7 @@ All notable changes to this project are documented here. The format is based on
 - Scrolling a file no longer slows down with the number of its lines, wrapped or not. → [usage](docs/usage.md#viewing-a-file)
 - The `f` finder now ranks matches with fzf-style scoring: consecutive letters and word starts rank higher (e.g. `set` puts `settings.rs` above `sweet.rs`), file-name matches still outrank directory-only matches, shorter paths break ties, and case folding covers non-ASCII letters. Thanks @shakhin85 (#233) → [usage](docs/usage.md#finding-a-file-fast)
 - The viewer opens, refreshes and shows diffs faster: it starts fewer git processes and no longer pauses after each one. → [usage](docs/usage.md#git-awareness)
+- Returning to the pane, `r` and leaving the editor no longer freeze the viewer while git runs; change markers follow when it answers. → [usage](docs/usage.md#git-awareness)
 - In the `d` view, moving off a folder with many new files shows the next file at once instead of waiting for the whole folder diff. → [usage](docs/usage.md#git-awareness)
 - Markdown files and diffs appear once, at the width that suits them. A long one could render three times, because the scrollbar disappearing behind `Rendering…` counted as a resize. → [usage](docs/usage.md#viewing-a-file)
 

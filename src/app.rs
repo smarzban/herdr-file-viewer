@@ -126,6 +126,9 @@ pub fn run(open_flag: Option<String>) -> io::Result<()> {
         current_os_kind(),
         platform_editor,
     );
+    // Launch has read git by now, so the first frame has its markers. Later refreshes must not
+    // freeze input for as long as git takes on a large repository.
+    controller.set_background_refresh(true);
     // Apply the config-driven startup hide-dotfiles default (AC-9). The interactive `.` toggle
     // still flips it later.
     controller.apply_hide_dotfiles(eff.hide_dotfiles);

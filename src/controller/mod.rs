@@ -63,7 +63,7 @@ use crate::view_policy::{
 };
 use annotation::{AnnotationEditorState, AnnotationListState};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
-use git_apply::{DeferredPreview, GitRefresh, PreviewStamp};
+use git_apply::{DeferredPreview, GitRefresh, PendingGit, PreviewStamp};
 use pinned::PinnedSnapshot;
 use ratatui::layout::Position;
 use ratatui::text::{Line, Text};
@@ -90,6 +90,10 @@ fn clamp_offsets(
         interaction
             .horizontal_scroll
             .min(max_hscroll(interaction, text, wrap));
+}
+
+fn branch_state(branch: Option<String>) -> BranchState {
+    branch.map_or(BranchState::Detached, BranchState::Named)
 }
 
 /// The largest valid vertical offset: the preview's rows minus the viewport height.
@@ -535,6 +539,9 @@ struct RenderJob {
     root: PathBuf,
     /// Branch identity captured with `root`; never inferred from the cursor when the result lands.
     branch: BranchState,
+    /// Whether git is still being asked which branch this is, as after a checkout elsewhere. The
+    /// worker then finds out itself: the document, and any pin made of it, keeps the name for good.
+    branch_unsettled: bool,
     /// Repo-root-relative path for the git diff query (`None` if outside the root).
     rel: Option<PathBuf>,
     mode: ViewMode,
@@ -1134,7 +1141,9 @@ pub struct Controller {
     notice_rx: Option<mpsc::Receiver<NoticeSnapshot>>,
     /// One-shot receiver for a re-root's off-thread status/changed-set computation (AC-17).
     /// `Some` between a re-root and the tick that applies the result; `None` otherwise.
-    status_rx: Option<mpsc::Receiver<StatusResult>>,
+    pending_git: Option<PendingGit>,
+    /// Whether focus, `r` and editor return read git off the input thread.
+    background_refresh: bool,
     /// The currently open modal overlay, or [`Modal::None`] when the columns have focus.
     /// See [`Modal`]. A re-root resets it to `Modal::None`, since a re-root invalidates the
     /// picker/finder candidate lists and must not strand a prompt or help overlay over the
@@ -1328,7 +1337,8 @@ impl Controller {
             dismissed_spotlight: None,
             spotlight_dismissal_store: None,
             notice_rx: None,
-            status_rx: None,
+            pending_git: None,
+            background_refresh: false,
             modal: Modal::None,
             pending_goto: None,
             pending_open_zoom: false,
@@ -1371,6 +1381,9 @@ impl Controller {
                 // matters, so skip superseded jobs rather than render each in turn.
                 while let Ok(newer) = job_rx.try_recv() {
                     job = newer;
+                }
+                if job.branch_unsettled {
+                    job.branch = branch_state(crate::git::head_state(&job.root).0);
                 }
                 // Contain a panic anywhere in the per-job work (the diff read and the render)
                 // so the worker thread always survives to send a result. The diff is read here,
@@ -1649,23 +1662,18 @@ impl Controller {
             } else {
                 self.tree.set_changed_only(self.changed_only, &self.changed); // empty
             }
-            self.status_rx = None;
+            self.pending_git = None;
             return;
         }
-        let git = Arc::clone(&self.git);
-        let baseline = self.baseline;
-        let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            // Contain a git-query panic so the thread can't abort the process — parity with the
-            // render worker. On panic we simply don't send; `poll` already handles the resulting
-            // `Disconnected`/empty channel (it drops the receiver), so the markers just don't fill
-            // in for this switch rather than crashing.
-            let computed = std::panic::catch_unwind(AssertUnwindSafe(|| git.refresh(baseline)));
-            if let Ok(result) = computed {
-                let _ = tx.send(result); // receiver may be gone if re-rooted again — fine
-            }
-        });
-        self.status_rx = Some(rx);
+        self.pending_git = None; // the old root's
+        self.request_git_state(GitRefresh::Late);
+    }
+
+    /// Run later git refreshes (focus, `r`, editor return) off the input thread. Off by default, so a
+    /// controller answers a refresh before it returns; launch always does, so the first frame has
+    /// its markers.
+    pub fn set_background_refresh(&mut self, on: bool) {
+        self.background_refresh = on;
     }
 
     // ---- state accessors (used by the Presenter wiring and tests) ----------------------
@@ -1780,7 +1788,7 @@ impl Controller {
     /// by [`poll`]). Exposed so a test can assert that a synchronous refresh drops the pending
     /// async fetch, so a stale async result cannot later clobber the freshly-refreshed state.
     pub fn status_refresh_pending(&self) -> bool {
-        self.status_rx.is_some()
+        self.pending_git.is_some()
     }
 
     /// The session-level launch base-branch hint, carried across re-roots.
@@ -2594,10 +2602,7 @@ impl Controller {
     }
 
     fn captured_branch(&self) -> BranchState {
-        self.current_branch
-            .clone()
-            .map(BranchState::Named)
-            .unwrap_or(BranchState::Detached)
+        branch_state(self.current_branch.clone())
     }
 
     // ---- intent handling ---------------------------------------------------------------
@@ -4053,6 +4058,7 @@ impl Controller {
             seq,
             root: self.root.clone(),
             branch: self.captured_branch(),
+            branch_unsettled: self.pending_git.is_some(),
             presentation: self.preview_presentation(mode),
             path,
             rel,
@@ -4153,6 +4159,7 @@ impl Controller {
                 seq,
                 root: self.root.clone(),
                 branch: self.captured_branch(),
+                branch_unsettled: self.pending_git.is_some(),
                 presentation: self.preview_presentation(mode),
                 path: node.path,
                 rel,
@@ -4217,6 +4224,7 @@ impl Controller {
             } = laid_out;
             let seq = job.seq;
             if seq == self.latest_seq {
+                self.stamp_preview_branch(&job.branch);
                 // A width-reflow re-render (a resize, not a selection change): its content replaces
                 // the current body, but scroll and search must survive — the user did not navigate.
                 // Cleared unconditionally so a later selection-change render is never mistaken for a
@@ -4346,28 +4354,8 @@ impl Controller {
         if confirm_project_search {
             self.confirm_project_search();
         }
-        // A re-root's off-thread status/changed-set (one-shot, AC-17): apply the new root's
-        // markers and the carried changed-only filter against the freshly-arrived changed-set,
-        // then drop the receiver. A *disconnected* channel means a second re-root superseded this
-        // fetch (its `send` failed) — drop the receiver so we stop polling a dead channel.
-        if let Some(rx) = &self.status_rx {
-            match rx.try_recv() {
-                Ok((status, changed)) => {
-                    let before = self.selected_row();
-                    self.apply_git_state(&status, changed);
-                    self.status_rx = None;
-                    // The synchronous `re_root` dispatched the first render against the *empty*
-                    // changed-set, so a changed file rendered in content/markdown mode, not Diff.
-                    // Now that the real changed-set has landed, the current selection re-renders
-                    // in the correct view mode (changed → Diff, AC-9). A file it says nothing
-                    // about keeps its document, scroll and search.
-                    self.follow_git_state(GitRefresh::Late, before);
-                    applied = true;
-                }
-                Err(mpsc::TryRecvError::Disconnected) => self.status_rx = None,
-                Err(mpsc::TryRecvError::Empty) => {}
-            }
-        }
+        // Git state asked for off this thread: a worktree switch's (AC-17), or a background refresh.
+        applied |= self.poll_git_state();
         // A finished background probe replaces the whole notice state and drops the receiver.
         // A disconnected channel sent no replacement, so retain the last applied snapshot and stop
         // polling the dead receiver.
@@ -5206,6 +5194,7 @@ mod tests {
             path: PathBuf::from("/none/a.md"),
             root: PathBuf::from("/none"),
             branch: BranchState::Detached,
+            branch_unsettled: false,
             rel: None,
             mode: ViewMode::RenderedMarkdown,
             baseline: Baseline::Head,
