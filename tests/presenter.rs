@@ -847,7 +847,8 @@ fn content_vertical_scrollbar_is_driven_by_rendered_rows_not_raw_lines() {
 fn the_thumb_reaches_the_bottom_at_the_last_offset_of_an_endless_file() {
     let mut state = sample_state();
     state.zoomed = true;
-    let lines = u16::MAX as usize + 5_000;
+    // So many that a thumb sized to all of them would stop far above the bottom.
+    let lines = 4 * u16::MAX as usize;
     state.active = PreviewProjection::new("file", ratatui::text::Text::raw("x\n".repeat(lines)));
     assert_eq!(state.active.rows, u16::MAX);
     let mut thumb_at = |scroll: u16| {
