@@ -31,6 +31,12 @@ impl Controller {
 
     /// Read git again on this thread and bring the preview along, as `cause` calls for.
     pub(super) fn refresh_git(&mut self, cause: GitRefresh) {
+        // This takes the place of a first status that is still on its way, and with it what that
+        // status would have owed the preview.
+        let cause = match cause {
+            GitRefresh::Focus if self.status_refresh_pending() => GitRefresh::Late,
+            _ => cause,
+        };
         let before = self.selected_row();
         self.refresh_git_state();
         self.follow_git_state(cause, before);
@@ -72,17 +78,16 @@ impl Controller {
         }
     }
 
-    /// Re-render the selected file if its preview is stale. Returns whether it was.
-    fn refresh_stale_preview(&mut self) -> bool {
+    /// Re-render the selected file if its preview is stale.
+    fn refresh_stale_preview(&mut self) {
         let Some(node) = self.tree.selected().filter(|n| n.kind == NodeKind::File) else {
-            return false;
+            return;
         };
         match self.preview_refresh(&node.path) {
             Some(PreviewRefresh::Render) => self.dispatch_render(),
             Some(PreviewRefresh::Reflow(mode)) => self.dispatch_reflow(node.path, mode),
-            None => return false,
+            None => {}
         }
-        true
     }
 
     /// Whether replacing the displayed document now would clobber something the user is in the
@@ -111,12 +116,7 @@ impl Controller {
         match std::mem::take(&mut self.deferred_preview) {
             DeferredPreview::None => {}
             DeferredPreview::Reflow => self.rerender_after_resize(),
-            DeferredPreview::Recheck => {
-                // A resize may have been put off under the same hold; a re-render covers it.
-                if !self.refresh_stale_preview() {
-                    self.rerender_after_resize();
-                }
-            }
+            DeferredPreview::Recheck => self.refresh_stale_preview(),
             DeferredPreview::Render => self.dispatch_render(),
         }
     }
@@ -239,8 +239,8 @@ impl Controller {
     /// against the active baseline (AC-16), updating the tree caches. Without a repo only the
     /// tree's cached directory listings and fold shapes are dropped (AC-26 — no git is queried).
     /// Runs on the calling thread, but only on deliberate, infrequent actions — launch, editor
-    /// return, the `r` refresh key, and focus-gain — never the hot navigation path, where the diff is
-    /// fetched off-thread (AC-23).
+    /// return, the `r` refresh key, focus-gain, and `b` while a switched worktree's first status is
+    /// pending — never the hot navigation path, where the diff is fetched off-thread (AC-23).
     pub(super) fn refresh_git_state(&mut self) {
         // Before the repo guard: this is the viewer's "the world may have moved" moment, and a
         // directory without a repo still gains and loses files. The tree caches its directory

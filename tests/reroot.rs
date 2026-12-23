@@ -1738,7 +1738,7 @@ struct LateStatus {
     started: mpsc::Receiver<ViewMode>,
     release: mpsc::Sender<()>,
     status: mpsc::Sender<()>,
-    _roots: (TempDir, TempDir),
+    roots: (TempDir, TempDir),
 }
 
 impl LateStatus {
@@ -1791,15 +1791,10 @@ impl LateStatus {
             started,
             release,
             status: status_tx,
-            _roots: (a, b),
+            roots: (a, b),
         };
         // The new root's first row may not be the file under test.
-        while !late
-            .ctrl
-            .tree()
-            .selected()
-            .is_some_and(|n| n.path.ends_with(file))
-        {
+        while !late.selected(file) {
             late.finish_render();
             late.ctrl.handle(Intent::NavDown);
         }
@@ -1807,13 +1802,25 @@ impl LateStatus {
         late
     }
 
+    fn selected(&self, file: &str) -> bool {
+        let row = self.ctrl.tree().selected();
+        row.is_some_and(|n| n.path.ends_with(file))
+    }
+
     /// Let the render that is running (or about to) finish, and apply it.
     fn finish_render(&mut self) {
-        self.started.recv().expect("a render starts");
+        self.next_render();
         self.release.send(()).unwrap();
         poll_until(&mut self.ctrl, Duration::from_secs(10), |c| {
             flatten(c.content()).contains(" L0")
         });
+    }
+
+    /// The view the next render to start was asked for.
+    fn next_render(&self) -> ViewMode {
+        self.started
+            .recv_timeout(Duration::from_secs(10))
+            .expect("a render starts")
     }
 
     fn land_status(&mut self) {
@@ -1882,7 +1889,7 @@ fn late_worktree_status_waits_for_an_open_line_selection() {
         }
         late.ctrl.exit_line_select();
         assert_eq!(
-            late.started.recv().expect("the owed render starts"),
+            late.next_render(),
             ViewMode::Diff,
             "the changed file takes its diff once nothing holds the pane"
         );
@@ -1896,7 +1903,7 @@ fn late_worktree_status_waits_for_an_open_line_selection() {
 fn late_worktree_status_keeps_a_queued_go_to_line() {
     let mut late = LateStatus::new("b.md", modified("b.md"));
     prompt(&mut late.ctrl, Intent::OpenGoToLine, "40");
-    late.started.recv().expect("the source render is held open");
+    late.next_render(); // the source render, held open
     let seq = late.ctrl.render_seq();
 
     late.land_status();
@@ -1907,6 +1914,78 @@ fn late_worktree_status_keeps_a_queued_go_to_line() {
         flatten(c.content()).contains("SyntaxContent L0")
     });
     assert!(late.ctrl.content_scroll() > 0, "the jump landed");
+}
+
+/// The same jump typed into a source file while its first render is still running. The jump asks for
+/// a line of the source, so the status must not swap in the diff it would otherwise call for.
+#[test]
+fn late_worktree_status_keeps_a_go_to_line_typed_before_a_source_file_loaded() {
+    let mut late = LateStatus::new("b.rs", modified("b.rs"));
+    late.ctrl.handle(Intent::NavDown); // the committed file below it
+    late.next_render();
+    late.ctrl.handle(Intent::NavUp);
+    late.release.send(()).unwrap();
+    late.next_render(); // b.rs again, held open
+    assert!(late.selected("b.rs"));
+    prompt(&mut late.ctrl, Intent::OpenGoToLine, "40");
+
+    late.land_status();
+    late.release.send(()).unwrap();
+    poll_until(&mut late.ctrl, Duration::from_secs(10), |c| {
+        flatten(c.content()).contains("SyntaxContent L0")
+    });
+    let scroll = late.ctrl.content_scroll();
+    assert!(scroll > 0, "the jump landed");
+    // The file did change, so it is read once more, in place.
+    assert_eq!(late.next_render(), ViewMode::SyntaxContent);
+    assert_eq!(late.ctrl.content_scroll(), scroll);
+    late.release.send(()).unwrap();
+}
+
+/// The check a late status owes a held document must survive a refocus, whether that comes after the
+/// status or takes its place.
+#[test]
+fn a_refocus_does_not_swallow_what_a_late_worktree_status_owes() {
+    for status_first in [true, false] {
+        let mut late = LateStatus::new("b.rs", modified("b.rs"));
+        late.ctrl.enter_line_select_at_top();
+        if status_first {
+            late.land_status();
+        }
+        late.ctrl.handle_focus_gained();
+        assert!(!late.ctrl.status_refresh_pending());
+        late.ctrl.exit_line_select();
+        assert_eq!(late.next_render(), ViewMode::Diff, "{status_first}");
+        late.release.send(()).unwrap();
+    }
+}
+
+/// A late status can move the selection: `c` lists nothing until it lands, and a file deleted
+/// meanwhile leaves the tree. The pane must follow, at once or when nothing holds it.
+#[test]
+fn late_worktree_status_that_moves_the_selection_renders_the_new_file() {
+    let mut late = LateStatus::new("b.rs", modified("z.rs"));
+    std::fs::write(late.roots.1.path().join("z.rs"), "x\n").unwrap();
+    late.ctrl.handle(Intent::ToggleChangedOnly);
+    assert!(
+        late.ctrl.tree().selected().is_none(),
+        "nothing is known yet"
+    );
+    late.land_status();
+    assert!(late.selected("z.rs"));
+    assert_eq!(late.next_render(), ViewMode::Diff);
+    late.release.send(()).unwrap();
+
+    let mut late = LateStatus::new("b.rs", BTreeMap::new());
+    late.ctrl.enter_line_select_at_top();
+    std::fs::remove_file(late.roots.1.path().join("b.rs")).unwrap();
+    let seq = late.ctrl.render_seq();
+    late.land_status();
+    assert!(!late.selected("b.rs"), "the deleted file left the tree");
+    assert_eq!(late.ctrl.render_seq(), seq, "the held document stays");
+    late.ctrl.exit_line_select();
+    late.next_render();
+    late.release.send(()).unwrap();
 }
 
 /// `b` recomputes only the changed-set. Pressed while the new root's first status is pending, it
