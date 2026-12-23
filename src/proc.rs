@@ -3,7 +3,8 @@
 //! [`wait_until`] waits for a child through an absolute deadline; [`terminate_and_reap`]
 //! kills and reaps on overrun. Used by the content renderer (`render.rs`) and the update
 //! gateway (`update/gateway.rs`) so the timeout-kill semantics are defined once. [`capture`]
-//! collects a child's output while staying ready to give up on it, for git (`git.rs`).
+//! collects a child's output while staying ready to give up on it, for git (`git.rs`) and the herdr
+//! CLI (`herdr.rs`).
 
 use std::io::Read;
 use std::path::PathBuf;

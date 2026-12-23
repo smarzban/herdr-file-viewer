@@ -14,6 +14,9 @@ use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::Path;
 use std::process::{Command, Output};
+use std::time::{Duration, Instant};
+
+use crate::proc::CaptureError;
 
 /// Run read-only herdr subcommands and return their JSON stdout.
 ///
@@ -39,15 +42,36 @@ pub trait CommandRunner {
     fn run(&self, program: &OsStr, args: &[&str]) -> io::Result<Output>;
 }
 
+/// How long a herdr command may take. They answer over a local socket in milliseconds, and they run
+/// on the input thread, so a herdr that never answers must not freeze the viewer with it.
+const HERDR_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// The real [`CommandRunner`]: delegates to [`std::process::Command`].
 pub struct RealRunner;
 
 impl CommandRunner for RealRunner {
     fn run(&self, program: &OsStr, args: &[&str]) -> io::Result<Output> {
-        crate::proc::in_launch_dir(&mut Command::new(program))
-            .args(args)
-            .output()
+        run_within(program, args, HERDR_TIMEOUT)
     }
+}
+
+/// Run `program`, killing it and failing with [`io::ErrorKind::TimedOut`] after `timeout`.
+fn run_within(program: &OsStr, args: &[&str], timeout: Duration) -> io::Result<Output> {
+    let deadline = Instant::now() + timeout;
+    let mut command = Command::new(program);
+    crate::proc::in_launch_dir(&mut command).args(args);
+    let captured = crate::proc::capture(&mut command, u64::MAX, &|| Instant::now() >= deadline)
+        .map_err(|error| match error {
+            CaptureError::NotStarted => io::Error::other("herdr could not be started"),
+            CaptureError::GaveUp => io::ErrorKind::TimedOut.into(),
+        })?;
+    Ok(Output {
+        status: captured
+            .status
+            .ok_or_else(|| io::Error::other("herdr's exit status is unknown"))?,
+        stdout: captured.stdout,
+        stderr: Vec::new(),
+    })
 }
 
 /// Resolves and invokes the herdr binary via an injected [`CommandRunner`].
@@ -190,6 +214,57 @@ mod tests {
         assert_eq!(
             resolve_program_with(Some(String::new()), |_| false),
             OsString::from("herdr")
+        );
+    }
+
+    const STALL_FIXTURE_NAME: &str = "herdr::tests::stalled_herdr_fixture";
+    const STALL_FIXTURE_MARKER: &str = "herdr-fv-herdr-stall";
+
+    /// Not a test of its own: `a_herdr_that_never_answers_is_given_up_on` runs this binary again as
+    /// a herdr that stalls.
+    #[test]
+    fn stalled_herdr_fixture() {
+        if std::env::args().any(|argument| argument == STALL_FIXTURE_MARKER) {
+            std::thread::sleep(Duration::from_secs(60));
+        }
+    }
+
+    #[test]
+    fn a_herdr_that_never_answers_is_given_up_on() {
+        assert_eq!(HERDR_TIMEOUT, Duration::from_secs(5));
+        let program = std::env::current_exe().expect("test binary path");
+        let started = Instant::now();
+        let error = run_within(
+            program.as_os_str(),
+            &["--exact", STALL_FIXTURE_NAME, "--", STALL_FIXTURE_MARKER],
+            Duration::from_millis(100),
+        )
+        .expect_err("a stalled herdr is a failure the caller can degrade on");
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        // Bounded vs unbounded: the fixture stalls for 60s. See AGENTS.md, "Tests prove things
+        // deterministically".
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "giving up must not wait out the stalled herdr: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn a_herdr_that_answers_returns_its_output_and_status() {
+        let program = std::env::current_exe().expect("test binary path");
+        let output = run_within(
+            program.as_os_str(),
+            &["--exact", STALL_FIXTURE_NAME],
+            Duration::from_secs(30),
+        )
+        .expect("the fixture answers");
+        assert!(output.status.success());
+        assert!(String::from_utf8_lossy(&output.stdout).contains("test result: ok"));
+        assert!(
+            RealRunner
+                .run(OsStr::new("/no/such/program/herdr-fv"), &[])
+                .is_err()
         );
     }
 }
