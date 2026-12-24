@@ -1036,6 +1036,8 @@ impl LengthByName {
             Some("deep") if all_columns => PANE_ROWS + 12,
             Some("deep") => PANE_ROWS + 10,
             Some("cut1") => PANE_ROWS + 2,
+            Some("cut4") if all_columns => PANE_ROWS,
+            Some("cut4") => PANE_ROWS - 1,
             Some("over") => PANE_ROWS / 2 + 1,
             Some("fail" | "flop") => PANE_ROWS,
             Some("side") if all_columns => 3 * PANE_ROWS,
@@ -1072,10 +1074,15 @@ impl ContentProvider for LengthByName {
             Some("wide") => lines.push("x".repeat(200)),
             Some("fill") => lines.extend((1..12).map(|_| "x".repeat(width.unwrap_or(0).into()))),
             Some("wrap") => lines.extend((1..10).map(|_| "x".repeat(60))),
-            // Fills its rows, which are too many until the pane is zoomed.
+            // Fills its rows, which are too many until the pane is zoomed. Then they just fit.
             Some("fold") => {
-                let columns = usize::from(width.unwrap());
-                let rows = if columns < 80 { 40 } else { PANE_ROWS - 2 };
+                let given = width.unwrap();
+                let rows = match given {
+                    ..80 => 40,
+                    _ if given < all_columns => PANE_ROWS + 1,
+                    _ => PANE_ROWS,
+                };
+                let columns = usize::from(given);
                 lines.extend((1..rows).map(|_| "x".repeat(columns)));
             }
             _ => lines.extend((1..rows).map(|i| format!("line{i}"))),
@@ -1392,6 +1399,16 @@ fn a_file_on_the_narrower_width_gets_all_columns_once_it_fits_them() {
         assert_ne!(laid_out(&frames), narrow, "{name}");
     }
 
+    // A notice takes a row of the pane, once.
+    let mut frames = FrameLoop::new(&["a.md", "cut4.md"], 100);
+    frames.cost(|frames| {
+        frames.ctrl.handle(Intent::NavDown);
+    });
+    frames.terminal = FrameLoop::terminal_of(100, FRAME_ROWS + 1);
+    frames.settle();
+    frames.assert_laid_out_as_drawn("cut4.md");
+    assert!(!frames.has_scrollbar());
+
     // One that is too long at any width is not tried again for each row the pane gains.
     let mut frames = FrameLoop::new(&["long.md"], 100);
     let taller = |frames: &mut FrameLoop| frames.terminal = FrameLoop::terminal_of(100, 30);
@@ -1428,6 +1445,53 @@ fn a_pane_that_gains_rows_keeps_a_long_file_as_it_is_until_it_fits() {
         assert_eq!(rendered, expected, "{name}");
         assert!(!frames.has_scrollbar());
     }
+}
+
+/// The answer to a key press takes a row for a while. A file that needs the row gets a scrollbar until
+/// it is free again, and one that has a scrollbar does not lose the reader's place to it.
+#[test]
+fn a_passing_notice_takes_a_row_only_while_it_shows() {
+    let mut frames = FrameLoop::new(&["a.md", "edge.md"], 100);
+    frames.select("edge.md");
+    let full = frames.width();
+    let notice = |frames: &mut FrameLoop| {
+        frames.ctrl.handle(Intent::CopyRepoPath);
+        assert_eq!(frames.ctrl.notices().len(), 1);
+    };
+    assert_eq!(frames.cost(notice).0, 1);
+    assert_eq!(full - frames.width(), 2);
+    frames.assert_laid_out_as_drawn("edge.md");
+    // A reload under the notice is laid out for the rows there are.
+    std::fs::write(frames._dir.path().join("edge.md"), "changed").unwrap();
+    let (renders, _) = frames.cost(|frames| {
+        frames.ctrl.handle_focus_gained();
+    });
+    assert_eq!(renders, 1);
+    assert_eq!(full - frames.width(), 2);
+    let (renders, _) = frames.cost(|frames| {
+        frames.ctrl.handle(Intent::ToggleFocus); // any key clears it
+    });
+    assert_eq!(renders, 1);
+    assert_eq!(frames.width(), full);
+    frames.assert_laid_out_as_drawn("edge.md");
+
+    let mut frames = FrameLoop::new(&["a.md", "side.md"], 100);
+    frames.select("side.md");
+    frames.ctrl.handle(Intent::ToggleFocus);
+    for _ in 0..8 {
+        frames.ctrl.handle(Intent::PageDown);
+    }
+    let (all_columns, beside_bar) = (3 * PANE_ROWS, 4 * PANE_ROWS);
+    let grow = |frames: &mut FrameLoop, rows: usize| {
+        frames.terminal = FrameLoop::terminal_of(100, rows as u16 + 2);
+        frames.settle();
+    };
+    grow(&mut frames, all_columns - 1);
+    notice(&mut frames);
+    grow(&mut frames, all_columns); // enough, but for the notice
+    let end = beside_bar - (all_columns - 1);
+    assert_eq!(usize::from(frames.ctrl.content_scroll()), end);
+    assert!(frames.has_scrollbar());
 }
 
 /// The pane the next file gets is all of it, whatever notices and scrollbars the last one had.
@@ -1681,6 +1745,25 @@ fn a_diff_too_long_when_wrapped_gets_its_columns_back_unwrapped() {
     frames.ctrl.handle(Intent::ToggleWrap);
     frames.settle();
     frames.assert_laid_out_as_drawn("over.rs");
+}
+
+/// A second resize before the first one's render is in. The file as it was last laid out says little
+/// about whether it needs a scrollbar in the pane there is now.
+#[test]
+fn a_file_that_fits_after_a_second_resize_has_no_scrollbar() {
+    // Forty rows in the first pane. In the last one it fits, but not in the columns a scrollbar leaves.
+    let mut frames = FrameLoop::new(&["a.md", "fold.md"], 100);
+    frames.select("fold.md");
+    assert!(frames.has_scrollbar());
+    let (renders, _) = frames.cost(|frames| {
+        for columns in [110, 130] {
+            frames.terminal = FrameLoop::terminal(columns);
+            frames.frame();
+        }
+    });
+    assert_eq!(renders, 2, "one for each size");
+    assert!(!frames.has_scrollbar());
+    frames.assert_laid_out_as_drawn("fold.md");
 }
 
 /// A code file has no left gap and a markdown file has one. Moving between them is no resize either.

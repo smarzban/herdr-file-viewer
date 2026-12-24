@@ -1566,14 +1566,6 @@ pub struct PaneGeometry {
 }
 
 impl PaneGeometry {
-    /// `(width, height)` inside the content pane's border: text, left gap, notices and scrollbars
-    /// together. `None` when the pane is not drawn.
-    pub(crate) fn content_interior(&self) -> Option<(u16, u16)> {
-        let (text, title) = (self.content_inner?, self.content_title_rect?);
-        let bottom = self.content_hbar.map_or(text.bottom(), Rect::bottom);
-        Some((title.width, bottom.saturating_sub(title.bottom())))
-    }
-
     /// The rows the content pane has under its notices, a horizontal scrollbar's included.
     pub(crate) fn content_rows(&self) -> u16 {
         let bottom = self.content_hbar.or(self.content_inner).map(Rect::bottom);
