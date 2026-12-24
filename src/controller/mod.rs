@@ -92,10 +92,6 @@ fn clamp_offsets(
             .min(max_hscroll(interaction, text, wrap));
 }
 
-fn branch_state(branch: Option<String>) -> BranchState {
-    branch.map_or(BranchState::Detached, BranchState::Named)
-}
-
 /// The largest valid vertical offset: the preview's rows minus the viewport height.
 fn max_scroll(interaction: &PreviewInteractionState, rows: &RowMap) -> u16 {
     clamped_rows(rows).saturating_sub(interaction.viewport_height)
@@ -1449,8 +1445,7 @@ impl Controller {
                 // Only git is abandoned part-way. A superseded job that has its diff goes on through
                 // the renderer, which has a time limit of its own, but no further, and `poll` drops
                 // its result by seq.
-                let seq = job.seq;
-                let superseded = || latest.load(Ordering::Acquire) > seq;
+                let superseded = || latest.load(Ordering::Acquire) > job.seq;
                 let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
                     let raw_diff = if matches!(job.mode, ViewMode::Diff | ViewMode::FullDiff)
                         && job.is_git
@@ -2715,11 +2710,13 @@ impl Controller {
     }
 
     fn captured_branch(&self) -> BranchState {
-        if self.branch_known {
-            branch_state(self.current_branch.clone())
-        } else {
-            BranchState::Unknown
+        if !self.branch_known {
+            return BranchState::Unknown;
         }
+        self.current_branch
+            .clone()
+            .map(BranchState::Named)
+            .unwrap_or(BranchState::Detached)
     }
 
     // ---- intent handling ---------------------------------------------------------------
