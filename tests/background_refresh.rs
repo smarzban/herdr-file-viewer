@@ -342,9 +342,13 @@ fn a_crashed_branch_question_does_not_stop_the_previews() {
     session.git_is_running();
     session.crash.store(true, Ordering::SeqCst);
     session.ctrl.handle(Intent::NavDown);
+    let deadline = Instant::now() + PATIENCE;
+    while session.heads.load(Ordering::SeqCst) == 0 {
+        assert!(Instant::now() < deadline, "the preview never asks");
+        std::thread::sleep(Duration::from_millis(1));
+    }
     session.release_git();
     session.until("b.rs SyntaxContent");
-    assert_eq!(session.heads.load(Ordering::SeqCst), 1);
     session.ctrl.handle(Intent::NavUp);
     session.until("a.rs SyntaxContent");
 }
@@ -353,7 +357,8 @@ fn a_crashed_branch_question_does_not_stop_the_previews() {
 /// costs no git process at any other time.
 #[test]
 fn a_preview_asks_for_its_branch_only_until_git_has_answered() {
-    for crash in [false, true] {
+    for end in ["answer", "crash", "baseline"] {
+        let crash = end == "crash";
         let mut session = Session::new();
         let heads = Arc::clone(&session.heads);
         let look_at = |session: &mut Session, step, name: &str| {
@@ -374,7 +379,15 @@ fn a_preview_asks_for_its_branch_only_until_git_has_answered() {
         if !crash {
             session.git_is_running();
             assert_eq!(look_at(&mut session, Intent::NavUp, "a.rs"), 1);
-            session.release_git();
+        }
+        match end {
+            "answer" => session.release_git(),
+            // Reads git at once and has no use for the answer any more.
+            "baseline" => {
+                session.hold.store(false, Ordering::SeqCst);
+                session.ctrl.handle(Intent::ToggleBaseline);
+            }
+            _ => {}
         }
         settle(&mut session.ctrl);
         assert!(!session.ctrl.status_refresh_pending());
@@ -383,7 +396,7 @@ fn a_preview_asks_for_its_branch_only_until_git_has_answered() {
         } else {
             (Intent::NavDown, "b.rs")
         };
-        assert_eq!(look_at(&mut session, step, name), 0, "crash: {crash}");
+        assert_eq!(look_at(&mut session, step, name), 0, "{end}");
     }
 }
 
@@ -525,6 +538,24 @@ fn a_refresh_adds_what_it_needs_to_an_earlier_focus_gain() {
     session.select_lines();
     session.release_git();
     session.until("a.rs SyntaxContent");
+    session.ctrl.exit_line_select();
+    session.until("a.rs Diff");
+}
+
+/// The selection there was at the focus-gain is closed and another one opened, all before git answers.
+#[test]
+fn a_second_selection_only_puts_off_what_the_answer_finds() {
+    let mut session = Session::new();
+    session.hold_git();
+    session.change("a.rs");
+    session.select_lines();
+    session.ctrl.handle_focus_gained();
+    session.git_is_running();
+    session.ctrl.exit_line_select();
+    session.select_lines();
+    session.release_git();
+    session.until("a.rs SyntaxContent"); // the lines being selected stay
+    assert_eq!(session.marker("a.rs"), Some(Status::Modified));
     session.ctrl.exit_line_select();
     session.until("a.rs Diff");
 }

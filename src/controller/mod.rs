@@ -5830,7 +5830,7 @@ mod tests {
     /// The longest a stuck git may keep a file from showing. `a_git_that_hangs_after_launch…` in
     /// `tests/e2e_keyboard.rs` shows that there is an end to it.
     #[test]
-    fn a_preview_waits_a_second_for_its_branch() {
+    fn the_time_limit_for_naming_a_previews_branch_is_a_second() {
         assert_eq!(BRANCH_PATIENCE, Duration::from_secs(1));
     }
 

@@ -122,6 +122,8 @@ impl Controller {
         else {
             return false;
         };
+        // Asking again sets the pending query anew, so for the render worker there is no moment
+        // without one. A gap here would be as short as starting a thread; no test can force it.
         if ask_again {
             self.request_git_state(cause);
             return false;
@@ -214,6 +216,11 @@ impl Controller {
     pub(super) fn reconcile_deferred_preview(&mut self) {
         if self.preview_held() {
             return;
+        }
+        // What a focus-gain under the hold left to a later refresh is free to happen now. If another
+        // hold begins before git answers, it only puts that off.
+        if let Some(pending) = &mut self.pending_git {
+            pending.cause = GitRefresh::Late;
         }
         match std::mem::take(&mut self.deferred_preview) {
             DeferredPreview::None => {}

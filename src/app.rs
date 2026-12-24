@@ -1812,6 +1812,10 @@ mod tests {
             )
         });
         assert_eq!((file, folder, n), (None, None, 0), "nobody wants them");
+        // The trait would have no answer at all, and a pin would keep the name of the last branch.
+        let (head, n) = counted(|| live.head_unless(&|| false));
+        assert_eq!((head, n), (Some(git::head_state(&repo)), 2), "one question");
+        assert_eq!(live.head_unless(&|| true), None, "nobody waits for it");
         let hinted = LiveGit {
             repo_root: repo.clone(),
             base_hint: Some("develop".to_string()),
