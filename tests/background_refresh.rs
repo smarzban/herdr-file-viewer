@@ -1021,6 +1021,27 @@ fn a_file_that_changed_with_the_branch_while_it_was_read_is_filed_under_neither(
     assert_eq!(pinned_on(&repo), BranchState::Named("feature".into()));
 }
 
+/// The same while lines of the file are being selected. They stay on screen, and once the selection is
+/// closed the file is read again, so that it has a name and can be pinned.
+#[test]
+fn a_file_that_changed_with_the_branch_under_a_selection_is_read_again_after_it() {
+    let mut repo = OnBranches::new("feature, longer\n", None, Box::new(AsItIs));
+    repo.ctrl.enter_line_select_at_top();
+    assert!(repo.ctrl.line_select_active());
+    common::git(repo.dir.path(), &["checkout", "-q", "feature"]);
+    let renders = repo.ctrl.render_seq();
+    repo.refocus_with_git_held();
+    repo.release.send(()).unwrap();
+    repo.until_git_has_answered();
+    assert_eq!(repo.ctrl.content().to_string(), "main", "being selected");
+    assert_eq!(repo.ctrl.render_seq(), renders);
+
+    repo.ctrl.exit_line_select();
+    repo.until_the_file_is_from("feature");
+    repo.until_shown("feature, longer");
+    assert_eq!(repo.ctrl.render_seq(), renders + 1);
+}
+
 /// A log is written all the time. That does not keep it from being pinned on the branch it was read
 /// on, unless it was read while git was being asked.
 #[test]
