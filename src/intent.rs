@@ -102,7 +102,8 @@ pub enum Intent {
     ToggleZoom,
     /// Pin or unpin the settled active file preview as an in-memory reference alongside the
     /// active preview. Read-only: pinning clones an already-rendered document and never starts a
-    /// render, touches a file, or mutates git.
+    /// render, touches a file, or mutates git. While git is being asked for the branch, the pin waits
+    /// for its name.
     PinPreview,
     /// Re-read git state (working-tree status + changed-set) and re-render, so the viewer picks
     /// up changes made outside it — a merge, pull, or commit in another pane. Read-only.

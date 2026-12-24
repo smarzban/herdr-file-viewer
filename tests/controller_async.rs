@@ -1010,6 +1010,8 @@ struct FrameLoop {
     runs: Arc<Mutex<Vec<Option<u16>>>>,
     /// The width of a markdown file or a diff with the whole pane to itself, as last drawn.
     all_columns: Arc<AtomicU16>,
+    /// Git answers once this is free.
+    git_held: Arc<Mutex<()>>,
     terminal: ratatui::Terminal<ratatui::backend::TestBackend>,
     _dir: TempDir,
 }
@@ -1074,11 +1076,13 @@ impl ContentProvider for LengthByName {
             Some("wide") => lines.push("x".repeat(200)),
             Some("fill") => lines.extend((1..12).map(|_| "x".repeat(width.unwrap_or(0).into()))),
             Some("wrap") => lines.extend((1..10).map(|_| "x".repeat(60))),
-            // Fills its rows, which are too many until the pane is zoomed. Then they just fit.
-            Some("fold") => {
+            // Fills its rows, which are too many until the pane is zoomed. Then they just fit, or
+            // with room to spare.
+            Some(kind @ ("fold" | "room")) => {
                 let given = width.unwrap();
                 let rows = match given {
                     ..80 => 40,
+                    _ if kind == "room" => PANE_ROWS - 2,
                     _ if given < all_columns => PANE_ROWS + 1,
                     _ => PANE_ROWS,
                 };
@@ -1094,15 +1098,17 @@ impl ContentProvider for LengthByName {
         RenderResult {
             content: Text::raw(lines.join("\n")),
             notices: noticed.then(|| "a notice".into()).into_iter().collect(),
-            source: None,
+            source: Some(lines),
         }
     }
 }
 
-/// Reports every file under a folder as changed, so `d` shows them and their folders.
-struct AllChanged(Vec<PathBuf>);
+/// Reports every file under a folder as changed, so `d` shows them and their folders. Says so only
+/// while nobody else holds the lock.
+struct AllChanged(Vec<PathBuf>, Arc<Mutex<()>>);
 impl GitService for AllChanged {
     fn status(&self) -> BTreeMap<PathBuf, Status> {
+        let _held = self.1.lock().unwrap();
         self.0
             .iter()
             .map(|file| (file.clone(), Status::Modified))
@@ -1149,8 +1155,10 @@ impl FrameLoop {
             };
             std::fs::write(&path, "x".repeat(bytes)).unwrap();
         }
+        let git_held = Arc::<Mutex<()>>::default();
         let git: Arc<dyn GitService> = if changed {
-            Arc::new(AllChanged(files.iter().map(PathBuf::from).collect()))
+            let files = files.iter().map(PathBuf::from).collect();
+            Arc::new(AllChanged(files, Arc::clone(&git_held)))
         } else {
             Arc::new(NoGit)
         };
@@ -1181,6 +1189,7 @@ impl FrameLoop {
             ctrl,
             runs,
             all_columns,
+            git_held,
             terminal: Self::terminal(columns),
             _dir: dir,
         }
@@ -1816,6 +1825,42 @@ fn a_resize_renders_once_and_hiding_the_pane_renders_nothing() {
         assert_eq!(frames.width(), narrow);
         frames.cost(resize(30));
         assert_eq!(frames.cost(resize(130)).0, 1, "back at another width");
+    }
+}
+
+/// The same when it has to wait for a line selection to end, and a background git answer comes in
+/// before that. With no resize there is nothing to make up for.
+#[test]
+fn a_resize_during_a_line_selection_is_made_up_for_after_it() {
+    for (columns, expected) in [(130, 1), (100, 0)] {
+        // Wrapped, it is too long for the first pane and not for the wider one.
+        let mut frames = FrameLoop::launch(&["a.rs", "room.rs"], 100, true);
+        frames.ctrl.handle(Intent::ToggleWrap);
+        frames.select("room.rs");
+        assert!(frames.has_scrollbar());
+        frames.ctrl.set_background_refresh(true);
+        let git_held = Arc::clone(&frames.git_held);
+        let git_is_running = git_held.lock().unwrap();
+        frames.ctrl.handle_focus_gained();
+        frames.ctrl.enter_line_select_at_top();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !frames.ctrl.line_select_active() {
+            frames.ctrl.poll();
+            assert!(Instant::now() < deadline, "the selection never opens");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let held = frames.cost(|frames| {
+            frames.terminal = FrameLoop::terminal(columns);
+            frames.frame();
+            assert!(frames.ctrl.status_refresh_pending());
+            drop(git_is_running);
+        });
+        assert_eq!(held, (0, 0), "nothing moves under the selection");
+
+        let (renders, _) = frames.cost(|frames| frames.ctrl.exit_line_select());
+        assert_eq!(renders, expected, "at {columns} columns");
+        frames.assert_laid_out_as_drawn("room.rs");
+        assert_eq!(frames.has_scrollbar(), columns == 100);
     }
 }
 

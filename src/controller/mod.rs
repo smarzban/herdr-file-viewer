@@ -63,8 +63,8 @@ use crate::view_policy::{
 };
 use annotation::{AnnotationEditorState, AnnotationListState};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
-use git_apply::{DeferredPreview, GitRefresh, PreviewStamp};
-use pinned::PinnedSnapshot;
+use git_apply::{DeferredPreview, GitRefresh, PendingGit, PreviewStamp};
+use pinned::{PendingPin, PinnedSnapshot};
 use ratatui::layout::Position;
 use ratatui::text::{Line, Text};
 use std::cell::{Cell, RefCell};
@@ -72,7 +72,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak, mpsc};
 use std::time::{Duration, Instant};
 
@@ -135,6 +135,9 @@ const PREVIEW_SPLIT_STEP: u16 = 5;
 const SPLIT_DRAG_MIN: u16 = 10;
 /// How many columns one horizontal-scroll keypress moves the content pane.
 const HSCROLL_STEP: u16 = 8;
+/// How long a background refresh waits for git. Even a huge repository that nothing has read yet
+/// answers sooner, and `r` replaces a refresh that hangs at once.
+const REFRESH_PATIENCE: Duration = Duration::from_secs(30);
 /// How long a [`Flash`] stays at full brightness before it starts to dim.
 const FLASH_FULL: Duration = Duration::from_millis(1600);
 /// How long a [`Flash`] lingers dimmed after [`FLASH_FULL`] before it disappears entirely. The
@@ -218,6 +221,22 @@ pub trait GitService: Send + Sync {
     ) -> Option<String> {
         let _ = superseded;
         Some(self.diff_directory(rel_dir, baseline))
+    }
+    /// [`refresh`](Self::refresh), giving up with `None` once `give_up` says so. A background refresh
+    /// asks this way, so that a git that hangs can be stopped. The live service overrides it.
+    fn refresh_unless(
+        &self,
+        baseline: Baseline,
+        give_up: &dyn Fn() -> bool,
+    ) -> Option<StatusResult> {
+        let _ = give_up;
+        Some(self.refresh(baseline))
+    }
+    /// The branch and HEAD's commit as they are now, or `None` when git has not said so by the time
+    /// `give_up` does. The live service overrides it; one that does not has no answer.
+    fn head_unless(&self, give_up: &dyn Fn() -> bool) -> Option<(Option<String>, Option<String>)> {
+        let _ = give_up;
+        None
     }
 }
 
@@ -1161,9 +1180,18 @@ pub struct Controller {
     spotlight_dismissal_store: Option<Box<dyn update::dismissal::SpotlightDismissalStore>>,
     /// One-shot receiver for a background notice replacement (`None` when no check ran).
     notice_rx: Option<mpsc::Receiver<NoticeSnapshot>>,
-    /// One-shot receiver for a re-root's off-thread status/changed-set computation (AC-17).
-    /// `Some` between a re-root and the tick that applies the result; `None` otherwise.
-    status_rx: Option<mpsc::Receiver<StatusResult>>,
+    /// The git query running off the input thread, for a refresh or a re-root (AC-17). `Some` until
+    /// the tick that takes its answer, or until something newer makes that worthless.
+    pending_git: Option<PendingGit>,
+    /// Whether `current_branch` is what git said last. It is not while a query is on its way, nor
+    /// after one that got no answer.
+    branch_known: bool,
+    /// What the document on screen was dispatched against: `preview_stamp`, once that has landed.
+    displayed_stamp: Option<PreviewStamp>,
+    /// A pin that waits for git to name the branch.
+    pending_pin: Option<PendingPin>,
+    /// Whether focus, `r` and editor return read git off the input thread.
+    background_refresh: bool,
     /// The currently open modal overlay, or [`Modal::None`] when the columns have focus.
     /// See [`Modal`]. A re-root resets it to `Modal::None`, since a re-root invalidates the
     /// picker/finder candidate lists and must not strand a prompt or help overlay over the
@@ -1357,7 +1385,11 @@ impl Controller {
             dismissed_spotlight: None,
             spotlight_dismissal_store: None,
             notice_rx: None,
-            status_rx: None,
+            pending_git: None,
+            branch_known: true,
+            displayed_stamp: None,
+            pending_pin: None,
+            background_refresh: false,
             modal: Modal::None,
             pending_goto: None,
             pending_open_zoom: false,
@@ -1605,6 +1637,9 @@ impl Controller {
             .repo_root
             .as_deref()
             .map_or((None, None), crate::git::head_state);
+        self.branch_known = true;
+        // Nobody asks about the old root's branch any more.
+        let unpinned = self.pending_pin.take().is_some();
 
         // Reset navigation/view state (AC-13). The picker is closed on a switch (AC-13 "picker
         // is closed"); `herdr`/`our_workspace_id` are session-level and deliberately left intact.
@@ -1629,6 +1664,13 @@ impl Controller {
                 if cleared_annotations == 1 { "" } else { "s" }
             )
         });
+        if unpinned {
+            let dropped = "Not pinned: git did not name the branch";
+            self.action_notice = Some(match self.action_notice.take() {
+                Some(cleared) => format!("{cleared}. {dropped}"),
+                None => dropped.into(),
+            });
+        }
         self.changed = BTreeMap::new();
         self.git_status = BTreeMap::new();
         // The diff-presentation flash is bound to the file it was raised over; drop it so a stale
@@ -1667,9 +1709,8 @@ impl Controller {
 
     /// Compute the new root's working-tree status + changed-set OFF the input thread (AC-17),
     /// to be applied by [`poll`]. A non-repo has no git state — apply the (empty) changed-only
-    /// filter synchronously and clear any pending fetch. Unlike `refresh_git_state` (which runs
-    /// synchronously on launch / editor-return / refresh / focus-gain), this is
-    /// the re-root path, where the heavier status/changed-set work must not block input.
+    /// filter synchronously and clear any pending fetch. Unlike at launch, nothing waits for git: this
+    /// happens mid-session, where the heavier status/changed-set work must not block input.
     fn dispatch_status_refresh(&mut self) {
         if !self.is_git_repo {
             // Non-repo: both filters collapse to empty. Prefer the active mode's set.
@@ -1678,23 +1719,18 @@ impl Controller {
             } else {
                 self.tree.set_changed_only(self.changed_only, &self.changed); // empty
             }
-            self.status_rx = None;
+            self.drop_pending_status();
             return;
         }
-        let git = Arc::clone(&self.git);
-        let baseline = self.baseline;
-        let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            // Contain a git-query panic so the thread can't abort the process — parity with the
-            // render worker. On panic we simply don't send; `poll` already handles the resulting
-            // `Disconnected`/empty channel (it drops the receiver), so the markers just don't fill
-            // in for this switch rather than crashing.
-            let computed = std::panic::catch_unwind(AssertUnwindSafe(|| git.refresh(baseline)));
-            if let Ok(result) = computed {
-                let _ = tx.send(result); // receiver may be gone if re-rooted again — fine
-            }
-        });
-        self.status_rx = Some(rx);
+        self.drop_pending_status(); // the old root's
+        self.request_git_state(GitRefresh::Late);
+    }
+
+    /// Run later git refreshes (focus, `r`, editor return) off the input thread. Off by default, so a
+    /// controller answers a refresh before it returns; launch always does, so the first frame has
+    /// its markers.
+    pub fn set_background_refresh(&mut self, on: bool) {
+        self.background_refresh = on;
     }
 
     // ---- state accessors (used by the Presenter wiring and tests) ----------------------
@@ -1809,7 +1845,7 @@ impl Controller {
     /// by [`poll`]). Exposed so a test can assert that a synchronous refresh drops the pending
     /// async fetch, so a stale async result cannot later clobber the freshly-refreshed state.
     pub fn status_refresh_pending(&self) -> bool {
-        self.status_rx.is_some()
+        self.pending_git.is_some()
     }
 
     /// The session-level launch base-branch hint, carried across re-roots.
@@ -2679,6 +2715,11 @@ impl Controller {
     }
 
     fn captured_branch(&self) -> BranchState {
+        // Not the last name known: left and come back to, that branch would seem never to have been
+        // left, and what was read in between would be filed under it.
+        if !self.branch_known {
+            return BranchState::Unknown;
+        }
         self.current_branch
             .clone()
             .map(BranchState::Named)
@@ -4376,6 +4417,8 @@ impl Controller {
                     ))
                 };
                 self.active_display = display;
+                self.displayed_stamp = self.preview_stamp.clone();
+                self.name_document(); // git may have answered since the dispatch
                 // Covers the placeholder→land window: a selection dragged over "Rendering…" after
                 // dispatch_render's clear must not carry its stale coordinates onto the new body.
                 // (Also dropped on a reflow: an ambient selection's line/col coords are against the
@@ -4448,6 +4491,7 @@ impl Controller {
                 } else {
                     self.active_interaction.search = None;
                 }
+                self.reread_unnamed();
             }
             // else: a superseded selection's render — drop it.
         }
@@ -4474,28 +4518,8 @@ impl Controller {
         if confirm_project_search {
             self.confirm_project_search();
         }
-        // A re-root's off-thread status/changed-set (one-shot, AC-17): apply the new root's
-        // markers and the carried changed-only filter against the freshly-arrived changed-set,
-        // then drop the receiver. A *disconnected* channel means a second re-root superseded this
-        // fetch (its `send` failed) — drop the receiver so we stop polling a dead channel.
-        if let Some(rx) = &self.status_rx {
-            match rx.try_recv() {
-                Ok((status, changed)) => {
-                    let before = self.selected_row();
-                    self.apply_git_state(&status, changed);
-                    self.status_rx = None;
-                    // The synchronous `re_root` dispatched the first render against the *empty*
-                    // changed-set, so a changed file rendered in content/markdown mode, not Diff.
-                    // Now that the real changed-set has landed, the current selection re-renders
-                    // in the correct view mode (changed → Diff, AC-9). A file it says nothing
-                    // about keeps its document, scroll and search.
-                    self.follow_git_state(GitRefresh::Late, before);
-                    applied = true;
-                }
-                Err(mpsc::TryRecvError::Disconnected) => self.status_rx = None,
-                Err(mpsc::TryRecvError::Empty) => {}
-            }
-        }
+        // Git state asked for off this thread: a worktree switch's (AC-17), or a background refresh.
+        applied |= self.poll_git_state();
         // A finished background probe replaces the whole notice state and drops the receiver.
         // A disconnected channel sent no replacement, so retain the last applied snapshot and stop
         // polling the dead receiver.
@@ -5878,6 +5902,31 @@ mod tests {
         }
     }
 
+    /// The longest a refresh may wait for a git that hangs. It is stopped then, and the run loop goes
+    /// back to its idle interval, unless another refresh was asked for meanwhile.
+    #[test]
+    fn a_refresh_that_git_does_not_answer_ends() {
+        assert_eq!(REFRESH_PATIENCE, Duration::from_secs(30));
+        for ask_again in [false, true] {
+            let mut ctrl = wiring_controller();
+            let (_hangs, rx) = mpsc::channel();
+            let mut pending = PendingGit::new(rx, GitRefresh::Late);
+            pending.ask_again = ask_again;
+            let unwanted = Arc::clone(&pending.unwanted.0);
+            ctrl.pending_git = Some(pending);
+            ctrl.poll();
+            assert!(!unwanted.load(Ordering::Acquire), "it has only just begun");
+
+            let pending = ctrl.pending_git.as_mut().expect("still waited for");
+            pending.asked = Instant::now().checked_sub(REFRESH_PATIENCE).unwrap();
+            ctrl.poll();
+            assert!(unwanted.load(Ordering::Acquire), "git is stopped");
+            assert_eq!(ctrl.awaiting_worker(), ask_again);
+            let notice = (!ask_again).then_some("Git did not answer; refresh to ask again");
+            assert_eq!(ctrl.action_notice(), notice);
+        }
+    }
+
     /// The states the loop test in `app` does not reach: a switched worktree's status, the file
     /// finder's index, and a render worker that takes no more jobs.
     #[test]
@@ -5886,7 +5935,7 @@ mod tests {
         assert!(!ctrl.awaiting_worker(), "an empty tree owes nothing");
 
         let (tx, rx) = mpsc::channel();
-        ctrl.status_rx = Some(rx);
+        ctrl.pending_git = Some(PendingGit::new(rx, GitRefresh::Late));
         assert!(ctrl.awaiting_worker(), "the status is on its way");
         drop(tx); // its worker ended without an answer
         ctrl.poll();

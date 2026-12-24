@@ -126,6 +126,9 @@ pub fn run(open_flag: Option<String>) -> io::Result<()> {
         current_os_kind(),
         platform_editor,
     );
+    // Launch has read git by now, so the first frame has its markers. Later refreshes must not
+    // freeze input for as long as git takes on a large repository.
+    controller.set_background_refresh(true);
     // Apply the config-driven startup hide-dotfiles default (AC-9). The interactive `.` toggle
     // still flips it later.
     controller.apply_hide_dotfiles(eff.hide_dotfiles);
@@ -622,14 +625,19 @@ impl GitService for LiveGit {
         git::changed_set(&self.repo_root, baseline, self.base_hint.as_deref())
     }
     fn refresh(&self, baseline: Baseline) -> StatusResult {
-        let status = git::status(&self.repo_root);
-        let changed = git::changed_set_from(
-            &status,
+        self.refresh_unless(baseline, &|| false).unwrap_or_default()
+    }
+    fn refresh_unless(
+        &self,
+        baseline: Baseline,
+        give_up: &dyn Fn() -> bool,
+    ) -> Option<StatusResult> {
+        git::refresh_unless(
             &self.repo_root,
             baseline,
             self.base_hint.as_deref(),
-        );
-        (status, changed)
+            give_up,
+        )
     }
     fn diff(&self, rel_path: &Path, baseline: Baseline, full_context: bool) -> String {
         git::diff(
@@ -677,6 +685,9 @@ impl GitService for LiveGit {
             self.base_hint.as_deref(),
             superseded,
         )
+    }
+    fn head_unless(&self, give_up: &dyn Fn() -> bool) -> Option<(Option<String>, Option<String>)> {
+        git::head_state_unless(&self.repo_root, give_up)
     }
 }
 
@@ -1862,6 +1873,10 @@ mod tests {
             )
         });
         assert_eq!((file, folder, n), (None, None, 0), "nobody wants them");
+        // The trait would have no answer at all, and a pin would keep the name of the last branch.
+        let (head, n) = counted(|| live.head_unless(&|| false));
+        assert_eq!((head, n), (Some(git::head_state(&repo)), 2), "one question");
+        assert_eq!(live.head_unless(&|| true), None, "nobody waits for it");
         let hinted = LiveGit {
             repo_root: repo.clone(),
             base_hint: Some("develop".to_string()),

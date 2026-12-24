@@ -25,6 +25,140 @@ use expectrl::process::unix::WaitStatus;
 use expectrl::{Eof, Expect, Session};
 use std::time::Duration;
 
+/// A `git` for the viewer's PATH that can be held. While the file `held` exists, a call whose
+/// arguments contain `only` waits, after adding its process id to `waiting`. Once the file is gone it
+/// adds the id to `went_on` and runs. So nothing is left running after a test.
+struct HeldGit {
+    tools: TempDir,
+}
+
+impl HeldGit {
+    fn new(only: &str) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tools = TempDir::new();
+        let path = std::env::var_os("PATH").expect("git is found through it");
+        let real = std::env::split_paths(&path).map(|dir| dir.join("git"));
+        let real = real.into_iter().find(|git| git.is_file()).unwrap();
+        let script = format!(
+            "#!/bin/sh\ncd_to='{0}'\ncase \" $* \" in *'{only}'*)\n\
+             if [ -e \"$cd_to/held\" ]; then\necho $$ >> \"$cd_to/waiting\"\n\
+             while [ -e \"$cd_to/held\" ]; do sleep 0.05; done\n\
+             echo $$ >> \"$cd_to/went_on\"\nfi;;\nesac\nexec '{1}' \"$@\"\n",
+            tools.path().display(),
+            real.display()
+        );
+        let git = tools.path().join("git");
+        std::fs::write(&git, script).unwrap();
+        std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
+        Self { tools }
+    }
+
+    fn viewer(&self, dir: &std::path::Path) -> expectrl::session::OsSession {
+        let path = std::env::var_os("PATH").unwrap();
+        let first = std::iter::once(self.tools.path().to_path_buf());
+        let path = std::env::join_paths(first.chain(std::env::split_paths(&path))).unwrap();
+        let mut cmd = viewer_command(dir);
+        cmd.env("PATH", path);
+        let mut s = Session::spawn(cmd).expect("spawn the viewer in a pty");
+        s.set_expect_timeout(Some(Duration::from_secs(15)));
+        s
+    }
+
+    fn hold(&self) {
+        std::fs::write(self.tools.path().join("held"), "").unwrap();
+    }
+
+    fn let_go(&self) {
+        std::fs::remove_file(self.tools.path().join("held")).unwrap();
+    }
+
+    /// The process ids in `waiting` or `went_on`, oldest first.
+    fn ids(&self, file: &str) -> Vec<String> {
+        let ids = std::fs::read_to_string(self.tools.path().join(file)).unwrap_or_default();
+        ids.lines().map(str::to_owned).collect()
+    }
+}
+
+/// Regaining focus asks git again. One that never answers must not take anything else with it: not the
+/// keys, and not the next file, which needs nothing from git. `r` stops it and asks anew.
+#[test]
+fn a_git_that_hangs_after_launch_leaves_the_viewer_usable() {
+    let dir = TempDir::new();
+    init_repo_with_commit(dir.path());
+    // No letter in the same place twice: only the cells that changed are sent, and a file that is read
+    // before the next draw goes straight over the last one, so `BMARK` to `CMARK` can be a single `C`.
+    for (name, text) in [("a.txt", "AAAAA"), ("b.txt", "BBBBB"), ("c.txt", "CCCCC")] {
+        std::fs::write(dir.path().join(name), text).unwrap();
+    }
+    git(dir.path(), &["add", "."]);
+    git(dir.path(), &["commit", "-q", "-m", "three files"]);
+
+    // Not the lookup before it, which has a limit of its own and would end without being stopped.
+    let held = HeldGit::new(" status ");
+    let mut s = held.viewer(dir.path());
+    s.expect("AAAAA").expect("the first file");
+
+    held.hold();
+    s.send("\x1b[I").expect("the pane regains focus");
+    s.send("j").expect("send j");
+    s.expect("BBBBB").expect("the next file, without git");
+    s.send("j").expect("send j");
+    s.expect("CCCCC").expect("and the one after");
+
+    until("git is asked", || !held.ids("waiting").is_empty());
+    let hung = held.ids("waiting").remove(0);
+    let runs = || {
+        let ask = std::process::Command::new("kill")
+            .args(["-0", &hung])
+            .output();
+        ask.unwrap().status.success()
+    };
+    assert!(runs(), "it hangs");
+    s.send("r").expect("send r");
+    until("the hung git is stopped", || !runs());
+    held.let_go();
+
+    s.send("q").expect("send q");
+    s.expect(Eof).expect("the viewer ends");
+}
+
+/// The one git that is not stopped: listing the changed files may write the index, and killed at that
+/// moment git leaves `index.lock` behind, so the user's next `git add` fails. `r` leaves it to finish.
+#[test]
+fn a_git_that_may_be_writing_the_index_is_left_to_finish() {
+    let dir = TempDir::new();
+    init_repo_with_commit(dir.path());
+    git(dir.path(), &["checkout", "-q", "-b", "feature"]); // compares with the base branch
+    std::fs::write(dir.path().join("a.txt"), "AMARK").unwrap();
+    git(dir.path(), &["add", "."]);
+    git(dir.path(), &["commit", "-q", "-m", "a file"]);
+
+    let held = HeldGit::new("--name-status");
+    let mut s = held.viewer(dir.path());
+    s.expect("AMARK").expect("the first file");
+
+    held.hold();
+    s.send("\x1b[I").expect("the pane regains focus");
+    until("git is asked", || held.ids("waiting").len() == 1);
+    s.send("r").expect("send r");
+    until("git is asked anew", || held.ids("waiting").len() == 2);
+    held.let_go();
+    // A killed one never gets here.
+    until("both went on", || held.ids("went_on").len() == 2);
+
+    s.send("q").expect("send q");
+    s.expect(Eof).expect("the viewer ends");
+}
+
+fn until(what: &str, done: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while !done() {
+        assert!(std::time::Instant::now() < deadline, "never: {what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 /// AC-7 e2e oracle: the go-to-file finder routes printable keys to the query (not the tree),
 /// and Enter confirms the selection while Esc cancels. We drive `f`, then type `j` and `w`
 /// (keys that are otherwise NavDown and ToggleWrap in the viewer), and assert the overlay shows

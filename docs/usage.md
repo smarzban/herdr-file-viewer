@@ -337,7 +337,11 @@ The tree includes git status:
   the file was deleted or left the filter meanwhile, the lines you are selecting stay on screen, and
   the pane moves on to the tree's new selection as soon as the selection or note closes. There is no
   background watcher: focus is the refresh point (see [The tree](#the-tree) for what else re-reads
-  folders). `r` forces a full refresh on demand, which also returns the preview to the top.
+  folders). `r` forces a full refresh on demand, which also returns the preview to the top. Git runs
+  in the background for these refreshes, so in a large repository the markers, the `c` and `d` filters
+  and the branch name follow a moment later while you keep working. A pin made in that moment waits
+  for the branch name. If git hangs, `r` asks again without waiting for it; without that it is given
+  up after 30 seconds.
 - **Submodules**: in a superproject, git status and diffs report changes to submodule commits and
   skip modified or untracked files inside submodule worktrees (this command-line policy also takes
   precedence over per-submodule `submodule.<name>.ignore` settings). Open a submodule directly as

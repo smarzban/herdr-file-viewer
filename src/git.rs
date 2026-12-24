@@ -84,7 +84,11 @@ pub enum Baseline {
 
 /// Per-file working-tree status, keyed by repo-root-relative path.
 pub fn status(repo_root: &Path) -> BTreeMap<PathBuf, Status> {
-    match run_bytes(repo_root, STATUS_ARGS) {
+    status_with(&|args| run_bytes(repo_root, args))
+}
+
+fn status_with(run: Run) -> BTreeMap<PathBuf, Status> {
+    match run(STATUS_ARGS) {
         // Not a repo / git unavailable → empty (AC-26).
         None => BTreeMap::new(),
         Some(out) => parse_porcelain_status(&out),
@@ -208,28 +212,59 @@ pub fn changed_set_from(
     baseline: Baseline,
     base_hint: Option<&str>,
 ) -> BTreeMap<PathBuf, Status> {
+    let run: Run = &|args| run_bytes(repo_root, args);
+    changed_set_with(run, status, baseline, base_hint)
+}
+
+/// [`status`] and [`changed_set_from`] it in one go, for a caller that may stop waiting: `None` once
+/// `give_up` says so, or git does not list its filters in time.
+pub fn refresh_unless(
+    repo_root: &Path,
+    baseline: Baseline,
+    base_hint: Option<&str>,
+    give_up: &dyn Fn() -> bool,
+) -> Option<(BTreeMap<PathBuf, Status>, BTreeMap<PathBuf, Status>)> {
+    // Without an answer to one of the questions the rest looks like a clean repository.
+    let unanswered = Cell::new(false);
+    let run: Run = &|args| {
+        if unanswered.get() {
+            return None;
+        }
+        ask(repo_root, args, give_up).unwrap_or_else(|NoAnswer| {
+            unanswered.set(true);
+            None
+        })
+    };
+    let status = status_with(run);
+    let changed = changed_set_with(run, &status, baseline, base_hint);
+    (!unanswered.get()).then_some((status, changed))
+}
+
+fn changed_set_with(
+    run: Run,
+    status: &BTreeMap<PathBuf, Status>,
+    baseline: Baseline,
+    base_hint: Option<&str>,
+) -> BTreeMap<PathBuf, Status> {
     match baseline {
         // Uncommitted changes vs HEAD — exactly the working-tree status.
         Baseline::Head => status.clone(),
         Baseline::Base => {
             // No resolvable base → degrade to a HEAD comparison (consistent with diff()).
-            let Some(fork) = base_fork_point(&|args| run_bytes(repo_root, args), base_hint) else {
+            let Some(fork) = base_fork_point(run, base_hint) else {
                 return status.clone();
             };
             // `git diff <fork>` compares the fork-point tree to the working tree, so it
             // already includes committed-on-branch AND uncommitted tracked changes.
             let mut map = BTreeMap::new();
-            if let Some(out) = run_bytes(
-                repo_root,
-                &[
-                    "diff",
-                    "--no-ext-diff",
-                    "--no-textconv",
-                    "--name-status",
-                    "-z",
-                    &fork,
-                ],
-            ) {
+            if let Some(out) = run(&[
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--name-status",
+                "-z",
+                &fork,
+            ]) {
                 map = parse_name_status(&out);
             }
             // Untracked files aren't in `git diff` but are part of the body of work.
@@ -510,14 +545,23 @@ const MAX_FILTER_INVENTORY_BYTES: u64 = 1024 * 1024;
 /// overrides that make every configured filter a non-required no-op. Git's documented behavior for
 /// a filter without a command is pass-through; in git 2.39's `convert.c`, empty clean/process
 /// strings are likewise rejected by the `*cmd` check before any child can spawn.
-fn configured_filter_overrides(repo_root: &Path) -> Option<Vec<OsString>> {
+fn configured_filter_overrides(repo_root: &Path) -> Result<Vec<OsString>, NoFilters> {
     configured_filter_overrides_within(repo_root, FILTER_INVENTORY_TIMEOUT)
+}
+
+/// Why the configured filters are not known. No query runs then.
+#[derive(Debug, PartialEq, Eq)]
+enum NoFilters {
+    /// Git did not list them in time. It may the next time.
+    TimedOut,
+    /// Git could not list them, or the list cannot be trusted.
+    Unusable,
 }
 
 fn configured_filter_overrides_within(
     repo_root: &Path,
     timeout: Duration,
-) -> Option<Vec<OsString>> {
+) -> Result<Vec<OsString>, NoFilters> {
     // One deadline covers both the child's exit and the reader thread's hand-off.
     let deadline = Instant::now() + timeout;
     let mut child = base_git_command(repo_root)
@@ -533,10 +577,10 @@ fn configured_filter_overrides_within(
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .ok()?;
+        .map_err(|_| NoFilters::Unusable)?;
     let Some(stdout) = child.stdout.take() else {
         let _ = crate::proc::terminate_and_reap(&mut child);
-        return None;
+        return Err(NoFilters::Unusable);
     };
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || {
@@ -551,20 +595,22 @@ fn configured_filter_overrides_within(
     // Read first, then wait: end of output means the child is exiting, so the wait is short. On
     // overrun the wait kills and reaps the child. Do not parse a partial listing.
     let read = receiver.recv_timeout(deadline.saturating_duration_since(Instant::now()));
-    let status = crate::proc::wait_until(&mut child, deadline)?;
-    let stdout = read.ok()??;
+    let status = crate::proc::wait_until(&mut child, deadline).ok_or(NoFilters::TimedOut)?;
+    let stdout = read
+        .map_err(|_| NoFilters::TimedOut)?
+        .ok_or(NoFilters::Unusable)?;
     if stdout.len() as u64 >= MAX_FILTER_INVENTORY_BYTES {
-        return None;
+        return Err(NoFilters::Unusable);
     }
     // `git config --get-regexp` returns 1 for no matches. Every other failure is unsafe to
     // interpret as "no filters": fail closed rather than running the requested repo query with
     // an incomplete inventory.
     let no_matches = status.code() == Some(1) && stdout.is_empty();
     if !(status.success() || no_matches) {
-        return None;
+        return Err(NoFilters::Unusable);
     }
 
-    filter_overrides_from_config(&stdout)
+    filter_overrides_from_config(&stdout).ok_or(NoFilters::Unusable)
 }
 
 fn filter_overrides_from_config(output: &[u8]) -> Option<Vec<OsString>> {
@@ -669,15 +715,34 @@ pub fn commands_built() -> usize {
 /// omits that unsupported flag. Filter overrides also cover attribute sources the flag does not
 /// replace, including `$GIT_DIR/info/attributes`.
 pub(crate) fn git_command(repo_root: &Path, args: &[&str]) -> Command {
-    let Some(filter_overrides) = configured_filter_overrides(repo_root) else {
-        // A global option that git cannot recognize fails before repository setup or command
-        // dispatch. This keeps the existing degrade-to-neutral behavior without risking a query
-        // whose executable-filter inventory could not be established.
-        let mut refused = base_git_command(repo_root);
-        refused.arg("--herdr-refuse-unverified-filter-config");
-        return refused;
-    };
-    git_command_with(repo_root, args, attr_source_supported(), &filter_overrides)
+    match timely_git_command(repo_root, args) {
+        Ok(command) => command,
+        Err(_) => refused_command(repo_root),
+    }
+}
+
+/// [`git_command`] for a caller that can do without an answer: [`NoAnswer`] when the filters were not
+/// listed in time.
+fn timely_git_command(repo_root: &Path, args: &[&str]) -> Result<Command, NoAnswer> {
+    match configured_filter_overrides(repo_root) {
+        Ok(filter_overrides) => Ok(git_command_with(
+            repo_root,
+            args,
+            attr_source_supported(),
+            &filter_overrides,
+        )),
+        Err(NoFilters::TimedOut) => Err(NoAnswer),
+        Err(NoFilters::Unusable) => Ok(refused_command(repo_root)),
+    }
+}
+
+/// A global option that git cannot recognize fails before repository setup or command dispatch. This
+/// keeps the degrade-to-neutral behavior without risking a query whose executable-filter inventory
+/// could not be established.
+fn refused_command(repo_root: &Path) -> Command {
+    let mut refused = base_git_command(repo_root);
+    refused.arg("--herdr-refuse-unverified-filter-config");
+    refused
 }
 
 /// Shared builder with explicit feature and filter inputs so unit tests do not depend on the
@@ -758,6 +823,33 @@ fn run_bytes_unless(
     captured.success().then_some(captured.stdout)
 }
 
+/// Git was not waited for, so nothing is known about the question. Unlike a git that fails, which is
+/// an answer: there is no repository, no commit, no such branch.
+struct NoAnswer;
+
+/// [`run_bytes`] for a background refresh. The running git is stopped once `give_up` says so and no
+/// further one started. Only the list of changed files is left to finish, because git may be writing
+/// the index (see [`git_command_with`]).
+fn ask(
+    repo_root: &Path,
+    args: &[&str],
+    give_up: &dyn Fn() -> bool,
+) -> Result<Option<Vec<u8>>, NoAnswer> {
+    if give_up() {
+        return Err(NoAnswer);
+    }
+    let mut command = timely_git_command(repo_root, args)?;
+    if args.first() == Some(&"diff") {
+        let out = command.output().ok();
+        return Ok(out.filter(|out| out.status.success()).map(|out| out.stdout));
+    }
+    match crate::proc::capture(&mut command, u64::MAX, give_up) {
+        Ok(captured) => Ok(captured.success().then_some(captured.stdout)),
+        Err(crate::proc::CaptureError::NotStarted) => Ok(None),
+        Err(crate::proc::CaptureError::GaveUp) => Err(NoAnswer),
+    }
+}
+
 /// Runs one read-only git query: [`run_bytes`], or [`run_bytes_unless`], for one repository.
 type Run<'a> = &'a dyn Fn(&[&str]) -> Option<Vec<u8>>;
 
@@ -783,9 +875,22 @@ pub fn current_branch(repo_root: &Path) -> Option<String> {
 /// The current branch (as [`current_branch`]) and HEAD's commit id, from ONE `git rev-parse`.
 /// Both `None` outside a repo or before the first commit (an unborn HEAD fails the call).
 pub fn head_state(repo_root: &Path) -> (Option<String>, Option<String>) {
-    let Some(out) = run_trimmed(repo_root, &["rev-parse", "HEAD", "--abbrev-ref", "HEAD"]) else {
-        return (None, None);
-    };
+    run_trimmed(repo_root, HEAD_STATE_ARGS).map_or((None, None), |out| parse_head_state(&out))
+}
+
+/// [`head_state`] for a caller that may stop waiting for the answer: `None` once `give_up` says so, or
+/// when git does not list its filters in time.
+pub(crate) fn head_state_unless(
+    repo_root: &Path,
+    give_up: &dyn Fn() -> bool,
+) -> Option<(Option<String>, Option<String>)> {
+    let answer = ask(repo_root, HEAD_STATE_ARGS, give_up).ok()?;
+    Some(answer.map_or((None, None), |out| parse_head_state(&trimmed(out))))
+}
+
+const HEAD_STATE_ARGS: &[&str] = &["rev-parse", "HEAD", "--abbrev-ref", "HEAD"];
+
+fn parse_head_state(out: &str) -> (Option<String>, Option<String>) {
     let mut lines = out.lines();
     let oid = lines.next().map(str::to_owned);
     let branch = lines.next().filter(|b| *b != "HEAD").map(str::to_owned);
@@ -1137,9 +1242,40 @@ mod tests {
             FILTER_INVENTORY_TIMEOUT,
         );
         assert!(
-            got.is_some(),
+            got.is_ok(),
             "a readable repository config is still a complete inventory"
         );
+    }
+
+    /// Whatever keeps git from naming a branch, both ways of asking say the same: `p` pins such a
+    /// file as detached, after a background refresh as at launch. Only giving up has no answer.
+    #[test]
+    fn a_repository_that_names_no_branch_is_no_reason_to_give_up() {
+        let root = std::env::temp_dir().join(format!("hfv-no-branch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let git = |args: &[&str]| {
+            let run = Command::new("git").args(args).current_dir(&root).status();
+            assert!(run.unwrap().success(), "{args:?}");
+        };
+        let asked = |give_up: bool| (head_state(&root), head_state_unless(&root, &|| give_up));
+        let none = (None, None);
+        assert_eq!(
+            asked(false),
+            (none.clone(), Some(none.clone())),
+            "no repository"
+        );
+        git(&["init", "-q"]);
+        assert_eq!(
+            asked(false),
+            (none.clone(), Some(none.clone())),
+            "no commit"
+        );
+        std::fs::write(root.join(".git/config"), "[broken").unwrap();
+        assert_eq!(configured_filter_overrides(&root), Err(NoFilters::Unusable));
+        assert_eq!(asked(false), (none.clone(), Some(none.clone())), "refused");
+        assert_eq!(asked(true).1, None);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A repo-local `include.path` that never yields bytes used to block `git config` forever,
@@ -1182,8 +1318,9 @@ mod tests {
 
         let started = std::time::Instant::now();
         let got = configured_filter_overrides_within(&root, Duration::from_millis(200));
-        assert!(
-            got.is_none(),
+        assert_eq!(
+            got,
+            Err(NoFilters::TimedOut),
             "a stalled include is not a complete filter inventory"
         );
         // The included fifo never returns. 2s is 10x the 200ms budget — enough for a loaded
@@ -1194,6 +1331,14 @@ mod tests {
             "inventory must return rather than wait on the included fifo: {:?}",
             started.elapsed()
         );
+        // A background refresh leaves what is on screen then. It must not take this for a clean
+        // repository on no branch.
+        std::thread::scope(|scope| {
+            scope.spawn(|| assert_eq!(head_state_unless(&root, &|| false), None));
+            scope.spawn(|| {
+                assert_eq!(refresh_unless(&root, Baseline::Head, None, &|| false), None);
+            });
+        });
         let _ = std::fs::remove_dir_all(&root);
     }
 
