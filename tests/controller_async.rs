@@ -1497,10 +1497,18 @@ fn a_passing_notice_takes_a_row_only_while_it_shows() {
 /// The pane the next file gets is all of it, whatever notices and scrollbars the last one had.
 #[test]
 fn the_file_before_does_not_change_the_room_for_the_next() {
-    for (before, step) in [("cut3.md", Intent::NavDown), ("wide.rs", Intent::NavUp)] {
+    for (before, step) in [
+        ("cut3.md", Intent::NavDown),
+        ("wide.rs", Intent::NavUp),
+        ("copied.md", Intent::NavDown),
+    ] {
         let mut frames = FrameLoop::new(&[before, "edge.md"], 100);
         if step == Intent::NavUp {
             frames.ctrl.handle(Intent::NavDown); // the first file is `edge.md`
+            frames.settle();
+        }
+        if before == "copied.md" {
+            frames.ctrl.handle(Intent::CopyAbsPath); // says so until the next key
             frames.settle();
         }
         let cost = frames.cost(|frames| {
