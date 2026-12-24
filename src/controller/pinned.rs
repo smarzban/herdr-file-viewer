@@ -51,6 +51,7 @@ impl Controller {
     /// being asked which branch this is, the pin waits for the answer; asking for it once more takes
     /// that back.
     pub fn pin_active_preview(&mut self) -> Effects {
+        self.name_document();
         let Some(document) = self.active_document().cloned() else {
             self.action_notice = Some(
                 match self.active_display {
@@ -69,8 +70,9 @@ impl Controller {
         });
         if self.branch_known {
             if document.origin().branch() == &BranchState::Unknown {
-                // The file changed while git was being asked, and its new text is on its way.
-                self.action_notice = Some("Cannot pin while preview is rendering".into());
+                // It was read while git was being asked, and the file has changed since then.
+                self.refresh_stale_preview();
+                self.action_notice = Some("Not pinned: the preview has changed since".into());
             } else {
                 self.toggle_pin(document, self.active_interaction.clone());
             }

@@ -216,7 +216,7 @@ impl Controller {
     }
 
     /// Re-render the selected file if its preview is stale.
-    fn refresh_stale_preview(&mut self) {
+    pub(super) fn refresh_stale_preview(&mut self) {
         let Some(node) = self.tree.selected().filter(|n| n.kind == NodeKind::File) else {
             return;
         };

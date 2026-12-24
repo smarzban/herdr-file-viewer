@@ -217,14 +217,18 @@ pub fn changed_set_from(
 }
 
 /// [`status`] and [`changed_set_from`] it in one go, for a caller that may stop waiting: `None` once
-/// `give_up` says so. The running git is stopped then and no further one started.
+/// `give_up` says so. The running git is stopped then and no further one started. Only the list of
+/// changed files is left to finish, because git may be writing the index (see `git_command_with`).
 pub fn refresh_unless(
     repo_root: &Path,
     baseline: Baseline,
     base_hint: Option<&str>,
     give_up: &dyn Fn() -> bool,
 ) -> Option<(BTreeMap<PathBuf, Status>, BTreeMap<PathBuf, Status>)> {
-    let run: Run = &|args| run_bytes_unless(repo_root, args, give_up);
+    let run: Run = &|args| match args {
+        ["diff", ..] if !give_up() => run_bytes(repo_root, args),
+        _ => run_bytes_unless(repo_root, args, give_up),
+    };
     let status = status_with(run);
     let changed = changed_set_with(run, &status, baseline, base_hint);
     // An answer cut off half-way looks like a clean repository.

@@ -758,6 +758,15 @@ impl OnBranches {
         self.until_the_branch_is(BranchState::Named(branch.into()));
     }
 
+    fn until_git_has_answered(&mut self) {
+        let deadline = Instant::now() + PATIENCE;
+        while self.ctrl.status_refresh_pending() {
+            self.ctrl.poll();
+            assert!(Instant::now() < deadline, "git's answer never came");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     fn until_the_branch_is(&mut self, branch: BranchState) {
         let deadline = Instant::now() + PATIENCE;
         while self.ctrl.active_document().map(|d| d.origin().branch()) != Some(&branch) {
@@ -823,20 +832,21 @@ fn a_file_the_checkout_did_not_touch_gets_the_new_branch_with_the_answer() {
     assert_eq!(repo.ctrl.render_seq(), renders);
 }
 
+/// Holds the worker on `b.rs` until released.
+struct HeldOnB(mpsc::Sender<()>, Mutex<mpsc::Receiver<()>>);
+impl ContentProvider for HeldOnB {
+    fn render(&self, path: &Path, mode: ViewMode, diff: Option<&str>) -> RenderResult {
+        if path.ends_with("b.rs") {
+            self.0.send(()).expect("the test watches");
+            let _ = self.1.lock().unwrap().recv();
+        }
+        Lines.render(path, mode, diff)
+    }
+}
+
 /// A file still waiting for its turn when the checkout and the refresh happen is read after them.
 #[test]
 fn a_file_queued_before_the_checkout_gets_the_name_of_the_branch_it_is_read_on() {
-    /// Holds the worker on `b.rs` until released.
-    struct HeldOnB(mpsc::Sender<()>, Mutex<mpsc::Receiver<()>>);
-    impl ContentProvider for HeldOnB {
-        fn render(&self, path: &Path, mode: ViewMode, diff: Option<&str>) -> RenderResult {
-            if path.ends_with("b.rs") {
-                self.0.send(()).expect("the test watches");
-                let _ = self.1.lock().unwrap().recv();
-            }
-            Lines.render(path, mode, diff)
-        }
-    }
     let (entered, rendering_b) = mpsc::channel();
     let (finish_b, finished) = mpsc::channel();
     let content = Box::new(HeldOnB(entered, Mutex::new(finished)));
@@ -850,16 +860,43 @@ fn a_file_queued_before_the_checkout_gets_the_name_of_the_branch_it_is_read_on()
     repo.refocus_with_git_held();
     assert_eq!(repo.ctrl.render_seq(), renders, "`a.rs` is still to come");
     repo.release.send(()).unwrap();
-    let deadline = Instant::now() + PATIENCE;
-    while repo.ctrl.status_refresh_pending() {
-        repo.ctrl.poll();
-        assert!(Instant::now() < deadline, "git's answer never came");
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    repo.until_git_has_answered();
     assert!(repo.ctrl.active_document().is_none(), "still on `b.rs`");
     finish_b.send(()).unwrap();
     repo.until_the_file_is_from("feature");
     assert_eq!(repo.ctrl.render_seq(), renders);
+}
+
+/// A file written while its preview is on its way, just after git has answered. Nobody can tell which
+/// branch the text on screen is from, so `p` reads it again instead of guessing.
+#[test]
+fn a_file_written_while_it_is_being_read_is_read_again_for_the_pin() {
+    let (entered, rendering_b) = mpsc::channel();
+    let (finish_b, finished) = mpsc::channel();
+    let content = Box::new(HeldOnB(entered, Mutex::new(finished)));
+    let mut repo = OnBranches::new(MAIN, None, content);
+    common::git(repo.dir.path(), &["checkout", "-q", "feature"]);
+    repo.refocus_with_git_held();
+    repo.ctrl.handle(Intent::NavDown);
+    let busy = rendering_b.recv_timeout(PATIENCE);
+    busy.expect("the worker is on `b.rs`");
+    repo.release.send(()).unwrap();
+    repo.until_git_has_answered();
+    std::fs::write(repo.dir.path().join("b.rs"), "written since\n").unwrap();
+    finish_b.send(()).unwrap();
+    repo.until_the_branch_is(BranchState::Unknown);
+
+    let renders = repo.ctrl.render_seq();
+    repo.ctrl.handle(Intent::PinPreview);
+    let notice = "Not pinned: the preview has changed since";
+    assert_eq!(repo.ctrl.action_notice(), Some(notice));
+    assert_eq!(repo.ctrl.render_seq(), renders + 1);
+    finish_b.send(()).unwrap();
+    repo.until_the_file_is_from("feature");
+    repo.ctrl.handle(Intent::PinPreview);
+    let pinned = repo.ctrl.view_state().pinned.expect("a pin").origin;
+    let feature = BranchState::Named("feature".into());
+    assert_eq!(pinned.unwrap().branch(), &feature);
 }
 
 /// `p` pressed before git has named the branch, and what becomes of it. The pin there was stays until
