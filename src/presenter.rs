@@ -47,6 +47,9 @@ pub struct PreviewProjection {
     /// Shared handle to the applied document's styled lines — a per-frame pointer bump, never a
     /// deep copy of the content.
     pub content: std::sync::Arc<Text<'static>>,
+    /// The widest content line, when the caller has already measured it. `None` measures `content`
+    /// on every draw.
+    pub max_width: Option<usize>,
     pub notices: Vec<String>,
     pub flash: Option<FlashLine>,
     pub title: Option<String>,
@@ -68,6 +71,7 @@ impl PreviewProjection {
         let rows = content.lines.len().min(u16::MAX as usize) as u16;
         Self {
             content: std::sync::Arc::new(content),
+            max_width: None,
             notices: Vec::new(),
             flash: None,
             title: Some(title.into()),
@@ -82,6 +86,11 @@ impl PreviewProjection {
             selection: None,
             origin: None,
         }
+    }
+
+    /// The widest raw content line, in display columns.
+    fn max_line_width(&self) -> usize {
+        self.max_width.unwrap_or_else(|| self.content.width())
     }
 }
 
@@ -692,11 +701,6 @@ fn content_bars(
     bar_layout(content_area, needs_v, needs_h)
 }
 
-/// The widest raw content line, in display columns (for the content area's horizontal overflow).
-fn content_max_line_width(content: &Text<'static>) -> usize {
-    content.lines.iter().map(|l| l.width()).max().unwrap_or(0)
-}
-
 /// The gutter glyph on the marker (cursor) line — a caret so the active line is visible even with
 /// color stripped (the row also carries [`crate::highlight::CURRENT_HIGHLIGHT`]).
 const LINE_SELECT_MARKER: char = '▶';
@@ -1206,7 +1210,7 @@ fn draw_content(
     // for a few long lines that wrap past the viewport. The horizontal bar uses the widest raw line
     // and is suppressed under wrap, where there is nothing to scroll sideways.
     let total_rows = preview.rows as usize;
-    let max_width = content_max_line_width(&preview.content);
+    let max_width = preview.max_line_width();
     let (text, vbar, hbar) = content_bars(content_area, total_rows, max_width, preview.wrap);
 
     // Persistent annotation styling is the base. The existing mutually-exclusive active overlay
@@ -1496,7 +1500,7 @@ pub fn geometry(area: Rect, state: &ViewState) -> PaneGeometry {
                 let (text, v, h) = content_bars(
                     content_area,
                     active.rows as usize,
-                    content_max_line_width(&active.content),
+                    active.max_line_width(),
                     active.wrap,
                 );
                 (Some(text), v, h)
@@ -1519,7 +1523,7 @@ pub fn geometry(area: Rect, state: &ViewState) -> PaneGeometry {
             let (text, v, h) = content_bars(
                 content_area,
                 pinned.rows as usize,
-                content_max_line_width(&pinned.content),
+                pinned.max_line_width(),
                 pinned.wrap,
             );
             (Some(text), v, h)
@@ -3176,5 +3180,13 @@ mod tests {
             help_body_text_width(),
             "the drawn body width must equal the shared help_body_text_width()"
         );
+    }
+
+    #[test]
+    fn a_width_the_caller_measured_is_not_measured_again() {
+        let mut preview = PreviewProjection::new("file", Text::raw("one\nthree"));
+        assert_eq!(preview.max_line_width(), 5);
+        preview.max_width = Some(80);
+        assert_eq!(preview.max_line_width(), 80);
     }
 }

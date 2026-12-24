@@ -59,13 +59,11 @@ impl Controller {
         {
             self.pinned_snapshot = None;
             self.pinned_v_extent = None;
-            self.pinned_h_extent = None;
             if self.focus == Focus::Pinned {
                 self.focus = Focus::Content;
             }
         } else {
             self.pinned_v_extent = None;
-            self.pinned_h_extent = None;
             let branch_change = self.pinned_snapshot.as_ref().and_then(|pin| {
                 let old = pin.document.origin();
                 let new = document.origin();
@@ -95,7 +93,8 @@ impl Controller {
         let pin = self.pinned_snapshot.as_ref()?;
         let presentation = pin.document.presentation();
         Some(PreviewProjection {
-            content: pin.document.shared_content(),
+            content: pin.document.preview_text().shared(),
+            max_width: Some(pin.document.preview_text().max_width()),
             notices: pin.document.notices().to_vec(),
             flash: None,
             title: None,
@@ -148,7 +147,7 @@ impl Controller {
         );
         clamp_offsets(
             &mut pin.interaction,
-            &pin.document.content().lines,
+            pin.document.preview_text(),
             pin.document.presentation().wrap(),
             0,
         );

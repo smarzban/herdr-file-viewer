@@ -4786,6 +4786,50 @@ fn a_compacted_directory_row_renders_its_chain_label() {
     );
 }
 
+/// The caller measures a preview once and passes the width along. The scrollbar, drawn and
+/// reported, must follow that width: measuring the text again would cost a full read each frame.
+#[test]
+fn the_horizontal_scrollbars_follow_the_width_the_caller_measured() {
+    let area = Rect::new(0, 0, 160, 10);
+    let bars = |text: &str, max_width: Option<usize>| {
+        let preview = || {
+            let text = ratatui::text::Text::raw(text.to_string());
+            let mut preview = PreviewProjection::new("file", text);
+            preview.max_width = max_width;
+            preview
+        };
+        let mut state = sample_state();
+        state.active = preview();
+        state.pinned = Some(preview());
+        let reported = geometry(area, &state);
+        let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+        terminal
+            .draw(|f| {
+                draw(f, &state);
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        // The bar takes the last row inside the box; without it that row is blank here.
+        let drawn = |inner: Option<Rect>| {
+            let inner = inner.expect("both previews are drawn");
+            (inner.x..inner.right()).any(|x| buffer[(x, area.height - 2)].symbol() != " ")
+        };
+        (
+            [
+                reported.content_hbar.is_some(),
+                reported.pinned_hbar.is_some(),
+            ],
+            [drawn(reported.content_inner), drawn(reported.pinned_inner)],
+        )
+    };
+    let (none, both) = (([false; 2], [false; 2]), ([true; 2], [true; 2]));
+    let wide = "x".repeat(300);
+    assert_eq!(bars("short", None), none);
+    assert_eq!(bars(&wide, None), both);
+    assert_eq!(bars("short", Some(300)), both);
+    assert_eq!(bars(&wide, Some(5)), none);
+}
+
 /// Only the rows on screen are built, so a scrolled tree must show exactly the rows a pane tall
 /// enough for all of them shows at the same place, wide characters and sideways scroll included.
 #[test]

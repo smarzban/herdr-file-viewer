@@ -3866,12 +3866,12 @@ fn switching_files_invalidates_vertical_and_horizontal_extent_caches() {
     ctrl.handle_mouse(mouse(MouseEventKind::ScrollRight, 50, 5));
     assert!(
         ctrl.view_state().active.hscroll > short_h + 40,
-        "new document identity must invalidate horizontal extent cache"
+        "a new document brings its own width"
     );
 }
 
 #[test]
-fn horizontal_edge_burst_reuses_cached_width_and_skips_scans() {
+fn horizontal_edge_burst_reuses_the_measured_width_and_skips_scans() {
     let dir = TempDir::new();
     std::fs::write(dir.path().join("a.rs"), "code\n").unwrap();
     let components = Components {
@@ -3926,6 +3926,11 @@ fn horizontal_edge_burst_reuses_cached_width_and_skips_scans() {
     }
     assert_eq!(ctrl.extent_recomputes(), recomputes_r);
     assert_eq!(ctrl.tree().walk_counts(), walks_r);
+    assert_eq!(
+        ctrl.view_state().active.max_width,
+        Some(ctrl.content().width()),
+        "a frame gets the measured width too"
+    );
 }
 
 #[test]

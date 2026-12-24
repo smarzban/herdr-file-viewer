@@ -50,7 +50,7 @@ use crate::presenter::{
 };
 use crate::preview::{
     BranchState, PreviewDocument, PreviewInteractionState, PreviewOrigin, PreviewPresentation,
-    PreviewSelection,
+    PreviewSelection, PreviewText,
 };
 use crate::project_search::ProjectSearchState;
 use crate::render::Renderers;
@@ -132,32 +132,30 @@ fn line_at_row(
     lines.len().max(1)
 }
 
-fn max_line_width(lines: &[Line<'_>]) -> u16 {
-    lines
-        .iter()
-        .map(Line::width)
-        .max()
-        .unwrap_or(0)
-        .min(u16::MAX as usize) as u16
+/// The largest valid horizontal offset: the widest line minus the viewport width. Zero while
+/// wrapping, where no line overflows the pane.
+fn max_hscroll(interaction: &PreviewInteractionState, text: &PreviewText, wrap: bool) -> u16 {
+    if wrap {
+        return 0;
+    }
+    (text.max_width().min(u16::MAX as usize) as u16).saturating_sub(interaction.viewport_width)
 }
 
 /// Clamp an interaction's viewport offsets to the supplied displayed lines.
 fn clamp_offsets(
     interaction: &mut PreviewInteractionState,
-    lines: &[Line<'_>],
+    text: &PreviewText,
     wrap: bool,
     overlay_columns: usize,
 ) {
     interaction.vertical_scroll = interaction.vertical_scroll.min(
-        rendered_rows(interaction, lines, wrap, overlay_columns)
+        rendered_rows(interaction, &text.text().lines, wrap, overlay_columns)
             .saturating_sub(interaction.viewport_height),
     );
-    let horizontal_max = if wrap {
-        0
-    } else {
-        max_line_width(lines).saturating_sub(interaction.viewport_width)
-    };
-    interaction.horizontal_scroll = interaction.horizontal_scroll.min(horizontal_max);
+    interaction.horizontal_scroll =
+        interaction
+            .horizontal_scroll
+            .min(max_hscroll(interaction, text, wrap));
 }
 
 /// Tree-column width as a percentage of the pane: its default and the bounds the resize keys
@@ -406,35 +404,27 @@ enum EmptyReason {
 /// mistake guidance or an in-flight placeholder for a pinnable file.
 enum ActiveDisplay {
     Loading {
-        content: Arc<Text<'static>>,
+        content: PreviewText,
         previous_title: Option<String>,
         previous_presentation: Option<PreviewPresentation>,
         previous_origin: Option<PreviewOrigin>,
     },
     Directory {
-        content: Arc<Text<'static>>,
+        content: PreviewText,
         notices: Vec<String>,
         presentation: PreviewPresentation,
     },
-    EmptyTree(Arc<Text<'static>>),
+    EmptyTree(PreviewText),
     Document(PreviewDocument),
 }
 
 impl ActiveDisplay {
-    fn content(&self) -> &Text<'static> {
+    fn text(&self) -> &PreviewText {
         match self {
-            Self::Loading { content, .. } | Self::EmptyTree(content) => content,
-            Self::Directory { content, .. } => content,
-            Self::Document(document) => document.content(),
-        }
-    }
-
-    /// A shared handle to the displayed content — what every per-frame projection clones.
-    fn shared_content(&self) -> Arc<Text<'static>> {
-        match self {
-            Self::Loading { content, .. } | Self::EmptyTree(content) => Arc::clone(content),
-            Self::Directory { content, .. } => Arc::clone(content),
-            Self::Document(document) => document.shared_content(),
+            Self::Loading { content, .. }
+            | Self::EmptyTree(content)
+            | Self::Directory { content, .. } => content,
+            Self::Document(document) => document.preview_text(),
         }
     }
 
@@ -866,11 +856,6 @@ struct PinnedExtent {
     max: u16,
 }
 
-struct HorizontalExtent {
-    content: Weak<Text<'static>>,
-    max_width: u16,
-}
-
 fn scroll_effects(moved: bool) -> Effects {
     if moved {
         Effects::redraw()
@@ -922,8 +907,6 @@ pub struct Controller {
     active_interaction: PreviewInteractionState,
     content_v_extent: Option<VerticalExtent>,
     pinned_v_extent: Option<PinnedExtent>,
-    content_h_extent: Option<HorizontalExtent>,
-    pinned_h_extent: Option<HorizontalExtent>,
     /// How many times a wheel/key scroll missed an extent memo and re-walked the document.
     extent_recomputes: usize,
     /// The one optional frozen document and independently evolving interaction state.
@@ -1237,8 +1220,6 @@ impl Controller {
             active_interaction: PreviewInteractionState::default(),
             content_v_extent: None,
             pinned_v_extent: None,
-            content_h_extent: None,
-            pinned_h_extent: None,
             extent_recomputes: 0,
             pinned_snapshot: None,
             preview_split_pct: 50,
@@ -1254,7 +1235,7 @@ impl Controller {
             changed: BTreeMap::new(),
             overrides: HashMap::new(),
             changed_file_view,
-            active_display: ActiveDisplay::EmptyTree(Arc::new(Text::raw(""))),
+            active_display: ActiveDisplay::EmptyTree(PreviewText::new(Text::raw(""))),
             action_notice: None,
             flash: None,
             annotations: AnnotationStore::new(),
@@ -1551,9 +1532,8 @@ impl Controller {
         self.overrides.clear();
         // The old root's rendered content is invalid under the new root. The dispatch below
         // installs a typed loading state until the new root's first document lands.
-        self.active_display = ActiveDisplay::EmptyTree(Arc::new(Text::raw("")));
+        self.active_display = ActiveDisplay::EmptyTree(PreviewText::new(Text::raw("")));
         self.content_v_extent = None;
-        self.content_h_extent = None;
         let cleared_annotations = self.annotations.clear();
         self.action_notice = (cleared_annotations > 0).then(|| {
             format!(
@@ -1671,7 +1651,7 @@ impl Controller {
         &self.root
     }
     pub fn content(&self) -> &Text<'static> {
-        self.active_display.content()
+        self.active_display.text().text()
     }
 
     /// The complete settled active file preview, or `None` for loading, directory, and empty-tree
@@ -1681,7 +1661,7 @@ impl Controller {
     }
 
     fn active_lines(&self) -> &[Line<'static>] {
-        &self.active_display.content().lines
+        &self.active_display.text().text().lines
     }
 
     fn active_source(&self) -> Option<&[String]> {
@@ -2297,7 +2277,8 @@ impl Controller {
             nodes,
             selected,
             active: PreviewProjection {
-                content: self.active_display.shared_content(),
+                content: self.active_display.text().shared(),
+                max_width: Some(self.active_display.text().max_width()),
                 notices: self.notices(),
                 flash: self.flash.as_ref().map(|f| crate::presenter::FlashLine {
                     text: f.text.clone(),
@@ -2760,7 +2741,7 @@ impl Controller {
 
     fn content_extent_key(&self) -> VerticalExtentKey {
         VerticalExtentKey {
-            content: Arc::downgrade(&self.active_display.shared_content()),
+            content: Arc::downgrade(&self.active_display.text().shared()),
             width: self.active_interaction.viewport_width,
             height: self.active_interaction.viewport_height,
             overlay: self.content_overlay_glyph_cols(),
@@ -2787,7 +2768,7 @@ impl Controller {
         let document = self.pinned_document()?;
         let interaction = self.pinned_interaction()?;
         Some(PinnedExtentKey {
-            content: Arc::downgrade(&document.shared_content()),
+            content: Arc::downgrade(&document.preview_text().shared()),
             width: interaction.viewport_width,
             height: interaction.viewport_height,
             wrap: document.presentation().wrap(),
@@ -2845,8 +2826,8 @@ impl Controller {
     fn clamp_active_interaction(&mut self) {
         let wrap = self.active_wrap();
         let overlay_columns = self.content_overlay_glyph_cols();
-        let lines = &self.active_display.content().lines;
-        clamp_offsets(&mut self.active_interaction, lines, wrap, overlay_columns);
+        let text = self.active_display.text();
+        clamp_offsets(&mut self.active_interaction, text, wrap, overlay_columns);
     }
 
     /// How many rows the content occupies once laid out, so the vertical scroll clamps to the
@@ -2928,7 +2909,7 @@ impl Controller {
             delta,
             before,
             wrap,
-            |this| this.content_h_max(),
+            |this| this.max_content_hscroll(),
             |this, next| this.active_interaction.horizontal_scroll = next,
         ))
     }
@@ -2943,7 +2924,7 @@ impl Controller {
             delta,
             before,
             wrap,
-            |this| this.pinned_h_max(),
+            |this| this.max_pinned_hscroll(),
             |this, next| {
                 if let Some(interaction) = this.pinned_interaction_mut() {
                     interaction.horizontal_scroll = next;
@@ -2972,68 +2953,25 @@ impl Controller {
         true
     }
 
-    fn content_h_max(&mut self) -> u16 {
-        let content = Arc::downgrade(&self.active_display.shared_content());
-        let width = if let Some(hit) = &self.content_h_extent
-            && Weak::ptr_eq(&hit.content, &content)
-        {
-            hit.max_width
-        } else {
-            self.extent_recomputes += 1;
-            let max_width = max_line_width(self.active_lines());
-            self.content_h_extent = Some(HorizontalExtent { content, max_width });
-            max_width
-        };
-        width.saturating_sub(self.active_interaction.viewport_width)
-    }
-
-    fn pinned_h_max(&mut self) -> u16 {
-        let Some(pin) = self.pinned_snapshot.as_ref() else {
-            return 0;
-        };
-        let viewport_width = pin.interaction.viewport_width;
-        let content = Arc::downgrade(&pin.document.shared_content());
-        let cached = self
-            .pinned_h_extent
-            .as_ref()
-            .filter(|hit| Weak::ptr_eq(&hit.content, &content))
-            .map(|hit| hit.max_width);
-        let width = if let Some(width) = cached {
-            width
-        } else {
-            let max_width = max_line_width(&pin.document.content().lines);
-            self.extent_recomputes += 1;
-            self.pinned_h_extent = Some(HorizontalExtent { content, max_width });
-            max_width
-        };
-        width.saturating_sub(viewport_width)
-    }
-
     /// The frozen preview's largest valid horizontal offset. Wrapping and viewport width belong
     /// solely to the snapshot interaction state, so this cannot affect active horizontal scroll.
     fn max_pinned_hscroll(&self) -> u16 {
-        let Some(document) = self.pinned_document() else {
-            return 0;
-        };
-        let Some(interaction) = self.pinned_interaction() else {
-            return 0;
-        };
-        if document.presentation().wrap() {
-            0
-        } else {
-            max_line_width(&document.content().lines).saturating_sub(interaction.viewport_width)
-        }
+        self.pinned_snapshot.as_ref().map_or(0, |pin| {
+            max_hscroll(
+                &pin.interaction,
+                pin.document.preview_text(),
+                pin.document.presentation().wrap(),
+            )
+        })
     }
 
-    /// The largest valid horizontal offset: the widest content line minus the viewport width.
-    /// Zero while wrapping (no line overflows the pane, so there is nothing to scroll past).
+    /// The active content's largest valid horizontal offset.
     fn max_content_hscroll(&self) -> u16 {
-        if self.active_wrap() {
-            0
-        } else {
-            max_line_width(self.active_lines())
-                .saturating_sub(self.active_interaction.viewport_width)
-        }
+        max_hscroll(
+            &self.active_interaction,
+            self.active_display.text(),
+            self.active_wrap(),
+        )
     }
 
     /// Right (→/l): expand the selected directory when the tree is focused, or scroll the
@@ -4166,7 +4104,7 @@ impl Controller {
             let previous_presentation = self.active_display.presentation().copied();
             let previous_origin = self.active_display.displayed_origin().cloned();
             self.active_display = ActiveDisplay::Loading {
-                content: Arc::new(Text::raw("Rendering\u{2026}")),
+                content: PreviewText::new(Text::raw("Rendering\u{2026}")),
                 previous_title,
                 previous_presentation,
                 previous_origin,
@@ -4181,11 +4119,13 @@ impl Controller {
     fn clear_content(&mut self, reason: EmptyReason) {
         self.active_display = match reason {
             EmptyReason::Directory => ActiveDisplay::Directory {
-                content: Arc::new(Text::raw(reason.label())),
+                content: PreviewText::new(Text::raw(reason.label())),
                 notices: Vec::new(),
                 presentation: PreviewPresentation::new(ViewMode::SyntaxContent, false, false),
             },
-            EmptyReason::NoFiles => ActiveDisplay::EmptyTree(Arc::new(Text::raw(reason.label()))),
+            EmptyReason::NoFiles => {
+                ActiveDisplay::EmptyTree(PreviewText::new(Text::raw(reason.label())))
+            }
         };
     }
 
@@ -4220,7 +4160,7 @@ impl Controller {
                 );
                 let display = if job.directory_diff {
                     ActiveDisplay::Directory {
-                        content: Arc::new(result.content),
+                        content: PreviewText::new(result.content),
                         notices: result.notices,
                         presentation,
                     }
@@ -5485,6 +5425,54 @@ mod tests {
             ctrl.help_state().is_some(),
             "off Windows, Ctrl+Alt+? must not close the help overlay"
         );
+    }
+
+    /// Finding the widest line reads the whole file, so it happens once, when the text arrives. This
+    /// document claims a width its text does not have: whatever measured it again would show.
+    #[test]
+    fn nothing_measures_a_preview_again_after_it_arrived() {
+        let mut ctrl = diff_cycle_controller(false);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while ctrl.active_display.document().is_none() {
+            ctrl.poll();
+            assert!(Instant::now() < deadline, "the preview never arrived");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let document = ctrl.active_display.document().unwrap().clone();
+        ctrl.active_display = ActiveDisplay::Document(document.claiming_width(500));
+        ctrl.handle(Intent::PinPreview);
+        let area = ratatui::layout::Rect::new(0, 0, 160, 20);
+        ctrl.set_pane_geometry(crate::presenter::geometry(area, &ctrl.view_state()));
+        let widths = |ctrl: &Controller| {
+            let state = ctrl.view_state();
+            let inner = |rect: Option<ratatui::layout::Rect>| rect.expect("drawn").width;
+            (
+                state.active.max_width,
+                state.pinned.expect("pinned").max_width,
+                inner(ctrl.geom.content_inner),
+                inner(ctrl.geom.pinned_inner),
+            )
+        };
+        let (active, pinned, active_columns, pinned_columns) = widths(&ctrl);
+        assert_eq!((active, pinned), (Some(500), Some(500)));
+
+        ctrl.set_content_viewport(active_columns, 10);
+        ctrl.set_pinned_viewport(Some((pinned_columns, 10)));
+        for (focus, columns) in [
+            (Focus::Content, active_columns),
+            (Focus::Pinned, pinned_columns),
+        ] {
+            ctrl.focus = focus;
+            for _ in 0..500 {
+                ctrl.handle(Intent::Expand); // does nothing once at the edge
+            }
+            let state = ctrl.view_state();
+            let at = match focus {
+                Focus::Content => state.active.hscroll,
+                _ => state.pinned.expect("pinned").hscroll,
+            };
+            assert_eq!(at, 500 - columns, "{focus:?}");
+        }
     }
 
     /// The states the loop test in `app` does not reach: a switched worktree's status, the file
