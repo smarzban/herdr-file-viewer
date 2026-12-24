@@ -1,8 +1,8 @@
 //! Host Adapter — herdr query seam (AC-3, AC-15).
 //!
 //! Provides the [`HerdrCli`] trait as the substitution point for all herdr JSON queries,
-//! and [`LiveHerdr`] as the real implementation. Tests inject a fake [`CommandRunner`] so
-//! nothing is ever really spawned (hermetic).
+//! and [`LiveHerdr`] as the real implementation. Tests of its callers inject a fake
+//! [`CommandRunner`]; those of [`RealRunner`] itself start their own test binary, never herdr.
 //!
 //! **Read-only w.r.t. files and git:** this seam runs herdr *queries* ([`HerdrCli::run_json`])
 //! plus, via [`HerdrCli::run`], the occasional host **layout** command (e.g. `pane zoom`). Neither
@@ -14,6 +14,9 @@ use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::Path;
 use std::process::{Command, Output};
+use std::time::{Duration, Instant};
+
+use crate::proc::CaptureError;
 
 /// Run read-only herdr subcommands and return their JSON stdout.
 ///
@@ -39,14 +42,38 @@ pub trait CommandRunner {
     fn run(&self, program: &OsStr, args: &[&str]) -> io::Result<Output>;
 }
 
-/// The real [`CommandRunner`]: delegates to [`std::process::Command`].
-pub struct RealRunner;
+/// How long the viewer waits for a herdr command. They answer over a local socket in milliseconds,
+/// and they run on the input thread, so a herdr that never answers must not freeze the viewer with
+/// it.
+const HERDR_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The real [`CommandRunner`]: starts the program and collects its output.
+pub struct RealRunner {
+    /// After this long the program is killed and the command fails with
+    /// [`io::ErrorKind::TimedOut`]. `None` waits for as long as it takes.
+    timeout: Option<Duration>,
+}
 
 impl CommandRunner for RealRunner {
     fn run(&self, program: &OsStr, args: &[&str]) -> io::Result<Output> {
-        crate::proc::in_launch_dir(&mut Command::new(program))
-            .args(args)
-            .output()
+        let started = Instant::now();
+        let mut command = Command::new(program);
+        crate::proc::in_launch_dir(&mut command).args(args);
+        let captured = crate::proc::capture(&mut command, u64::MAX, &|| {
+            self.timeout
+                .is_some_and(|timeout| started.elapsed() >= timeout)
+        })
+        .map_err(|error| match error {
+            CaptureError::NotStarted => io::Error::other("herdr could not be started"),
+            CaptureError::GaveUp => io::ErrorKind::TimedOut.into(),
+        })?;
+        Ok(Output {
+            status: captured
+                .status
+                .ok_or_else(|| io::Error::other("herdr's exit status is unknown"))?,
+            stdout: captured.stdout,
+            stderr: Vec::new(),
+        })
     }
 }
 
@@ -61,12 +88,22 @@ pub struct LiveHerdr<R: CommandRunner = RealRunner> {
 
 impl LiveHerdr<RealRunner> {
     /// Resolve the herdr binary: `$HERDR_BIN_PATH` if set and non-empty,
-    /// otherwise `"herdr"` (expected on `$PATH`).
+    /// otherwise `"herdr"` (expected on `$PATH`). A command that is not answered within
+    /// [`HERDR_TIMEOUT`] fails.
     pub fn from_env() -> Self {
-        let program = resolve_program(std::env::var("HERDR_BIN_PATH").ok());
+        Self::from_env_waiting(Some(HERDR_TIMEOUT))
+    }
+
+    /// [`from_env`](Self::from_env) for a caller whose request must not be reported as failed while
+    /// herdr may still carry it out: it waits for as long as herdr takes to answer.
+    pub fn patient_from_env() -> Self {
+        Self::from_env_waiting(None)
+    }
+
+    fn from_env_waiting(timeout: Option<Duration>) -> Self {
         Self {
-            program,
-            runner: RealRunner,
+            program: resolve_program(std::env::var("HERDR_BIN_PATH").ok()),
+            runner: RealRunner { timeout },
         }
     }
 }
@@ -191,5 +228,85 @@ mod tests {
             resolve_program_with(Some(String::new()), |_| false),
             OsString::from("herdr")
         );
+    }
+
+    const FIXTURE_NAME: &str = "herdr::tests::herdr_fixture";
+    const STALL: &str = "herdr-fv-herdr-stall";
+    const REFUSE: &str = "herdr-fv-herdr-refuse";
+    /// More than a pipe holds, so an answer that is cut short or never read to its end shows.
+    const LARGE_ANSWER: usize = 300_000;
+
+    /// Not a test of its own: the tests below run this binary again as the herdr they need.
+    #[test]
+    fn herdr_fixture() {
+        use std::io::Write;
+        let asked_to = |marker: &str| std::env::args().any(|argument| argument == marker);
+        if asked_to(STALL) {
+            std::thread::sleep(Duration::from_secs(60));
+        }
+        if asked_to(REFUSE) {
+            let mut out = io::stdout();
+            // Written past the test harness's capture, and not text.
+            out.write_all(&vec![0xff; LARGE_ANSWER]).unwrap();
+            out.flush().unwrap();
+            std::process::exit(3);
+        }
+    }
+
+    fn run_fixture(timeout: Option<Duration>, marker: &str) -> io::Result<Output> {
+        let program = std::env::current_exe().expect("test binary path");
+        RealRunner { timeout }.run(
+            program.as_os_str(),
+            &["--exact", FIXTURE_NAME, "--nocapture", "--", marker],
+        )
+    }
+
+    #[test]
+    fn a_herdr_that_never_answers_is_given_up_on() {
+        let started = Instant::now();
+        let error = run_fixture(Some(Duration::from_millis(100)), STALL)
+            .expect_err("a stalled herdr is a failure the caller can degrade on");
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        // Bounded vs unbounded: the fixture stalls for 60s. See AGENTS.md, "Tests prove things
+        // deterministically".
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "giving up must not wait out the stalled herdr: {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// The viewer gives up after five seconds. The root picker does not give up at all: herdr can
+    /// open the pane late, and a picker that had called that a failure would open a second one.
+    #[test]
+    fn only_the_viewer_gives_up_on_herdr() {
+        assert_eq!(
+            LiveHerdr::from_env().runner.timeout,
+            Some(Duration::from_secs(5))
+        );
+        assert_eq!(LiveHerdr::patient_from_env().runner.timeout, None);
+    }
+
+    /// Its answer comes back as it was given: the exit status, and every byte, however many there
+    /// are and whether or not they are text.
+    #[test]
+    fn a_herdr_that_answers_returns_its_output_and_status() {
+        for timeout in [None, Some(Duration::from_secs(30))] {
+            let refused = run_fixture(timeout, REFUSE).expect("the fixture answers");
+            assert_eq!(refused.status.code(), Some(3));
+            let answer = refused.stdout.iter().filter(|byte| **byte == 0xff);
+            assert_eq!(answer.count(), LARGE_ANSWER);
+            assert!(
+                run_fixture(timeout, "")
+                    .expect("the fixture answers")
+                    .status
+                    .success()
+            );
+            assert!(
+                RealRunner { timeout }
+                    .run(OsStr::new("/no/such/program/herdr-fv"), &[])
+                    .is_err()
+            );
+        }
     }
 }

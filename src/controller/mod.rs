@@ -63,7 +63,7 @@ use crate::view_policy::{
 };
 use annotation::{AnnotationEditorState, AnnotationListState};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
-use git_apply::{DeferredPreview, PreviewStamp};
+use git_apply::{DeferredPreview, GitRefresh, PreviewStamp};
 use pinned::PinnedSnapshot;
 use ratatui::layout::Position;
 use ratatui::text::{Line, Text};
@@ -750,7 +750,8 @@ struct ProjectSearchJob {
 /// scan runs) or the final result (`done == true`).
 struct ProjectSearchCompletion {
     seq: u64,
-    output: crate::repo_search::SearchOutput,
+    /// `None` when the scan crashed.
+    output: Option<crate::repo_search::SearchOutput>,
     done: bool,
 }
 
@@ -1378,8 +1379,7 @@ impl Controller {
         // letting it climb into an unrelated enclosing directory/repository (see
         // `index::walk_builder`); a no-op (stays `false`) outside a repo.
         ctrl.tree.set_is_git_repo(is_git_repo);
-        ctrl.refresh_git_state();
-        ctrl.dispatch_render();
+        ctrl.refresh_git(GitRefresh::Fresh);
         ctrl
     }
 
@@ -1489,7 +1489,7 @@ impl Controller {
                 let partial = |output: &crate::repo_search::SearchOutput| {
                     let _ = result_tx.send(ProjectSearchCompletion {
                         seq,
-                        output: output.clone(),
+                        output: Some(output.clone()),
                         done: false,
                     });
                 };
@@ -1500,9 +1500,9 @@ impl Controller {
                 let output = match std::panic::catch_unwind(AssertUnwindSafe(|| {
                     searcher(&job.request, &control)
                 })) {
-                    Ok(Some(output)) => output,
+                    Ok(Some(output)) => Some(output),
                     Ok(None) => continue, // cancelled: a newer job (or a close) superseded it
-                    Err(_) => crate::repo_search::SearchOutput::default(),
+                    Err(_) => None,
                 };
                 if result_tx
                     .send(ProjectSearchCompletion {
@@ -2041,8 +2041,10 @@ impl Controller {
 
         if let Some(line) = target.goto_line() {
             // Mirror `:` confirm: a transformed view (diff / rendered md) has no 1:1 source row,
-            // so force SyntaxContent and queue the jump for when that render lands.
-            if self.selected_view_mode() != Some(ViewMode::SyntaxContent)
+            // so force SyntaxContent and queue the jump for when that render lands. The same while a
+            // git status is on its way: it could turn the view into a diff.
+            if (self.selected_view_mode() != Some(ViewMode::SyntaxContent)
+                || self.status_refresh_pending())
                 && let Some(path) = self
                     .tree
                     .selected()
@@ -3363,14 +3365,16 @@ impl Controller {
             Baseline::Head => Baseline::Base,
             Baseline::Base => Baseline::Head,
         };
-        // Recompute the changed-set against the new baseline (AC-16) and keep the changed-only
-        // filter consistent with it.
-        self.set_changed(self.git.changed_set(self.baseline));
-        // Drop any pending re-root async status fetch: this synchronous
-        // recompute is now authoritative, so a stale in-flight async result must not clobber
-        // it in `poll`. Invariant: every synchronous git-state recompute invalidates a pending
-        // re-root async fetch. Mirrors `refresh_git_state` → `drop_pending_status`.
-        self.drop_pending_status();
+        if self.status_refresh_pending() {
+            // The new root's first status is still on its way, taken against the old baseline. It
+            // carries the working-tree status too, which nothing else would supply, so replace the
+            // whole of it here (this drops the pending fetch).
+            self.refresh_git_state();
+        } else {
+            // Recompute the changed-set against the new baseline (AC-16) and keep the changed-only
+            // filter consistent with it.
+            self.set_changed(self.git.changed_set(self.baseline));
+        }
         self.dispatch_render(); // a diff is relative to the baseline, so it must re-render
         Effects::redraw()
     }
@@ -3495,8 +3499,7 @@ impl Controller {
                 // The editor took the terminal and may have changed the file: re-query git so
                 // status markers and the changed-set reflect the edit, re-render the pane, and
                 // force a full repaint (the external program drew over the screen).
-                self.refresh_git_state();
-                self.dispatch_render();
+                self.refresh_git(GitRefresh::Fresh);
                 Effects {
                     redraw: true,
                     clear: true,
@@ -3521,8 +3524,7 @@ impl Controller {
                 // this is not a launch failure, so the notice says so (and stays silent-free
                 // for callers that treat a non-zero exit as benign by returning TookOver).
                 self.action_notice = Some(format!("Editor exited with {detail}"));
-                self.refresh_git_state();
-                self.dispatch_render();
+                self.refresh_git(GitRefresh::Fresh);
                 Effects {
                     redraw: true,
                     clear: true,
@@ -3876,8 +3878,7 @@ impl Controller {
     /// picks up changes made outside it (a merge, pull, or commit in another pane). A full
     /// refresh: it re-renders the content (resetting its scroll), since the user asked for it.
     fn refresh(&mut self) -> Effects {
-        self.refresh_git_state();
-        self.dispatch_render();
+        self.refresh_git(GitRefresh::Fresh);
         Effects::redraw()
     }
 
@@ -4409,11 +4410,13 @@ impl Controller {
                 // correct even if the `w` wrap override is on. A render that landed EMPTY (a zero-line
                 // body) opens nothing: the marker would otherwise fabricate a `path:1` reference to a
                 // line that does not exist — the same guard the synchronous `L` entry has (its
-                // `active_lines().is_empty()` inert branch). The pending entry is cleared either way.
+                // `active_lines().is_empty()` inert branch). Neither does one that finds a modal open:
+                // the user opened it after `L`, and replacing it would lose what they typed into it.
+                // The pending entry is cleared either way.
                 if let Some(pseq) = self.pending_line_select
                     && pseq == seq
                 {
-                    if !self.active_lines().is_empty() {
+                    if matches!(self.modal, Modal::None) && !self.active_lines().is_empty() {
                         let last = self.active_lines().len();
                         let top = self
                             .line_at_content_row(self.active_interaction.vertical_scroll as usize)
@@ -4460,7 +4463,10 @@ impl Controller {
             if completion.seq == self.project_search_seq
                 && let Some(state) = self.modal.project_search_mut()
             {
-                state.apply(completion.output, completion.done);
+                match completion.output {
+                    Some(output) => state.apply(output, completion.done),
+                    None => state.fail(),
+                }
                 confirm_project_search |= state.take_pending_confirm() == Some(true);
                 applied = true;
             }
@@ -4475,13 +4481,15 @@ impl Controller {
         if let Some(rx) = &self.status_rx {
             match rx.try_recv() {
                 Ok((status, changed)) => {
+                    let before = self.selected_row();
                     self.apply_git_state(&status, changed);
                     self.status_rx = None;
                     // The synchronous `re_root` dispatched the first render against the *empty*
                     // changed-set, so a changed file rendered in content/markdown mode, not Diff.
-                    // Now that the real changed-set has landed, re-dispatch so the current
-                    // selection re-renders in the correct view mode (changed → Diff, AC-9).
-                    self.dispatch_render();
+                    // Now that the real changed-set has landed, the current selection re-renders
+                    // in the correct view mode (changed → Diff, AC-9). A file it says nothing
+                    // about keeps its document, scroll and search.
+                    self.follow_git_state(GitRefresh::Late, before);
                     applied = true;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => self.status_rx = None,

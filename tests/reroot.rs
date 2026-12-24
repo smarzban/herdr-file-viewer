@@ -6,6 +6,7 @@
 mod common;
 
 use common::TempDir;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use herdr_file_viewer::controller::{
     Clipboard, Components, ContentProvider, Controller, EditorHandoff, EditorOutcome, GitService,
     RenderResult, RootProviders,
@@ -13,6 +14,7 @@ use herdr_file_viewer::controller::{
 use herdr_file_viewer::git::{Baseline, Status};
 use herdr_file_viewer::infile::SearchState;
 use herdr_file_viewer::intent::Intent;
+use herdr_file_viewer::open_target::OpenTarget;
 use herdr_file_viewer::presenter::Focus;
 use herdr_file_viewer::root::Resolved;
 use herdr_file_viewer::search::Match;
@@ -1679,4 +1681,340 @@ fn re_root_status_landing_shows_an_untracked_file_the_tree_was_listed_without() 
         has_new(&ctrl),
         "the status that names the file brings its row"
     );
+}
+
+/// Fifty numbered lines, each render gated: `started` reports it began, `release` lets it finish.
+struct GatedNumbered {
+    started: mpsc::Sender<ViewMode>,
+    release: Arc<Mutex<mpsc::Receiver<()>>>,
+}
+impl ContentProvider for GatedNumbered {
+    fn render(&self, _path: &Path, mode: ViewMode, _raw_diff: Option<&str>) -> RenderResult {
+        self.started.send(mode).expect("test observes the render");
+        self.release
+            .lock()
+            .unwrap()
+            .recv()
+            .expect("test releases it");
+        let body = (0..50).map(|i| format!("{mode:?} L{i}"));
+        RenderResult {
+            content: Text::raw(body.collect::<Vec<_>>().join("\n")),
+            notices: Vec::new(),
+            source: None,
+        }
+    }
+}
+
+/// Reports `status` once `gate` opens. Only the first call waits, so a synchronous refresh that
+/// runs while the background one is held does not deadlock the test.
+struct FirstStatusGated {
+    entered: mpsc::Sender<()>,
+    gate: Mutex<Option<mpsc::Receiver<()>>>,
+    status: BTreeMap<PathBuf, Status>,
+}
+impl GitService for FirstStatusGated {
+    fn status(&self) -> BTreeMap<PathBuf, Status> {
+        let gate = self.gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            let _ = self.entered.send(());
+            let _ = gate.recv();
+        }
+        self.status.clone()
+    }
+    fn changed_set(&self, _baseline: Baseline) -> BTreeMap<PathBuf, Status> {
+        self.status.clone()
+    }
+    fn diff(&self, _rel: &Path, _baseline: Baseline, _full: bool) -> String {
+        "diff".into()
+    }
+    fn diff_directory(&self, _rel_dir: &Path, _baseline: Baseline) -> String {
+        "diff".into()
+    }
+}
+
+/// A session switched to a second root whose git status is still pending, with the first render of
+/// `file` already on screen. The test decides when each later render and the status land.
+struct LateStatus {
+    ctrl: Controller,
+    started: mpsc::Receiver<ViewMode>,
+    release: mpsc::Sender<()>,
+    status: mpsc::Sender<()>,
+    roots: (TempDir, TempDir),
+}
+
+impl LateStatus {
+    fn new(file: &str, status: BTreeMap<PathBuf, Status>) -> Self {
+        let (a, b) = (TempDir::new(), TempDir::new());
+        common::init_repo_with_commit(a.path());
+        common::init_repo_with_commit(b.path());
+        std::fs::write(b.path().join(file), "x\n").unwrap();
+        let (started_tx, started) = mpsc::channel();
+        let (release, release_rx) = mpsc::channel();
+        let (entered_tx, entered) = mpsc::channel();
+        let (status_tx, status_rx) = mpsc::channel();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let gate = Mutex::new(Some(status_rx));
+        let a_root = common::canon(a.path());
+        let components = Components {
+            providers: Box::new(move |resolved: &Resolved| {
+                if common::canon(&resolved.root) == a_root {
+                    return RootProviders {
+                        git: Arc::new(FakeGit),
+                        content: Box::new(FakeContent),
+                    };
+                }
+                RootProviders {
+                    git: Arc::new(FirstStatusGated {
+                        entered: entered_tx.clone(),
+                        gate: Mutex::new(gate.lock().unwrap().take()),
+                        status: status.clone(),
+                    }),
+                    content: Box::new(GatedNumbered {
+                        started: started_tx.clone(),
+                        release: Arc::clone(&release_rx),
+                    }),
+                }
+            }),
+            editor: Box::new(FakeEditor),
+            clipboard: Box::new(FakeClipboard),
+            renderers: None,
+        };
+        let mut ctrl = Controller::new(
+            common::resolved(a.path().to_path_buf(), true),
+            Baseline::Head,
+            components,
+        );
+        ctrl.set_content_viewport(80, 10);
+        ctrl.re_root(b.path());
+        entered.recv().expect("the background status is held open");
+        let mut late = LateStatus {
+            ctrl,
+            started,
+            release,
+            status: status_tx,
+            roots: (a, b),
+        };
+        // The new root's first row may not be the file under test.
+        while !late.selected(file) {
+            late.finish_render();
+            late.ctrl.handle(Intent::NavDown);
+        }
+        late.finish_render();
+        late
+    }
+
+    fn selected(&self, file: &str) -> bool {
+        let row = self.ctrl.tree().selected();
+        row.is_some_and(|n| n.path.ends_with(file))
+    }
+
+    /// Let the render that is running (or about to) finish, and apply it.
+    fn finish_render(&mut self) {
+        self.next_render();
+        self.release.send(()).unwrap();
+        poll_until(&mut self.ctrl, Duration::from_secs(10), |c| {
+            flatten(c.content()).contains(" L0")
+        });
+    }
+
+    /// The view the next render to start was asked for.
+    fn next_render(&self) -> ViewMode {
+        self.started
+            .recv_timeout(Duration::from_secs(10))
+            .expect("a render starts")
+    }
+
+    fn land_status(&mut self) {
+        self.status.send(()).unwrap();
+        poll_until(&mut self.ctrl, Duration::from_secs(10), |c| {
+            !c.status_refresh_pending()
+        });
+    }
+}
+
+fn modified(file: &str) -> BTreeMap<PathBuf, Status> {
+    BTreeMap::from([(PathBuf::from(file), Status::Modified)])
+}
+
+fn prompt(ctrl: &mut Controller, open: Intent, text: &str) {
+    ctrl.handle(open);
+    for c in text.chars() {
+        ctrl.handle_prompt_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+    ctrl.handle_prompt_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+}
+
+/// The status of a new root lands well after its files are browsable. When it says nothing about
+/// the open file, the reader's place in that file must not move.
+#[test]
+fn late_worktree_status_keeps_scroll_and_search_in_a_file_it_does_not_change() {
+    let mut late = LateStatus::new("b.rs", modified("other.rs"));
+    prompt(&mut late.ctrl, Intent::OpenSearch, "L30");
+    let (scroll, seq) = (late.ctrl.content_scroll(), late.ctrl.render_seq());
+    assert!(scroll > 0, "precondition: the search scrolled to its match");
+
+    late.land_status();
+
+    assert_eq!(late.ctrl.render_seq(), seq, "nothing to re-render");
+    assert_eq!(late.ctrl.content_scroll(), scroll);
+    assert!(
+        late.ctrl.search().is_some(),
+        "the committed search survives"
+    );
+}
+
+/// A line selection indexes the document on screen, so a late status must not swap that document
+/// for a diff while the selection, or the note being written on it, is open. The diff the status
+/// calls for appears once the hold ends.
+#[test]
+fn late_worktree_status_waits_for_an_open_line_selection() {
+    for annotate in [false, true] {
+        let mut late = LateStatus::new("b.rs", modified("b.rs"));
+        late.ctrl.enter_line_select_at_top();
+        assert!(late.ctrl.line_select_active(), "precondition: `L` opened");
+        if annotate {
+            late.ctrl
+                .handle_line_select_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+            assert!(late.ctrl.annotation_editor().is_some());
+        }
+        let seq = late.ctrl.render_seq();
+
+        late.land_status();
+
+        assert_eq!(late.ctrl.render_seq(), seq, "the held document stays");
+        assert!(flatten(late.ctrl.content()).contains("SyntaxContent L0"));
+
+        if annotate {
+            late.ctrl
+                .handle_annotation_editor_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        }
+        late.ctrl.exit_line_select();
+        assert_eq!(
+            late.next_render(),
+            ViewMode::Diff,
+            "the changed file takes its diff once nothing holds the pane"
+        );
+        late.release.send(()).unwrap();
+    }
+}
+
+/// A jump queued with `:` belongs to the render that is in flight for it. A late status must not
+/// supersede that render, or the jump is lost with it.
+#[test]
+fn late_worktree_status_keeps_a_queued_go_to_line() {
+    let mut late = LateStatus::new("b.md", modified("b.md"));
+    prompt(&mut late.ctrl, Intent::OpenGoToLine, "40");
+    late.next_render(); // the source render, held open
+    let seq = late.ctrl.render_seq();
+
+    late.land_status();
+    assert_eq!(late.ctrl.render_seq(), seq, "the queued render survives");
+
+    late.release.send(()).unwrap();
+    poll_until(&mut late.ctrl, Duration::from_secs(10), |c| {
+        flatten(c.content()).contains("SyntaxContent L0")
+    });
+    assert!(late.ctrl.content_scroll() > 0, "the jump landed");
+}
+
+/// The same with a source file that is still loading, for a jump typed with `:` and one that opens
+/// a project-search hit. Both ask for a line of the source, so the status must not swap in the diff
+/// it would otherwise call for.
+#[test]
+fn late_worktree_status_keeps_a_jump_into_a_source_file_that_is_still_loading() {
+    for typed in [true, false] {
+        let mut late = LateStatus::new("b.rs", modified("b.rs"));
+        late.ctrl.handle(Intent::NavDown); // the committed file below it
+        late.next_render();
+        if typed {
+            late.ctrl.handle(Intent::NavUp);
+            prompt(&mut late.ctrl, Intent::OpenGoToLine, "40");
+        } else {
+            late.ctrl.apply_open_target(&OpenTarget {
+                path: "b.rs".into(),
+                line: Some(40),
+                end_line: None,
+            });
+        }
+        late.release.send(()).unwrap();
+        late.next_render(); // b.rs again, held open
+        assert!(late.selected("b.rs"));
+
+        late.land_status();
+        late.release.send(()).unwrap();
+        poll_until(&mut late.ctrl, Duration::from_secs(10), |c| {
+            flatten(c.content()).contains("SyntaxContent L0")
+        });
+        let scroll = late.ctrl.content_scroll();
+        assert!(scroll > 0, "the jump landed, typed: {typed}");
+        // The file did change, so it is read once more, in place.
+        assert_eq!(late.next_render(), ViewMode::SyntaxContent);
+        assert_eq!(late.ctrl.content_scroll(), scroll);
+        late.release.send(()).unwrap();
+    }
+}
+
+/// The check a late status owes a held document must survive a refocus, whether that comes after the
+/// status or takes its place.
+#[test]
+fn a_refocus_does_not_swallow_what_a_late_worktree_status_owes() {
+    for status_first in [true, false] {
+        let mut late = LateStatus::new("b.rs", modified("b.rs"));
+        late.ctrl.enter_line_select_at_top();
+        if status_first {
+            late.land_status();
+        }
+        late.ctrl.handle_focus_gained();
+        assert!(!late.ctrl.status_refresh_pending());
+        late.ctrl.exit_line_select();
+        assert_eq!(late.next_render(), ViewMode::Diff, "{status_first}");
+        late.release.send(()).unwrap();
+    }
+}
+
+/// A late status can move the selection: `c` lists nothing until it lands, and a file deleted
+/// meanwhile leaves the tree. The pane must follow, at once or when nothing holds it.
+#[test]
+fn late_worktree_status_that_moves_the_selection_renders_the_new_file() {
+    let mut late = LateStatus::new("b.rs", modified("z.rs"));
+    std::fs::write(late.roots.1.path().join("z.rs"), "x\n").unwrap();
+    late.ctrl.handle(Intent::ToggleChangedOnly);
+    assert!(
+        late.ctrl.tree().selected().is_none(),
+        "nothing is known yet"
+    );
+    late.land_status();
+    assert!(late.selected("z.rs"));
+    assert_eq!(late.next_render(), ViewMode::Diff);
+    late.release.send(()).unwrap();
+
+    let mut late = LateStatus::new("b.rs", BTreeMap::new());
+    late.ctrl.enter_line_select_at_top();
+    std::fs::remove_file(late.roots.1.path().join("b.rs")).unwrap();
+    let seq = late.ctrl.render_seq();
+    late.land_status();
+    assert!(!late.selected("b.rs"), "the deleted file left the tree");
+    assert_eq!(late.ctrl.render_seq(), seq, "the held document stays");
+    late.ctrl.exit_line_select();
+    late.next_render();
+    late.release.send(()).unwrap();
+}
+
+/// `b` recomputes only the changed-set. Pressed while the new root's first status is pending, it
+/// must not throw that status away: `d` would then list nothing until the next refresh.
+#[test]
+fn toggling_the_baseline_during_a_worktree_switch_keeps_the_new_roots_status() {
+    let mut late = LateStatus::new("b.rs", modified("b.rs"));
+    late.ctrl.handle(Intent::ToggleBaseline);
+    late.ctrl.handle(Intent::ToggleStatusMode);
+    assert!(
+        late.ctrl
+            .tree()
+            .visible_nodes()
+            .iter()
+            .any(|n| n.path.ends_with("b.rs")),
+        "`d` lists the file git reports as modified"
+    );
+    // Whatever is still queued must be able to finish.
+    drop(late.release);
 }
