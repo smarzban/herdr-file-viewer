@@ -2671,7 +2671,7 @@ impl Controller {
 
     /// The rows the active content is drawn on: one per source line, or as many as ratatui wraps
     /// each to. The scroll clamp, a jump to a line, the line-select marker and the mouse all map
-    /// through this one layout, so they always agree (AC-3/AC-4).
+    /// through this one layout, and the Presenter draws from it, so they always agree (AC-3/AC-4).
     fn active_rows(&self) -> RowMap {
         self.active_rows_for(self.active_wrap())
     }

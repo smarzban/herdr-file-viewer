@@ -11,6 +11,7 @@ All notable changes to this project are documented here. The format is based on
 - `double_click_file` configures what double-clicking a file in the tree does: `"activate"` (default zoom, same as `Enter`), `"open_with_app"` (same as `O`), or `"open_in_editor"` (same as `e`); folders always keep expand/collapse. Thanks @erkobg for the request (#232) → [configuration](docs/configuration.md) · [keys](docs/keys.md#mouse)
 
 ### Changed
+- Scrolling a file no longer slows down with the number of its lines, wrapped or not. → [usage](docs/usage.md#viewing-a-file)
 - The `f` finder now ranks matches with fzf-style scoring: consecutive letters and word starts rank higher (e.g. `set` puts `settings.rs` above `sweet.rs`), file-name matches still outrank directory-only matches, shorter paths break ties, and case folding covers non-ASCII letters. Thanks @shakhin85 (#233) → [usage](docs/usage.md#finding-a-file-fast)
 - The viewer opens, refreshes and shows diffs faster: it starts fewer git processes and no longer pauses after each one. → [usage](docs/usage.md#git-awareness)
 - In the `d` view, moving off a folder with many new files shows the next file at once instead of waiting for the whole folder diff. → [usage](docs/usage.md#git-awareness)
@@ -34,6 +35,7 @@ All notable changes to this project are documented here. The format is based on
 - The `?` Keybindings list and the remappable-actions table now describe `L` as tree-scroll or line-select, and `Tab` as cycling tree, active preview, and pinned preview. → [keys](docs/keys.md) · [configuration](docs/configuration.md#keybindings)
 - With wrapping on, `:`, `/`, the scroll end and mouse selection now land on the right row in files with Chinese, Japanese or Korean text, emoji or combined characters, and on indented lines in `L`. → [usage](docs/usage.md#navigating-within-a-file)
 - An emoji made of several characters, such as one with a skin tone, is marked and copied as one: a search match or a selection no longer cuts it in two, and the mouse picks the character under the pointer after it. → [usage](docs/usage.md#using-the-mouse)
+- The scrollbar of a wrapped file has the right size as soon as it appears, instead of after the next key press. → [usage](docs/usage.md#viewing-a-file)
 - Reading a repository's filter configuration no longer waits forever when an included file does not return. The read gives up after a short budget and git features are unavailable in that repository, rather than running git with an unknown filter set.
 - A herdr that stops answering no longer freezes the viewer: `W` and `Z` wait at most 5 seconds for each answer they need from it. → [usage](docs/usage.md#switching-worktree)
 - A repository `core.worktree` that points at another directory no longer becomes the viewed tree. The viewer stays on the directory that was opened. → [usage](docs/usage.md#the-tree)

@@ -259,8 +259,8 @@ pub(crate) fn line_wrapped_rows(line: &Line, width: usize) -> usize {
 
 /// Where every source line starts once its preview is wrapped at one width.
 ///
-/// The scroll limits, the scrollbar, jumps to a line and mouse mapping all read this one value, so
-/// they cannot disagree about where a row is.
+/// Drawing, the scroll limits, jumps to a line and mouse mapping all read this one value, so they
+/// cannot disagree about where a row is.
 #[derive(Debug, PartialEq, Eq)]
 pub struct WrapIndex {
     width: usize,

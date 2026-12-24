@@ -20,6 +20,8 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{
     Block, Clear, Padding, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap,
 };
+use std::ops::Range;
+use std::sync::Arc;
 
 /// Which column currently has keyboard focus.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,7 +48,7 @@ pub struct FlashLine {
 pub struct PreviewProjection {
     /// Shared handle to the applied document's styled lines — a per-frame pointer bump, never a
     /// deep copy of the content.
-    pub content: std::sync::Arc<Text<'static>>,
+    pub content: Arc<Text<'static>>,
     /// The widest content line, when the caller has already measured it. `None` measures `content`
     /// on every draw.
     pub max_width: Option<usize>,
@@ -61,7 +63,7 @@ pub struct PreviewProjection {
     /// The wrapped rows of `content`, when the caller has already laid them out. Used only when it
     /// is for the width being drawn; otherwise (the first frame after a resize) they are laid out
     /// again for that frame.
-    pub wrap_index: Option<std::sync::Arc<WrapIndex>>,
+    pub wrap_index: Option<Arc<WrapIndex>>,
     pub pad_left: bool,
     pub search: Option<ContentSearch>,
     pub line_select: Option<LineSelectView>,
@@ -74,7 +76,7 @@ impl PreviewProjection {
     pub fn new(title: impl Into<String>, content: Text<'static>) -> Self {
         let rows = content.lines.len().min(u16::MAX as usize) as u16;
         Self {
-            content: std::sync::Arc::new(content),
+            content: Arc::new(content),
             max_width: None,
             notices: Vec::new(),
             flash: None,
@@ -108,8 +110,8 @@ impl PreviewProjection {
             .as_ref()
             .and_then(LineSelectView::marked_lines);
         let index = match &self.wrap_index {
-            Some(index) if index.fits(width, marked) => std::sync::Arc::clone(index),
-            _ => std::sync::Arc::new(WrapIndex::new(&self.content.lines, width, marked)),
+            Some(index) if index.fits(width, marked) => Arc::clone(index),
+            _ => Arc::new(WrapIndex::new(&self.content.lines, width, marked)),
         };
         RowMap::Wrapped(index)
     }
@@ -754,14 +756,19 @@ fn range_covers(ranges: &[LineRange], range_index: &mut usize, source_line: usiz
 }
 
 /// Patch the persistent annotation background onto covered source-line spans without changing
-/// text, geometry, alignment, or delegated foreground styling.
-fn apply_annotation_lines(lines: &[Line<'static>], ranges: &[LineRange]) -> Vec<Line<'static>> {
+/// text, geometry, alignment, or delegated foreground styling. `first` is the 0-based source line
+/// `lines` starts at, as for every overlay here.
+fn apply_annotation_lines(
+    lines: &[Line<'static>],
+    first: usize,
+    ranges: &[LineRange],
+) -> Vec<Line<'static>> {
     let mut range_index = 0;
     lines
         .iter()
         .enumerate()
         .map(|(index, line)| {
-            if !range_covers(ranges, &mut range_index, index + 1) {
+            if !range_covers(ranges, &mut range_index, first + index + 1) {
                 return line.clone();
             }
             Line {
@@ -782,15 +789,19 @@ fn apply_annotation_lines(lines: &[Line<'static>], ranges: &[LineRange]) -> Vec<
 
 /// Overlay the line-select marker + selection styling onto the content lines (read-only, AC-1/AC-7).
 ///
-/// Mirrors [`crate::highlight::apply`]: for each source line (its 1-based index is `i + 1`), prepend
-/// a one-column gutter glyph and patch a per-LINE highlight style onto the row so the marker and the
+/// Mirrors [`crate::highlight::apply`]: for each line of `lines` (which starts at source line
+/// `first`, 0-based), prepend a one-column gutter glyph and patch a per-LINE highlight style onto the row so the marker and the
 /// selection extent read both with color (the [`crate::highlight`] theme styles) and with color
 /// stripped (the caret/bar glyph). The marker line gets the caret + the stronger
 /// [`crate::highlight::CURRENT_HIGHLIGHT`]; the other selection rows get the bar +
 /// [`crate::highlight::HIGHLIGHT`]; every other row gets a blank gutter and no style so the columns
 /// stay aligned. The content text itself is never mutated — spans are cloned, only their style is
 /// patched, and lines scrolled off-screen are clipped by the `Paragraph` offset (clamp-to-visible).
-fn apply_line_select(lines: &[Line<'static>], ls: &LineSelectView) -> Vec<Line<'static>> {
+fn apply_line_select(
+    lines: &[Line<'static>],
+    first: usize,
+    ls: &LineSelectView,
+) -> Vec<Line<'static>> {
     // Passive range flash: highlight only, no ▶/│ gutter and no content column shift — keys stay
     // normal; this is display-only (launch open-target ranges).
     if ls.passive {
@@ -798,7 +809,7 @@ fn apply_line_select(lines: &[Line<'static>], ls: &LineSelectView) -> Vec<Line<'
             .iter()
             .enumerate()
             .map(|(i, line)| {
-                let src = i + 1;
+                let src = first + i + 1;
                 if src < ls.start || src > ls.end {
                     return line.clone();
                 }
@@ -823,7 +834,7 @@ fn apply_line_select(lines: &[Line<'static>], ls: &LineSelectView) -> Vec<Line<'
         .iter()
         .enumerate()
         .map(|(i, line)| {
-            let src = i + 1; // 1-based source line
+            let src = first + i + 1; // 1-based source line
             let is_marker = src == ls.marker;
             let in_range = src >= ls.start && src <= ls.end;
             let (glyph, style) = if is_marker {
@@ -886,13 +897,17 @@ fn apply_line_select(lines: &[Line<'static>], ls: &LineSelectView) -> Vec<Line<'
 /// character branch: it re-styles the selected chars with [`crate::highlight::HIGHLIGHT`] but
 /// prepends NO ▶/│ glyph and no whole-row style, so the content does not shift. Boundary rows are
 /// partial (`start_col`..`end_col`, clamped past the gutter); interior rows run to end-of-line.
-/// Preserves the line count so `content_rows` stays valid.
-fn apply_char_selection(lines: &[Line<'static>], cs: &CharSelView) -> Vec<Line<'static>> {
+/// Preserves the line count so the row layout stays valid.
+fn apply_char_selection(
+    lines: &[Line<'static>],
+    first: usize,
+    cs: &CharSelView,
+) -> Vec<Line<'static>> {
     lines
         .iter()
         .enumerate()
         .map(|(i, line)| {
-            let src = i + 1; // 1-based source line
+            let src = first + i + 1; // 1-based source line
             if src < cs.start_line || src > cs.end_line {
                 return line.clone();
             }
@@ -981,53 +996,67 @@ fn blank_annotation_style(source_line: usize, preview: &PreviewProjection) -> St
     ANNOTATION_STYLE
 }
 
+/// Overlay the search matches that fall on `lines`, which start at 0-based source line `first`.
+/// Matches are in document order, so the ones on screen are one run of them.
+fn apply_search(
+    lines: &[Line<'static>],
+    first: usize,
+    search: &ContentSearch,
+) -> Vec<Line<'static>> {
+    let from = search.matches.partition_point(|m| m.line < first);
+    let to = search
+        .matches
+        .partition_point(|m| m.line < first + lines.len());
+    let visible: Vec<_> = search.matches[from..to]
+        .iter()
+        .map(|m| crate::search::Match {
+            line: m.line - first,
+            ..*m
+        })
+        .collect();
+    // A current match above the window has no place in it: no match has the index `usize::MAX`.
+    let current = search.current.checked_sub(from).unwrap_or(usize::MAX);
+    crate::highlight::apply(lines, &visible, current)
+}
+
+/// The source lines that show between `scroll` and `scroll + height`, and how many wrapped rows of
+/// the first one are scrolled off above it.
+fn visible_lines(rows: &RowMap, lines: usize, scroll: u16, height: u16) -> (Range<usize>, u16) {
+    let (first, skipped) = rows.locate(scroll as usize);
+    let (last, _) = rows.locate(scroll as usize + usize::from(height).max(1) - 1);
+    let first = first.min(lines);
+    let end = (last + 1).clamp(first, lines);
+    // `skipped` is at most `scroll`, so it fits.
+    (first..end, skipped as u16)
+}
+
 /// Patch one bounded visible cell for each annotated source line whose rendered width is zero.
 /// Paragraph deliberately leaves those rows textually empty; this post-render pass supplies the
 /// persistent background without padding content or changing wrap/search/mouse geometry.
 fn draw_blank_annotation_cells(
     frame: &mut Frame,
     text: Rect,
-    state: &ViewState,
     preview: &PreviewProjection,
+    ranges: &[LineRange],
+    rows: &RowMap,
+    visible: Range<usize>,
 ) {
-    if text.width == 0 || text.height == 0 {
-        return;
-    }
-    // With no mapped ranges nothing can paint: `range_covers` is false for every line, so the walk
-    // below is pure waste, and it runs every draw.
-    // The common cases hit this: file-level-only annotations, and any transformed view (rendered
-    // markdown / diff), which carries no source map. (Copilot, PR #101.)
-    if state.annotation_indicators.displayed_line_ranges.is_empty() {
-        return;
-    }
-
-    let scroll = preview.scroll as usize;
-    let visible_end = scroll.saturating_add(text.height as usize);
-    let rows = preview.rows_at(text.width);
     let mut range_index = 0usize;
-
-    for (index, line) in preview.content.lines.iter().enumerate() {
-        let source_line = index + 1;
-        let annotated = range_covers(
-            &state.annotation_indicators.displayed_line_ranges,
-            &mut range_index,
-            source_line,
-        );
-        let line_start = rows.row_of(index);
-        if line_start >= visible_end {
-            break;
-        }
-        if !annotated || line.width() != 0 || line_start < scroll {
+    for index in visible {
+        if !range_covers(ranges, &mut range_index, index + 1)
+            || preview.content.lines[index].width() != 0
+        {
             continue;
         }
-
-        let y_offset = line_start - scroll;
+        let Some(y_offset) = rows.row_of(index).checked_sub(preview.scroll as usize) else {
+            continue;
+        };
         if y_offset >= text.height as usize {
             continue;
         }
         let position = Position::new(text.x, text.y + y_offset as u16);
         if let Some(cell) = frame.buffer_mut().cell_mut(position) {
-            cell.set_style(blank_annotation_style(source_line, preview));
+            cell.set_style(blank_annotation_style(index + 1, preview));
         }
     }
 }
@@ -1237,54 +1266,26 @@ fn draw_content(
     // (`content_rows`) — wrapped rows under wrap, raw lines otherwise — so the bar is correct even
     // for a few long lines that wrap past the viewport. The horizontal bar uses the widest raw line
     // and is suppressed under wrap, where there is nothing to scroll sideways.
-    let total_rows = preview.rows as usize;
     let max_width = preview.max_line_width();
-    let (text, vbar, hbar) = content_bars(content_area, total_rows, max_width, preview.wrap);
+    let (text, vbar, hbar) =
+        content_bars(content_area, preview.rows.into(), max_width, preview.wrap);
+    // `preview.rows` was counted at the last frame's width. The text and the thumb go by this one's.
+    let rows = preview.rows_at(text.width);
 
-    // Persistent annotation styling is the base. The existing mutually-exclusive active overlay
-    // then patches over it: line-select first, ambient selection second, committed search third.
-    // Cyan active highlights replace DarkGray; modifier-only current markers retain DarkGray.
-    // With no mapped ranges `apply_annotation_lines` is an identity deep-clone of the whole file,
-    // and `draw_content` runs every frame. Build it only when something can actually be styled;
-    // otherwise borrow the original, which is what the overlays did before annotations existed. Skip
-    // it and an active overlay (line-select / selection / search) deep-clones the content a SECOND
-    // time per keystroke, on a file up to `preview_max_lines` long, for users with no annotations at
-    // all. Same waste guarded in `draw_blank_annotation_cells` below.
-    let ranges: &[LineRange] = if active {
-        &state.annotation_indicators.displayed_line_ranges
-    } else {
-        &[]
-    };
-    let annotated =
-        (!ranges.is_empty()).then(|| apply_annotation_lines(&preview.content.lines, ranges));
-    let base: &[Line<'static>] = annotated.as_deref().unwrap_or(&preview.content.lines);
-    let content_text = if active && let Some(ls) = &preview.line_select {
-        ratatui::text::Text::from(apply_line_select(base, ls))
-    } else if active && let Some(cs) = &preview.selection {
-        ratatui::text::Text::from(apply_char_selection(base, cs))
-    } else if let Some(cs) = &preview.search {
-        ratatui::text::Text::from(crate::highlight::apply(base, &cs.matches, cs.current))
-    } else if let Some(annotated) = annotated {
-        ratatui::text::Text::from(annotated)
-    } else {
-        // No ranges and no overlay: exactly main's pre-annotation path. `Paragraph` needs an
-        // owned `Text`, so this one draw-side copy remains; the projection handle stays shared.
-        (*preview.content).clone()
-    };
-    let mut content = Paragraph::new(content_text).scroll((preview.scroll, preview.hscroll));
-    if preview.wrap {
-        content = content.wrap(Wrap { trim: false });
-    }
-    frame.render_widget(content, text);
-    if active {
-        draw_blank_annotation_cells(frame, text, state, preview);
+    if !text.is_empty() {
+        let ranges: &[LineRange] = if active {
+            &state.annotation_indicators.displayed_line_ranges
+        } else {
+            &[]
+        };
+        draw_content_text(frame, text, preview, &rows, active, ranges);
     }
 
     if let Some(track) = vbar {
         draw_vscrollbar(
             frame,
             track,
-            total_rows,
+            rows.total().min(u16::MAX.into()),
             preview.scroll as usize,
             text.height as usize,
         );
@@ -1299,6 +1300,67 @@ fn draw_content(
         );
     }
     (text.width, text.height)
+}
+
+/// Draw the preview's text into `text`, building only the source lines that show there.
+fn draw_content_text(
+    frame: &mut Frame,
+    text: Rect,
+    preview: &PreviewProjection,
+    rows: &RowMap,
+    active: bool,
+    ranges: &[LineRange],
+) {
+    let (visible, skipped) = visible_lines(
+        rows,
+        preview.content.lines.len(),
+        preview.scroll,
+        text.height,
+    );
+    let first = visible.start;
+    let lines = &preview.content.lines[visible.clone()];
+
+    // Persistent annotation styling is the base. The existing mutually-exclusive active overlay
+    // then patches over it: line-select first, ambient selection second, committed search third.
+    // Cyan active highlights replace DarkGray; modifier-only current markers retain DarkGray.
+    let annotated = (!ranges.is_empty()).then(|| apply_annotation_lines(lines, first, ranges));
+    let base = annotated.as_deref().unwrap_or(lines);
+    let content_text = if active && let Some(ls) = &preview.line_select {
+        Text::from(apply_line_select(base, first, ls))
+    } else if active && let Some(cs) = &preview.selection {
+        Text::from(apply_char_selection(base, first, cs))
+    } else if let Some(search) = &preview.search {
+        Text::from(apply_search(base, first, search))
+    } else if let Some(annotated) = annotated {
+        Text::from(annotated)
+    } else {
+        Text {
+            lines: lines.iter().map(borrow_line).collect(),
+            style: preview.content.style,
+            alignment: preview.content.alignment,
+        }
+    };
+    let mut content = Paragraph::new(content_text).scroll((skipped, preview.hscroll));
+    if preview.wrap {
+        content = content.wrap(Wrap { trim: false });
+    }
+    frame.render_widget(content, text);
+    if !ranges.is_empty() {
+        draw_blank_annotation_cells(frame, text, preview, ranges, rows, visible);
+    }
+}
+
+/// The same line without copying its text, which for a minified file can be the whole file.
+fn borrow_line<'a>(line: &'a Line<'static>) -> Line<'a> {
+    Line {
+        spans: line
+            .spans
+            .iter()
+            .map(|span| Span::styled(span.content.as_ref(), span.style))
+            .collect(),
+        style: line.style,
+        alignment: line.alignment,
+    }
 }
 
 /// The frozen pin's origin identity, kept on its own title so a worktree switch cannot make the
@@ -2891,6 +2953,7 @@ fn draw_help_overlay(frame: &mut Frame, area: Rect, help: &HelpView) {
 mod tests {
     use super::*;
     use crate::text_layout::{clustered_lines, line_wrapped_rows};
+    use ratatui::layout::Alignment;
 
     /// Flatten a line's spans to plain text (drops styling) so a test can read the result of
     /// `patch_char_range` back as a string.
@@ -3222,6 +3285,239 @@ mod tests {
         assert_eq!(preview.max_line_width(), 80);
     }
 
+    struct Rng(u64);
+
+    impl Rng {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % n as u64) as usize
+        }
+
+        fn chance(&mut self) -> bool {
+            self.below(2) == 0
+        }
+
+        fn line(&mut self, units: &[&str]) -> Line<'static> {
+            let colors = [Color::Reset, Color::Red, Color::Blue];
+            let spans = (0..self.below(5)).map(|_| {
+                let text: String = (0..self.below(9))
+                    .map(|_| units[self.below(units.len())])
+                    .collect();
+                Span::styled(text, Style::new().fg(colors[self.below(3)]))
+            });
+            let mut line = Line::from(spans.collect::<Vec<_>>());
+            if self.chance() {
+                line = line.style(Style::new().add_modifier(Modifier::ITALIC));
+            }
+            line.alignment = self.alignment();
+            line
+        }
+
+        /// Mostly none, as in a real preview.
+        fn alignment(&mut self) -> Option<Alignment> {
+            [
+                None,
+                None,
+                None,
+                Some(Alignment::Center),
+                Some(Alignment::Right),
+            ][self.below(5)]
+        }
+    }
+
+    /// Draw a preview the direct way: overlay every line of the file, then let ratatui skip to the
+    /// scroll offset. What [`draw_content_text`] must be indistinguishable from.
+    fn draw_every_line(
+        frame: &mut Frame,
+        text: Rect,
+        preview: &PreviewProjection,
+        ranges: &[LineRange],
+    ) {
+        let annotated = apply_annotation_lines(&preview.content.lines, 0, ranges);
+        let content = if let Some(ls) = &preview.line_select {
+            Text::from(apply_line_select(&annotated, 0, ls))
+        } else if let Some(cs) = &preview.selection {
+            Text::from(apply_char_selection(&annotated, 0, cs))
+        } else if let Some(cs) = &preview.search {
+            Text::from(crate::highlight::apply(&annotated, &cs.matches, cs.current))
+        } else if !ranges.is_empty() {
+            Text::from(annotated)
+        } else {
+            (*preview.content).clone()
+        };
+        let mut content = Paragraph::new(content).scroll((preview.scroll, preview.hscroll));
+        if preview.wrap {
+            content = content.wrap(Wrap { trim: false });
+        }
+        frame.render_widget(content, text);
+        let every_line = 0..preview.content.lines.len();
+        let rows = preview.rows_at(text.width);
+        draw_blank_annotation_cells(frame, text, preview, ranges, &rows, every_line);
+    }
+
+    /// What a frame costs must not depend on how long the file is: it builds no more lines than the
+    /// pane has rows, wherever it is scrolled to, and all of those that show.
+    #[test]
+    fn a_frame_builds_only_the_lines_that_show() {
+        let lines = vec![Line::raw("one two three four"); 1_000];
+        for (rows, rows_per_line) in [
+            (RowMap::PerLine(lines.len()), 1),
+            (
+                RowMap::Wrapped(Arc::new(WrapIndex::new(&lines, 8, None))),
+                3,
+            ),
+        ] {
+            assert_eq!(rows.total(), lines.len() * rows_per_line);
+            for height in 1..8 {
+                for scroll in [0, 1, 2, 500, rows.total() - 3, rows.total(), 60_000] {
+                    let (visible, skipped) =
+                        visible_lines(&rows, lines.len(), scroll as u16, height);
+                    let context = format!("{height} rows from {scroll}: {visible:?}");
+                    assert!(visible.len() <= height as usize, "{context}");
+                    let shown = scroll..(scroll + height as usize).min(rows.total());
+                    if !shown.is_empty() {
+                        assert_eq!(visible.start, shown.start / rows_per_line, "{context}");
+                        assert_eq!(
+                            visible.end,
+                            (shown.end - 1) / rows_per_line + 1,
+                            "{context}"
+                        );
+                        assert_eq!(skipped as usize, scroll % rows_per_line, "{context}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Building only the lines on screen must draw the same cells, symbols and styles alike, as
+    /// building all of them: for every overlay, wrapped or not, at any scroll offset (past the end
+    /// included), pane size, gutter and mix of wide, clustered and breakable text.
+    #[test]
+    fn drawing_only_the_visible_lines_draws_the_same_cells_as_drawing_every_line() {
+        let units = [
+            "word",
+            "a",
+            " ",
+            "    ",
+            "12 ",
+            "汉字",
+            "é",
+            "-",
+            "e\u{301}",
+            "👩\u{200d}💻",
+            "👍🏽",
+            "❤\u{fe0f}",
+            "\u{200b}",
+            "\u{a0}",
+            "🇩🇪",
+        ];
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        let mut scrolled_into_a_line = 0;
+        for case in 0..6_000 {
+            let overlay = rng.below(6);
+            let lines: Vec<Line> = (0..rng.below(14)).map(|_| rng.line(&units)).collect();
+            let (count, width, height) = (
+                lines.len(),
+                2 + rng.below(18) as u16,
+                1 + rng.below(7) as u16,
+            );
+            let plain_lines: Vec<String> = lines.iter().map(|line| plain(&line.spans)).collect();
+            let mut content = Text::from(lines);
+            if rng.chance() {
+                content = content.style(Style::new().bg(Color::Green));
+                content.alignment = rng.alignment();
+            }
+            let mut preview = PreviewProjection::new("file", content);
+            preview.wrap = rng.chance();
+            preview.scroll = rng.below(24) as u16;
+            preview.hscroll = if preview.wrap {
+                0
+            } else {
+                rng.below(12) as u16
+            };
+            let line = |rng: &mut Rng| 1 + rng.below(count.max(1) + 1);
+            let (start, end) = (line(&mut rng), line(&mut rng));
+            let (start, end) = (start.min(end), start.max(end));
+            let char_sel = CharSelView {
+                start_line: start,
+                start_col: rng.below(6),
+                end_line: end,
+                end_col: 6 + rng.below(20),
+                gutter: rng.below(3),
+            };
+            match overlay {
+                1 => {
+                    // The last four match a part of a cluster.
+                    let query = ["word", "a", "汉", "-", "💻", "👍", "❤", "🇪"][rng.below(8)];
+                    let matches = crate::search::find_matches(query, &plain_lines);
+                    let current = rng.below(matches.len() + 1);
+                    preview.search = Some(ContentSearch { matches, current });
+                }
+                2 => preview.selection = Some(char_sel),
+                3..=5 => {
+                    preview.line_select = Some(LineSelectView {
+                        marker: if rng.chance() { start } else { end },
+                        start,
+                        end,
+                        char_sel: (overlay == 3).then_some(char_sel),
+                        passive: overlay == 5,
+                    });
+                }
+                _ => {}
+            }
+            let ranges: Vec<LineRange> = if rng.chance() {
+                vec![LineRange::new(start, end).unwrap()]
+            } else {
+                Vec::new()
+            };
+            // A layout for another width must be ignored, one for this width used.
+            if preview.wrap && rng.chance() {
+                let marked = preview
+                    .line_select
+                    .as_ref()
+                    .and_then(LineSelectView::marked_lines);
+                let index =
+                    WrapIndex::new(&preview.content.lines, width + rng.below(2) as u16, marked);
+                preview.wrap_index = Some(Arc::new(index));
+            }
+
+            let draw = |every_line: bool| {
+                // One column of room for a row the widget lets overhang the pane.
+                let backend = ratatui::backend::TestBackend::new(width + 1, height);
+                let mut terminal = ratatui::Terminal::new(backend).unwrap();
+                terminal
+                    .draw(|frame| {
+                        let text = Rect::new(0, 0, width, height);
+                        if every_line {
+                            draw_every_line(frame, text, &preview, &ranges);
+                        } else {
+                            let rows = preview.rows_at(width);
+                            draw_content_text(frame, text, &preview, &rows, true, &ranges);
+                        }
+                    })
+                    .unwrap();
+                terminal.backend().buffer().clone()
+            };
+            assert_eq!(
+                draw(false),
+                draw(true),
+                "case {case}: overlay {overlay}, wrap {}, scroll {}, hscroll {}, {width}x{height}, \
+                 lines {start}-{end}, {plain_lines:?}",
+                preview.wrap,
+                preview.scroll,
+                preview.hscroll,
+            );
+            scrolled_into_a_line +=
+                usize::from(preview.rows_at(width).locate(preview.scroll as usize).1 > 0);
+        }
+        assert!(
+            scrolled_into_a_line > 200,
+            "the cases must reach the middle of wrapped lines, got {scrolled_into_a_line}"
+        );
+    }
+
     /// As `highlight::a_match_on_part_of_an_emoji_does_not_change_the_rows_of_its_line`, for a
     /// character selection.
     #[test]
@@ -3277,8 +3573,9 @@ mod tests {
                             passive,
                         };
                         let index = WrapIndex::new(&lines, width, select.marked_lines());
-                        let rows = RowMap::Wrapped(std::sync::Arc::new(index));
-                        for (at, drawn) in apply_line_select(&lines, &select).iter().enumerate() {
+                        let rows = RowMap::Wrapped(Arc::new(index));
+                        for (at, drawn) in apply_line_select(&lines, 0, &select).iter().enumerate()
+                        {
                             assert_eq!(
                                 rows.row_of(at + 1) - rows.row_of(at),
                                 line_wrapped_rows(drawn, width.into()),
@@ -3306,16 +3603,16 @@ mod tests {
             passive: false,
         };
         preview.line_select = Some(select.clone());
-        let kept = std::sync::Arc::new(WrapIndex::new(
+        let kept = Arc::new(WrapIndex::new(
             &preview.content.lines,
             10,
             select.marked_lines(),
         ));
-        preview.wrap_index = Some(std::sync::Arc::clone(&kept));
+        preview.wrap_index = Some(Arc::clone(&kept));
         let index_at = |preview: &PreviewProjection, width| {
             preview.rows_at(width).into_wrap_index().expect("it wraps")
         };
-        assert!(std::sync::Arc::ptr_eq(&index_at(&preview, 10), &kept));
+        assert!(Arc::ptr_eq(&index_at(&preview, 10), &kept));
 
         let lines = preview.content.lines.clone();
         let fresh =
