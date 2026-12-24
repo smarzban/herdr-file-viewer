@@ -1201,6 +1201,38 @@ fn w_flips_the_markdown_wrap_width_between_fit_and_natural() {
     await_contains(&mut ctrl, "w=Some(40):doc.md");
 }
 
+/// The wrap width a render gets depends on the view it renders, whatever the wrap setting says: only
+/// rendered markdown is laid out to it.
+#[test]
+fn only_a_rendered_markdown_job_carries_the_wrap_width() {
+    let dir = TempDir::new();
+    std::fs::write(dir.path().join("a.rs"), "x\n").unwrap();
+    std::fs::write(dir.path().join("doc.md"), "# hi\n").unwrap();
+    let widths = Arc::new(Mutex::new(Vec::new()));
+    let mut ctrl = Controller::new(
+        common::resolved(dir.path().to_path_buf(), false),
+        Baseline::Head,
+        width_probe_components(Arc::clone(&widths), 5),
+    );
+    await_contains(&mut ctrl, "a.rs");
+    ctrl.set_content_viewport(40, 10);
+    ctrl.handle(Intent::ToggleWrap); // a code file starts unwrapped, so this forces wrap on
+    let mut rendered = |intent: Intent| {
+        let seen = widths.lock().unwrap().len();
+        ctrl.handle(intent);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while widths.lock().unwrap().len() == seen {
+            assert!(Instant::now() < deadline, "{intent:?} rendered nothing");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let widths = widths.lock().unwrap();
+        widths[seen]
+    };
+    assert_eq!(rendered(Intent::Refresh), None, "code");
+    assert_eq!(rendered(Intent::NavDown), Some(40), "rendered markdown");
+    assert_eq!(rendered(Intent::CycleView), None, "markdown as source");
+}
+
 // ---- advisory test-coverage backfill (empanel round 1) ---------------------------------------
 
 /// `toggle_wrap` unconditionally calls `rerender_markdown_reflow`, which is a no-op for a
@@ -2081,5 +2113,79 @@ fn focus_gained_after_a_deletion_keeps_a_queued_go_to_line_or_line_select() {
         assert_eq!(ctrl.render_seq(), seq + 1, "the pane catches up");
         started_rx.recv().expect("the catch-up render starts");
         release_tx.send(()).expect("release the catch-up");
+    }
+}
+
+/// `L` on a rendered view queues line-select for the source render it dispatches. A modal opened
+/// before that render lands owns the keyboard, so the landing must leave it, and any text already
+/// typed into it, alone. The gate holds the source render open so the modal is always the newer.
+#[test]
+fn a_queued_line_select_never_replaces_a_modal_opened_while_its_render_is_in_flight() {
+    let openers = [
+        Intent::AddAnnotation,
+        Intent::ShowAnnotations,
+        Intent::OpenFinder,
+        Intent::OpenProjectSearch,
+        Intent::OpenSearch,
+        Intent::ShowHelp,
+    ];
+    for opener in openers {
+        let dir = TempDir::new();
+        std::fs::write(dir.path().join("doc.md"), "x\n").unwrap();
+        let (started_tx, started_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let components = Components {
+            providers: Box::new(move |_resolved| RootProviders {
+                git: Arc::new(NoGit),
+                content: Box::new(GatedLines {
+                    started_tx: started_tx.clone(),
+                    release_rx: Arc::clone(&release_rx),
+                }),
+            }),
+            editor: Box::new(NoEditor),
+            clipboard: Box::new(common::RecordingClipboard::default()),
+            renderers: None,
+        };
+        let mut ctrl = Controller::new(
+            common::resolved(dir.path().to_path_buf(), false),
+            Baseline::Head,
+            components,
+        );
+        started_rx.recv().expect("the launch render starts");
+        release_tx.send(()).expect("release the launch render");
+        await_contains(&mut ctrl, "L0");
+
+        ctrl.enter_line_select_at_top();
+        started_rx.recv().expect("the source render is held open");
+        ctrl.handle(opener);
+        if opener == Intent::AddAnnotation {
+            for c in "note".chars() {
+                ctrl.handle_annotation_editor_key(key(KeyCode::Char(c)));
+            }
+        }
+        let modal_open = |c: &Controller| match opener {
+            Intent::AddAnnotation => c.annotation_editor().is_some_and(|e| e.text() == "note"),
+            Intent::ShowAnnotations => c.annotation_list().is_some(),
+            Intent::OpenFinder => c.finder_open(),
+            Intent::OpenProjectSearch => c.project_search_open(),
+            Intent::OpenSearch => c.prompt_open(),
+            Intent::ShowHelp => c.help_open(),
+            _ => unreachable!(),
+        };
+        assert!(
+            modal_open(&ctrl),
+            "precondition: {opener:?} opened its modal"
+        );
+
+        release_tx.send(()).expect("release the source render");
+        await_contains(&mut ctrl, "L0");
+        assert!(
+            modal_open(&ctrl),
+            "{opener:?}: the landing render replaced the open modal"
+        );
+        assert!(!ctrl.line_select_active(), "{opener:?}");
+        // Left queued, the entry would hold the preview for good: no reload, no reflow.
+        assert!(!ctrl.line_select_pending(), "{opener:?}: the entry stayed");
     }
 }

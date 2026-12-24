@@ -62,7 +62,7 @@ use crate::view_policy::{
 };
 use annotation::{AnnotationEditorState, AnnotationListState};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
-use git_apply::{DeferredPreview, PreviewStamp};
+use git_apply::{DeferredPreview, GitRefresh, PreviewStamp};
 use pinned::PinnedSnapshot;
 use ratatui::layout::Position;
 use ratatui::text::{Line, Text};
@@ -636,7 +636,8 @@ struct ProjectSearchJob {
 /// scan runs) or the final result (`done == true`).
 struct ProjectSearchCompletion {
     seq: u64,
-    output: crate::repo_search::SearchOutput,
+    /// `None` when the scan crashed.
+    output: Option<crate::repo_search::SearchOutput>,
     done: bool,
 }
 
@@ -1307,8 +1308,7 @@ impl Controller {
         // letting it climb into an unrelated enclosing directory/repository (see
         // `index::walk_builder`); a no-op (stays `false`) outside a repo.
         ctrl.tree.set_is_git_repo(is_git_repo);
-        ctrl.refresh_git_state();
-        ctrl.dispatch_render();
+        ctrl.refresh_git(GitRefresh::Fresh);
         ctrl
     }
 
@@ -1420,7 +1420,7 @@ impl Controller {
                 let partial = |output: &crate::repo_search::SearchOutput| {
                     let _ = result_tx.send(ProjectSearchCompletion {
                         seq,
-                        output: output.clone(),
+                        output: Some(output.clone()),
                         done: false,
                     });
                 };
@@ -1431,9 +1431,9 @@ impl Controller {
                 let output = match std::panic::catch_unwind(AssertUnwindSafe(|| {
                     searcher(&job.request, &control)
                 })) {
-                    Ok(Some(output)) => output,
+                    Ok(Some(output)) => Some(output),
                     Ok(None) => continue, // cancelled: a newer job (or a close) superseded it
-                    Err(_) => crate::repo_search::SearchOutput::default(),
+                    Err(_) => None,
                 };
                 if result_tx
                     .send(ProjectSearchCompletion {
@@ -1973,8 +1973,10 @@ impl Controller {
 
         if let Some(line) = target.goto_line() {
             // Mirror `:` confirm: a transformed view (diff / rendered md) has no 1:1 source row,
-            // so force SyntaxContent and queue the jump for when that render lands.
-            if self.selected_view_mode() != Some(ViewMode::SyntaxContent)
+            // so force SyntaxContent and queue the jump for when that render lands. The same while a
+            // git status is on its way: it could turn the view into a diff.
+            if (self.selected_view_mode() != Some(ViewMode::SyntaxContent)
+                || self.status_refresh_pending())
                 && let Some(path) = self
                     .tree
                     .selected()
@@ -3274,14 +3276,16 @@ impl Controller {
             Baseline::Head => Baseline::Base,
             Baseline::Base => Baseline::Head,
         };
-        // Recompute the changed-set against the new baseline (AC-16) and keep the changed-only
-        // filter consistent with it.
-        self.set_changed(self.git.changed_set(self.baseline));
-        // Drop any pending re-root async status fetch: this synchronous
-        // recompute is now authoritative, so a stale in-flight async result must not clobber
-        // it in `poll`. Invariant: every synchronous git-state recompute invalidates a pending
-        // re-root async fetch. Mirrors `refresh_git_state` → `drop_pending_status`.
-        self.drop_pending_status();
+        if self.status_refresh_pending() {
+            // The new root's first status is still on its way, taken against the old baseline. It
+            // carries the working-tree status too, which nothing else would supply, so replace the
+            // whole of it here (this drops the pending fetch).
+            self.refresh_git_state();
+        } else {
+            // Recompute the changed-set against the new baseline (AC-16) and keep the changed-only
+            // filter consistent with it.
+            self.set_changed(self.git.changed_set(self.baseline));
+        }
         self.dispatch_render(); // a diff is relative to the baseline, so it must re-render
         Effects::redraw()
     }
@@ -3406,8 +3410,7 @@ impl Controller {
                 // The editor took the terminal and may have changed the file: re-query git so
                 // status markers and the changed-set reflect the edit, re-render the pane, and
                 // force a full repaint (the external program drew over the screen).
-                self.refresh_git_state();
-                self.dispatch_render();
+                self.refresh_git(GitRefresh::Fresh);
                 Effects {
                     redraw: true,
                     clear: true,
@@ -3432,8 +3435,7 @@ impl Controller {
                 // this is not a launch failure, so the notice says so (and stays silent-free
                 // for callers that treat a non-zero exit as benign by returning TookOver).
                 self.action_notice = Some(format!("Editor exited with {detail}"));
-                self.refresh_git_state();
-                self.dispatch_render();
+                self.refresh_git(GitRefresh::Fresh);
                 Effects {
                     redraw: true,
                     clear: true,
@@ -3787,8 +3789,7 @@ impl Controller {
     /// picks up changes made outside it (a merge, pull, or commit in another pane). A full
     /// refresh: it re-renders the content (resetting its scroll), since the user asked for it.
     fn refresh(&mut self) -> Effects {
-        self.refresh_git_state();
-        self.dispatch_render();
+        self.refresh_git(GitRefresh::Fresh);
         Effects::redraw()
     }
 
@@ -3842,6 +3843,21 @@ impl Controller {
     /// Whether the open finder is still indexing or matching its current query.
     pub fn finder_busy(&self) -> bool {
         self.modal.finder().is_some_and(FinderState::busy)
+    }
+
+    /// Whether a worker owes a result that will change the screen, so the run loop should check for
+    /// it soon. Every term must clear when its result lands or stops mattering, or the loop never
+    /// goes back to its idle interval. `latest_seq != applied_seq` would not do: selecting a folder
+    /// takes a sequence number without sending a job.
+    pub fn awaiting_worker(&self) -> bool {
+        self.finder_busy()
+            || self
+                .modal
+                .project_search()
+                .is_some_and(ProjectSearchState::searching)
+            || self.active_display.is_loading()
+            || self.reflow_seq == Some(self.latest_seq)
+            || self.status_refresh_pending()
     }
 
     /// Whether the help overlay is currently open.
@@ -3935,9 +3951,10 @@ impl Controller {
     /// fit; `None` when unwrapped (the `w` horizontal-scroll view) so glow keeps its base `-w 0`
     /// natural-width layout and the pane scrolls to reveal the whole table, and `None` before the
     /// first draw has measured the pane (`content_width == 0`). Only the markdown delegate uses it.
-    fn md_wrap_width(&self) -> Option<u16> {
-        (self.active_interaction.viewport_width > 0 && self.effective_wrap())
-            .then_some(self.active_interaction.viewport_width)
+    fn md_wrap_width(&self, mode: ViewMode) -> Option<u16> {
+        // `mode` is the job's own: looking it up from the tree would rebuild every row of it.
+        let fit = mode == ViewMode::RenderedMarkdown && self.wrap_override.unwrap_or(true);
+        self.pane_width().filter(|_| fit)
     }
 
     /// The content pane's drawable text width, unconditional (unlike
@@ -4031,9 +4048,9 @@ impl Controller {
         } else {
             self.baseline
         };
-        // Ignore a send error: if the worker is gone the current content simply stays; `poll` will
-        // never receive a result for this seq, which is fine (nothing was cleared).
-        let _ = self.job_tx.send(RenderJob {
+        // On a send error the worker is gone: the current content simply stays (nothing was cleared),
+        // and no reflow is recorded as due.
+        let sent = self.job_tx.send(RenderJob {
             seq,
             root: self.root.clone(),
             branch: self.captured_branch(),
@@ -4044,10 +4061,13 @@ impl Controller {
             baseline,
             is_git: self.is_git_repo,
             directory_diff: false,
-            wrap_width: self.md_wrap_width(),
+            wrap_width: self.md_wrap_width(mode),
             pane_width: self.pane_width(),
             diff_render_mode: self.diff_render_mode,
         });
+        if sent.is_err() {
+            self.reflow_seq = None;
+        }
     }
 
     /// Dispatch a render of the current selection to the worker thread (AC-23) — never
@@ -4136,7 +4156,7 @@ impl Controller {
                 baseline,
                 is_git: self.is_git_repo,
                 directory_diff,
-                wrap_width: self.md_wrap_width(),
+                wrap_width: self.md_wrap_width(mode),
                 pane_width: self.pane_width(),
                 diff_render_mode: self.diff_render_mode,
             })
@@ -4249,11 +4269,13 @@ impl Controller {
                 // correct even if the `w` wrap override is on. A render that landed EMPTY (a zero-line
                 // body) opens nothing: the marker would otherwise fabricate a `path:1` reference to a
                 // line that does not exist — the same guard the synchronous `L` entry has (its
-                // `active_lines().is_empty()` inert branch). The pending entry is cleared either way.
+                // `active_lines().is_empty()` inert branch). Neither does one that finds a modal open:
+                // the user opened it after `L`, and replacing it would lose what they typed into it.
+                // The pending entry is cleared either way.
                 if let Some(pseq) = self.pending_line_select
                     && pseq == seq
                 {
-                    if !self.active_lines().is_empty() {
+                    if matches!(self.modal, Modal::None) && !self.active_lines().is_empty() {
                         let last = self.active_lines().len();
                         let top = self
                             .line_at_content_row(self.active_interaction.vertical_scroll as usize)
@@ -4300,7 +4322,10 @@ impl Controller {
             if completion.seq == self.project_search_seq
                 && let Some(state) = self.modal.project_search_mut()
             {
-                state.apply(completion.output, completion.done);
+                match completion.output {
+                    Some(output) => state.apply(output, completion.done),
+                    None => state.fail(),
+                }
                 confirm_project_search |= state.take_pending_confirm() == Some(true);
                 applied = true;
             }
@@ -4315,13 +4340,15 @@ impl Controller {
         if let Some(rx) = &self.status_rx {
             match rx.try_recv() {
                 Ok((status, changed)) => {
+                    let before = self.selected_row();
                     self.apply_git_state(&status, changed);
                     self.status_rx = None;
                     // The synchronous `re_root` dispatched the first render against the *empty*
                     // changed-set, so a changed file rendered in content/markdown mode, not Diff.
-                    // Now that the real changed-set has landed, re-dispatch so the current
-                    // selection re-renders in the correct view mode (changed → Diff, AC-9).
-                    self.dispatch_render();
+                    // Now that the real changed-set has landed, the current selection re-renders
+                    // in the correct view mode (changed → Diff, AC-9). A file it says nothing
+                    // about keeps its document, scroll and search.
+                    self.follow_git_state(GitRefresh::Late, before);
                     applied = true;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => self.status_rx = None,
@@ -5458,5 +5485,29 @@ mod tests {
             ctrl.help_state().is_some(),
             "off Windows, Ctrl+Alt+? must not close the help overlay"
         );
+    }
+
+    /// The states the loop test in `app` does not reach: a switched worktree's status, the file
+    /// finder's index, and a render worker that takes no more jobs.
+    #[test]
+    fn a_pending_status_or_index_is_awaited_and_a_refused_reflow_is_not() {
+        let mut ctrl = wiring_controller();
+        assert!(!ctrl.awaiting_worker(), "an empty tree owes nothing");
+
+        let (tx, rx) = mpsc::channel();
+        ctrl.status_rx = Some(rx);
+        assert!(ctrl.awaiting_worker(), "the status is on its way");
+        drop(tx); // its worker ended without an answer
+        ctrl.poll();
+        assert!(!ctrl.awaiting_worker(), "nothing will come any more");
+
+        ctrl.handle(Intent::OpenFinder);
+        assert!(ctrl.awaiting_worker(), "the index is being built");
+        ctrl.handle_finder_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!ctrl.awaiting_worker(), "the finder is closed");
+
+        ctrl.job_tx = mpsc::channel().0;
+        ctrl.dispatch_reflow(ctrl.root.join("doc.md"), ViewMode::RenderedMarkdown);
+        assert!(!ctrl.awaiting_worker(), "no worker took the job");
     }
 }

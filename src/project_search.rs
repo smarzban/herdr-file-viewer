@@ -16,6 +16,8 @@ pub struct ProjectSearchState {
     hscroll: u16,
     searching: bool,
     limited: bool,
+    /// The scan for the current query crashed. Any hits it had already sent stay usable.
+    failed: bool,
     include_ignored: bool,
     /// Enter was pressed before the current query had any result; open its first hit on arrival.
     confirm_pending: bool,
@@ -30,6 +32,7 @@ impl ProjectSearchState {
             hscroll: 0,
             searching: false,
             limited: false,
+            failed: false,
             include_ignored,
             confirm_pending: false,
         }
@@ -75,7 +78,9 @@ impl ProjectSearchState {
         } else {
             format!("{n} matches")
         };
-        Some(if self.searching {
+        Some(if self.failed {
+            "Search stopped unexpectedly".to_string()
+        } else if self.searching {
             if n == 0 {
                 "Searching…".to_string()
             } else {
@@ -105,6 +110,7 @@ impl ProjectSearchState {
         self.cursor = 0;
         self.hscroll = 0;
         self.limited = false;
+        self.failed = false;
         self.confirm_pending = false;
         self.searching = !self.prompt.query().is_empty();
     }
@@ -116,6 +122,12 @@ impl ProjectSearchState {
         self.limited = output.limited;
         self.searching = !done;
         self.cursor = self.cursor.min(self.hits.len().saturating_sub(1));
+    }
+
+    /// The scan crashed: say so, rather than reporting whatever it had found as the outcome.
+    pub fn fail(&mut self) {
+        self.failed = true;
+        self.searching = false;
     }
 
     pub fn move_selection(&mut self, delta: isize) {
