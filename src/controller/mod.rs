@@ -1447,8 +1447,8 @@ impl Controller {
                 // the pane stays on the `Rendering…` placeholder for the session.
                 //
                 // Only git is abandoned part-way. A superseded job that has its diff goes on through
-                // the renderer, which has a time limit of its own, and `poll` drops its result by
-                // seq.
+                // the renderer, which has a time limit of its own, but no further, and `poll` drops
+                // its result by seq.
                 let seq = job.seq;
                 let superseded = || latest.load(Ordering::Acquire) > seq;
                 let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
