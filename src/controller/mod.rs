@@ -1183,8 +1183,8 @@ pub struct Controller {
     /// The git query running off the input thread, for a refresh or a re-root (AC-17). `Some` until
     /// the tick that takes its answer, or until something newer makes that worthless.
     pending_git: Option<PendingGit>,
-    /// Whether git has confirmed `current_branch` since the last refresh was asked for. Until then it
-    /// is only the last name known.
+    /// Whether `current_branch` is what git said last. It is not while a query is on its way, nor
+    /// after one that got no answer.
     branch_known: bool,
     /// What the document on screen was dispatched against: `preview_stamp`, once that has landed.
     displayed_stamp: Option<PreviewStamp>,
@@ -2715,6 +2715,11 @@ impl Controller {
     }
 
     fn captured_branch(&self) -> BranchState {
+        // Not the last name known: left and come back to, that branch would seem never to have been
+        // left, and what was read in between would be filed under it.
+        if !self.branch_known {
+            return BranchState::Unknown;
+        }
         self.current_branch
             .clone()
             .map(BranchState::Named)

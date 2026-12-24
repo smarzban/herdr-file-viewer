@@ -1024,16 +1024,42 @@ fn a_file_that_changed_with_the_branch_while_it_was_read_is_filed_under_neither(
 /// pinned, waiting for git or not.
 #[test]
 fn a_file_that_changes_on_the_same_branch_can_be_pinned() {
-    let mut repo = OnBranches::new(MAIN, None, Box::new(AsItIs));
-    std::fs::write(repo.dir.path().join("a.rs"), "written once\n").unwrap();
+    let mut repo = OnBranches::new(MAIN, None, Box::new(Lines));
     repo.refocus_with_git_held();
-    repo.until_shown("written once");
     repo.ctrl.handle(Intent::PinPreview);
-    std::fs::write(repo.dir.path().join("a.rs"), "written once more\n").unwrap();
+    std::fs::write(repo.dir.path().join("a.rs"), "one line more\n").unwrap();
     repo.release.send(()).unwrap();
     repo.until_git_has_answered();
     let pinned = repo.ctrl.view_state().pinned.expect("a pin").origin;
     assert!(matches!(pinned.unwrap().branch(), BranchState::Named(_)));
+}
+
+/// To `feature` and back within one wait for git, with `p` pressed in between. Git then names the
+/// branch the pin there is from, but the text `p` was pressed on is not from it.
+#[test]
+fn a_visit_to_another_branch_does_not_take_the_pin_away() {
+    for pinned in [true, false] {
+        let mut repo = OnBranches::new("feature, longer\n", None, Box::new(AsItIs));
+        if pinned {
+            repo.ctrl.handle(Intent::PinPreview);
+        }
+        common::git(repo.dir.path(), &["checkout", "-q", "feature"]);
+        repo.refocus_with_git_held();
+        repo.until_shown("feature, longer");
+        repo.ctrl.handle(Intent::PinPreview);
+
+        common::git(repo.dir.path(), &["checkout", "-q", "main"]);
+        repo.ctrl.handle_focus_gained();
+        repo.hold.store(false, Ordering::SeqCst);
+        repo.release.send(()).unwrap();
+        settle(&mut repo.ctrl);
+        let view = repo.ctrl.view_state();
+        assert_eq!(view.branch.as_deref(), Some("main"));
+        let kept = view.pinned.map(|pin| pin.content.to_string());
+        assert_eq!(kept.as_deref(), pinned.then_some("main"));
+        let notice = "Not pinned: the preview has changed since";
+        assert_eq!(repo.ctrl.action_notice(), Some(notice));
+    }
 }
 
 /// `b` reads git at once and settles a waiting pin. When git does not list its filters in time then, it
