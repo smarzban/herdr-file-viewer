@@ -86,7 +86,9 @@ impl HeldGit {
 fn a_git_that_hangs_after_launch_leaves_the_viewer_usable() {
     let dir = TempDir::new();
     init_repo_with_commit(dir.path());
-    for (name, text) in [("a.txt", "AMARK"), ("b.txt", "BMARK"), ("c.txt", "CMARK")] {
+    // No letter in the same place twice: only the cells that changed are sent, and a file that is read
+    // before the next draw goes straight over the last one, so `BMARK` to `CMARK` can be a single `C`.
+    for (name, text) in [("a.txt", "AAAAA"), ("b.txt", "BBBBB"), ("c.txt", "CCCCC")] {
         std::fs::write(dir.path().join(name), text).unwrap();
     }
     git(dir.path(), &["add", "."]);
@@ -95,14 +97,14 @@ fn a_git_that_hangs_after_launch_leaves_the_viewer_usable() {
     // Not the lookup before it, which has a limit of its own and would end without being stopped.
     let held = HeldGit::new(" status ");
     let mut s = held.viewer(dir.path());
-    s.expect("AMARK").expect("the first file");
+    s.expect("AAAAA").expect("the first file");
 
     held.hold();
     s.send("\x1b[I").expect("the pane regains focus");
     s.send("j").expect("send j");
-    s.expect("BMARK").expect("the next file, without git");
+    s.expect("BBBBB").expect("the next file, without git");
     s.send("j").expect("send j");
-    s.expect("CMARK").expect("and the one after");
+    s.expect("CCCCC").expect("and the one after");
 
     until("git is asked", || !held.ids("waiting").is_empty());
     let hung = held.ids("waiting").remove(0);
