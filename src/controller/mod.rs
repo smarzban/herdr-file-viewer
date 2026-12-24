@@ -62,7 +62,7 @@ use crate::view_policy::{
 };
 use annotation::{AnnotationEditorState, AnnotationListState};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
-use git_apply::{DeferredPreview, PreviewStamp};
+use git_apply::{DeferredPreview, GitRefresh, PreviewStamp};
 use pinned::PinnedSnapshot;
 use ratatui::layout::Position;
 use ratatui::text::{Line, Text};
@@ -227,6 +227,12 @@ pub trait GitService: Send + Sync {
     /// The set of files changed against `baseline` (drives the changed-only filter, AC-6,
     /// and is recomputed when the baseline toggles, AC-16).
     fn changed_set(&self, baseline: Baseline) -> BTreeMap<PathBuf, Status>;
+    /// [`status`](Self::status) and [`changed_set`](Self::changed_set) for one refresh. The live
+    /// service overrides it: the changed-set is built from the status, so asking for the two
+    /// separately scans the working tree twice.
+    fn refresh(&self, baseline: Baseline) -> StatusResult {
+        (self.status(), self.changed_set(baseline))
+    }
     /// Raw unified diff text for one repo-root-relative path against `baseline` (AC-9). With
     /// `full_context`, git emits the whole file as context (for the full-file diff view);
     /// otherwise it returns the compact hunks-only diff.
@@ -235,6 +241,31 @@ pub trait GitService: Send + Sync {
     /// `baseline`. Empty `rel_dir` means the whole tree root. Used by git-status mode (`d`)
     /// when a directory is selected.
     fn diff_directory(&self, rel_dir: &Path, baseline: Baseline) -> String;
+    /// [`diff`](Self::diff), giving up with `None` once `superseded` says the answer is no longer
+    /// wanted. The render worker asks this way, because it cannot start the next preview until the
+    /// answer is in: a git that hangs would keep every later preview from showing. The live service
+    /// overrides it.
+    fn diff_unless(
+        &self,
+        rel_path: &Path,
+        baseline: Baseline,
+        full_context: bool,
+        superseded: &dyn Fn() -> bool,
+    ) -> Option<String> {
+        let _ = superseded;
+        Some(self.diff(rel_path, baseline, full_context))
+    }
+    /// [`diff_directory`](Self::diff_directory) on the same terms. A folder of new files takes one
+    /// git call each, so a large one runs for seconds. The live service overrides it.
+    fn diff_directory_unless(
+        &self,
+        rel_dir: &Path,
+        baseline: Baseline,
+        superseded: &dyn Fn() -> bool,
+    ) -> Option<String> {
+        let _ = superseded;
+        Some(self.diff_directory(rel_dir, baseline))
+    }
 }
 
 /// Which command the Diff/FullDiff views delegate to. Cycled by `D`:
@@ -600,11 +631,11 @@ struct ProjectSearchCompletion {
     done: bool,
 }
 
-/// A re-root's off-thread git result: the working-tree status (tree markers, AC-7) and the
-/// changed-set against the active baseline (the changed-only filter, AC-6), both keyed by
-/// repo-root-relative path. Carried over a one-shot channel from the worker `re_root` spawns to
-/// the `poll` that applies them.
-type StatusResult = (BTreeMap<PathBuf, Status>, BTreeMap<PathBuf, Status>);
+/// One refresh's git result: the working-tree status (tree markers, AC-7) and the changed-set
+/// against the active baseline (the changed-only filter, AC-6), both keyed by repo-root-relative
+/// path. A re-root carries it over a one-shot channel from the worker it spawns to the `poll` that
+/// applies it.
+pub type StatusResult = (BTreeMap<PathBuf, Status>, BTreeMap<PathBuf, Status>);
 
 /// The single open modal overlay, or [`Modal::None`] when the columns have focus. Opening any
 /// variant replaces the previous one; `Modal::None` closes it (including on
@@ -970,6 +1001,9 @@ pub struct Controller {
     job_tx: mpsc::Sender<RenderJob>,
     result_rx: mpsc::Receiver<RenderCompletion>,
     latest_seq: u64,
+    /// `latest_seq` as the render worker sees it, so a directory diff nobody is waiting for any more
+    /// stops instead of holding up the next preview.
+    render_latest: Arc<AtomicU64>,
     /// Dedicated project-content search worker. Its sequence is bumped synchronously on every query
     /// edit, open, close, and re-root, so [`poll`](Self::poll) can discard results for a superseded
     /// query or closed modal. `project_search_latest` mirrors the sequence for the worker, whose
@@ -1152,17 +1186,13 @@ impl Controller {
         // The launch base-branch hint is session-level — recorded once here and carried across
         // re-roots (F). It is `None` outside a repo / when herdr gave no hint.
         let base_branch = resolved.base_branch.clone();
-        // The current branch for the tree's bottom-border title, from the resolved repo root
-        // (cached, never per-frame). `None` outside a repo / on detached HEAD.
-        let (current_branch, head_oid) = resolved
-            .repo_root
-            .as_deref()
-            .map_or((None, None), crate::git::head_state);
         // The Content Renderer (and the diff query it needs) live on a worker thread; the
         // controller talks to it over a job channel and reads finished renders off a result
         // channel (AC-23). The worker exits when the job sender (held by the controller) is
         // dropped — which is also how a re-root retires the old worker.
-        let (job_tx, result_rx) = Self::spawn_worker(Arc::clone(&git), content);
+        let render_latest = Arc::new(AtomicU64::new(0));
+        let (job_tx, result_rx) =
+            Self::spawn_worker(Arc::clone(&git), content, Arc::clone(&render_latest));
         let project_search_latest = Arc::new(AtomicU64::new(0));
         let (project_search_tx, project_search_rx) = Self::spawn_project_search_worker(
             Arc::new(crate::repo_search::search_with),
@@ -1217,6 +1247,7 @@ impl Controller {
             job_tx,
             result_rx,
             latest_seq: 0,
+            render_latest,
             project_search_tx,
             project_search_rx,
             project_search_seq: 0,
@@ -1224,7 +1255,7 @@ impl Controller {
             reflow_seq: None,
             preview_stamp: None,
             deferred_preview: DeferredPreview::None,
-            head_oid,
+            head_oid: None,
             geom: PaneGeometry::default(),
             last_click: None,
             last_tree_click: None,
@@ -1246,7 +1277,8 @@ impl Controller {
             herdr: None,
             our_workspace_id: None,
             base_branch,
-            current_branch,
+            // Read with the rest of the git state by `refresh_git_state` below.
+            current_branch: None,
             opener: None,
             // Valid default bindings so the run loop can decode before (and if) `app::run` wires the
             // config's `[keys]` overrides via `set_keybindings`; tests inherit these unchanged.
@@ -1257,8 +1289,7 @@ impl Controller {
         // letting it climb into an unrelated enclosing directory/repository (see
         // `index::walk_builder`); a no-op (stays `false`) outside a repo.
         ctrl.tree.set_is_git_repo(is_git_repo);
-        ctrl.refresh_git_state();
-        ctrl.dispatch_render();
+        ctrl.refresh_git(GitRefresh::Fresh);
         ctrl
     }
 
@@ -1269,6 +1300,7 @@ impl Controller {
     fn spawn_worker(
         git: Arc<dyn GitService>,
         content: Box<dyn ContentProvider>,
+        latest: Arc<AtomicU64>,
     ) -> (mpsc::Sender<RenderJob>, mpsc::Receiver<RenderCompletion>) {
         let (job_tx, job_rx) = mpsc::channel::<RenderJob>();
         let (result_tx, result_rx) = mpsc::channel::<RenderCompletion>();
@@ -1288,37 +1320,53 @@ impl Controller {
                 // during load is `previous_title`, and `poll` replaces `active_display` when a
                 // result arrives. A panic outside the guard kills the worker before that send, so
                 // the pane stays on the `Rendering…` placeholder for the session.
+                //
+                // Only git is abandoned part-way. A superseded job that has its diff goes on through
+                // the renderer, which has a time limit of its own, and `poll` drops its result by
+                // seq.
+                let superseded = || latest.load(Ordering::Acquire) > job.seq;
                 let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                    let raw_diff =
-                        if matches!(job.mode, ViewMode::Diff | ViewMode::FullDiff) && job.is_git {
-                            if job.directory_diff {
-                                // Status mode on a directory: pathspec-scoped working-tree/baseline
-                                // diff (rel is empty for the tree root).
-                                let rel = job.rel.as_deref().unwrap_or_else(|| Path::new(""));
-                                Some(git.diff_directory(rel, job.baseline))
-                            } else {
-                                let full = job.mode == ViewMode::FullDiff;
-                                job.rel
-                                    .as_deref()
-                                    .map(|rel| git.diff(rel, job.baseline, full))
-                            }
+                    let raw_diff = if matches!(job.mode, ViewMode::Diff | ViewMode::FullDiff)
+                        && job.is_git
+                    {
+                        if job.directory_diff {
+                            // Status mode on a directory: pathspec-scoped working-tree/baseline
+                            // diff (rel is empty for the tree root).
+                            let rel = job.rel.as_deref().unwrap_or_else(|| Path::new(""));
+                            Some(git.diff_directory_unless(rel, job.baseline, &superseded)?)
                         } else {
-                            None
-                        };
-                    content.render_at_width(
+                            let full = job.mode == ViewMode::FullDiff;
+                            match job.rel.as_deref() {
+                                Some(rel) => {
+                                    Some(git.diff_unless(rel, job.baseline, full, &superseded)?)
+                                }
+                                None => None,
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    Some(content.render_at_width(
                         &job.path,
                         job.mode,
                         raw_diff.as_deref(),
                         job.wrap_width,
                         job.pane_width,
                         job.diff_render_mode,
-                    )
+                    ))
                 }))
-                .unwrap_or_else(|_| RenderResult {
-                    content: Text::raw("[content unavailable: renderer error]"),
-                    notices: vec!["the renderer failed unexpectedly; showing a placeholder".into()],
-                    source: None,
+                .unwrap_or_else(|_| {
+                    Some(RenderResult {
+                        content: Text::raw("[content unavailable: renderer error]"),
+                        notices: vec![
+                            "the renderer failed unexpectedly; showing a placeholder".into(),
+                        ],
+                        source: None,
+                    })
                 });
+                let Some(result) = result else {
+                    continue; // superseded: the controller has already moved on
+                };
                 if result_tx.send(RenderCompletion { job, result }).is_err() {
                     break; // controller gone
                 }
@@ -1450,7 +1498,8 @@ impl Controller {
         // `job_tx` drops the old sender, so the old worker (holding the old git Arc + content)
         // exits; the new worker owns the new providers.
         let RootProviders { git, content } = (self.providers)(&resolved);
-        let (job_tx, result_rx) = Self::spawn_worker(Arc::clone(&git), content);
+        let (job_tx, result_rx) =
+            Self::spawn_worker(Arc::clone(&git), content, Arc::clone(&self.render_latest));
         self.git = git;
         self.job_tx = job_tx;
         self.result_rx = result_rx;
@@ -1552,11 +1601,7 @@ impl Controller {
             // render worker. On panic we simply don't send; `poll` already handles the resulting
             // `Disconnected`/empty channel (it drops the receiver), so the markers just don't fill
             // in for this switch rather than crashing.
-            let computed = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                let status = git.status();
-                let changed = git.changed_set(baseline);
-                (status, changed)
-            }));
+            let computed = std::panic::catch_unwind(AssertUnwindSafe(|| git.refresh(baseline)));
             if let Ok(result) = computed {
                 let _ = tx.send(result); // receiver may be gone if re-rooted again — fine
             }
@@ -1908,8 +1953,10 @@ impl Controller {
 
         if let Some(line) = target.goto_line() {
             // Mirror `:` confirm: a transformed view (diff / rendered md) has no 1:1 source row,
-            // so force SyntaxContent and queue the jump for when that render lands.
-            if self.selected_view_mode() != Some(ViewMode::SyntaxContent)
+            // so force SyntaxContent and queue the jump for when that render lands. The same while a
+            // git status is on its way: it could turn the view into a diff.
+            if (self.selected_view_mode() != Some(ViewMode::SyntaxContent)
+                || self.status_refresh_pending())
                 && let Some(path) = self
                     .tree
                     .selected()
@@ -3167,14 +3214,16 @@ impl Controller {
             Baseline::Head => Baseline::Base,
             Baseline::Base => Baseline::Head,
         };
-        // Recompute the changed-set against the new baseline (AC-16) and keep the changed-only
-        // filter consistent with it.
-        self.set_changed(self.git.changed_set(self.baseline));
-        // Drop any pending re-root async status fetch: this synchronous
-        // recompute is now authoritative, so a stale in-flight async result must not clobber
-        // it in `poll`. Invariant: every synchronous git-state recompute invalidates a pending
-        // re-root async fetch. Mirrors `refresh_git_state` → `drop_pending_status`.
-        self.drop_pending_status();
+        if self.status_refresh_pending() {
+            // The new root's first status is still on its way, taken against the old baseline. It
+            // carries the working-tree status too, which nothing else would supply, so replace the
+            // whole of it here (this drops the pending fetch).
+            self.refresh_git_state();
+        } else {
+            // Recompute the changed-set against the new baseline (AC-16) and keep the changed-only
+            // filter consistent with it.
+            self.set_changed(self.git.changed_set(self.baseline));
+        }
         self.dispatch_render(); // a diff is relative to the baseline, so it must re-render
         Effects::redraw()
     }
@@ -3299,8 +3348,7 @@ impl Controller {
                 // The editor took the terminal and may have changed the file: re-query git so
                 // status markers and the changed-set reflect the edit, re-render the pane, and
                 // force a full repaint (the external program drew over the screen).
-                self.refresh_git_state();
-                self.dispatch_render();
+                self.refresh_git(GitRefresh::Fresh);
                 Effects {
                     redraw: true,
                     clear: true,
@@ -3325,8 +3373,7 @@ impl Controller {
                 // this is not a launch failure, so the notice says so (and stays silent-free
                 // for callers that treat a non-zero exit as benign by returning TookOver).
                 self.action_notice = Some(format!("Editor exited with {detail}"));
-                self.refresh_git_state();
-                self.dispatch_render();
+                self.refresh_git(GitRefresh::Fresh);
                 Effects {
                     redraw: true,
                     clear: true,
@@ -3680,8 +3727,7 @@ impl Controller {
     /// picks up changes made outside it (a merge, pull, or commit in another pane). A full
     /// refresh: it re-renders the content (resetting its scroll), since the user asked for it.
     fn refresh(&mut self) -> Effects {
-        self.refresh_git_state();
-        self.dispatch_render();
+        self.refresh_git(GitRefresh::Fresh);
         Effects::redraw()
     }
 
@@ -3735,6 +3781,21 @@ impl Controller {
     /// Whether the open finder is still indexing or matching its current query.
     pub fn finder_busy(&self) -> bool {
         self.modal.finder().is_some_and(FinderState::busy)
+    }
+
+    /// Whether a worker owes a result that will change the screen, so the run loop should check for
+    /// it soon. Every term must clear when its result lands or stops mattering, or the loop never
+    /// goes back to its idle interval. `latest_seq != applied_seq` would not do: selecting a folder
+    /// takes a sequence number without sending a job.
+    pub fn awaiting_worker(&self) -> bool {
+        self.finder_busy()
+            || self
+                .modal
+                .project_search()
+                .is_some_and(ProjectSearchState::searching)
+            || self.active_display.is_loading()
+            || self.reflow_seq == Some(self.latest_seq)
+            || self.status_refresh_pending()
     }
 
     /// Whether the help overlay is currently open.
@@ -3828,9 +3889,10 @@ impl Controller {
     /// fit; `None` when unwrapped (the `w` horizontal-scroll view) so glow keeps its base `-w 0`
     /// natural-width layout and the pane scrolls to reveal the whole table, and `None` before the
     /// first draw has measured the pane (`content_width == 0`). Only the markdown delegate uses it.
-    fn md_wrap_width(&self) -> Option<u16> {
-        (self.active_interaction.viewport_width > 0 && self.effective_wrap())
-            .then_some(self.active_interaction.viewport_width)
+    fn md_wrap_width(&self, mode: ViewMode) -> Option<u16> {
+        // `mode` is the job's own: looking it up from the tree would rebuild every row of it.
+        let fit = mode == ViewMode::RenderedMarkdown && self.wrap_override.unwrap_or(true);
+        self.pane_width().filter(|_| fit)
     }
 
     /// The content pane's drawable text width, unconditional (unlike
@@ -3882,6 +3944,15 @@ impl Controller {
         }
     }
 
+    /// Take the next render's sequence number, telling the worker that any earlier job is no longer
+    /// wanted. The number is published before the job is sent, so the worker can never see a newer
+    /// one without a newer dispatch behind it.
+    fn next_render_seq(&mut self) -> u64 {
+        self.latest_seq += 1;
+        self.render_latest.store(self.latest_seq, Ordering::Release);
+        self.latest_seq
+    }
+
     /// Re-render `path` at `mode` **without** the view-state reset [`dispatch_render`] performs
     /// — shared core for [`rerender_after_wrap_toggle`](Self::rerender_after_wrap_toggle) and
     /// [`rerender_after_resize`](Self::rerender_after_resize), neither of which is a selection
@@ -3900,8 +3971,7 @@ impl Controller {
         if self.tree.drop_vanished_selection() {
             return self.dispatch_render();
         }
-        self.latest_seq += 1;
-        let seq = self.latest_seq;
+        let seq = self.next_render_seq();
         self.reflow_seq = Some(seq);
         self.stamp_preview(&path, mode);
         let rel = self.rel(&path);
@@ -3916,9 +3986,9 @@ impl Controller {
         } else {
             self.baseline
         };
-        // Ignore a send error: if the worker is gone the current content simply stays; `poll` will
-        // never receive a result for this seq, which is fine (nothing was cleared).
-        let _ = self.job_tx.send(RenderJob {
+        // On a send error the worker is gone: the current content simply stays (nothing was cleared),
+        // and no reflow is recorded as due.
+        let sent = self.job_tx.send(RenderJob {
             seq,
             root: self.root.clone(),
             branch: self.captured_branch(),
@@ -3929,10 +3999,13 @@ impl Controller {
             baseline,
             is_git: self.is_git_repo,
             directory_diff: false,
-            wrap_width: self.md_wrap_width(),
+            wrap_width: self.md_wrap_width(mode),
             pane_width: self.pane_width(),
             diff_render_mode: self.diff_render_mode,
         });
+        if sent.is_err() {
+            self.reflow_seq = None;
+        }
     }
 
     /// Dispatch a render of the current selection to the worker thread (AC-23) — never
@@ -3941,8 +4014,7 @@ impl Controller {
     /// the pane synchronously (no job). Every call bumps `latest_seq`, so any still-in-flight
     /// render for the previous selection is superseded and dropped by [`poll`].
     fn dispatch_render(&mut self) {
-        self.latest_seq += 1;
-        let seq = self.latest_seq;
+        let seq = self.next_render_seq();
         // A fresh render means new content — start it at the top-left, never inheriting the
         // previous file's scroll offsets.
         self.active_interaction.vertical_scroll = 0;
@@ -4022,7 +4094,7 @@ impl Controller {
                 baseline,
                 is_git: self.is_git_repo,
                 directory_diff,
-                wrap_width: self.md_wrap_width(),
+                wrap_width: self.md_wrap_width(mode),
                 pane_width: self.pane_width(),
                 diff_render_mode: self.diff_render_mode,
             })
@@ -4208,13 +4280,15 @@ impl Controller {
         if let Some(rx) = &self.status_rx {
             match rx.try_recv() {
                 Ok((status, changed)) => {
+                    let before = self.selected_row();
                     self.apply_git_state(&status, changed);
                     self.status_rx = None;
                     // The synchronous `re_root` dispatched the first render against the *empty*
                     // changed-set, so a changed file rendered in content/markdown mode, not Diff.
-                    // Now that the real changed-set has landed, re-dispatch so the current
-                    // selection re-renders in the correct view mode (changed → Diff, AC-9).
-                    self.dispatch_render();
+                    // Now that the real changed-set has landed, the current selection re-renders
+                    // in the correct view mode (changed → Diff, AC-9). A file it says nothing
+                    // about keeps its document, scroll and search.
+                    self.follow_git_state(GitRefresh::Late, before);
                     applied = true;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => self.status_rx = None,
@@ -5399,5 +5473,29 @@ mod tests {
             };
             assert_eq!(at, 500 - columns, "{focus:?}");
         }
+    }
+
+    /// The states the loop test in `app` does not reach: a switched worktree's status, the file
+    /// finder's index, and a render worker that takes no more jobs.
+    #[test]
+    fn a_pending_status_or_index_is_awaited_and_a_refused_reflow_is_not() {
+        let mut ctrl = wiring_controller();
+        assert!(!ctrl.awaiting_worker(), "an empty tree owes nothing");
+
+        let (tx, rx) = mpsc::channel();
+        ctrl.status_rx = Some(rx);
+        assert!(ctrl.awaiting_worker(), "the status is on its way");
+        drop(tx); // its worker ended without an answer
+        ctrl.poll();
+        assert!(!ctrl.awaiting_worker(), "nothing will come any more");
+
+        ctrl.handle(Intent::OpenFinder);
+        assert!(ctrl.awaiting_worker(), "the index is being built");
+        ctrl.handle_finder_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!ctrl.awaiting_worker(), "the finder is closed");
+
+        ctrl.job_tx = mpsc::channel().0;
+        ctrl.dispatch_reflow(ctrl.root.join("doc.md"), ViewMode::RenderedMarkdown);
+        assert!(!ctrl.awaiting_worker(), "no worker took the job");
     }
 }

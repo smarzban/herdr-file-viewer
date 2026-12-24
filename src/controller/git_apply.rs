@@ -25,27 +25,69 @@ impl Controller {
     /// ([`reconcile_deferred_preview`](Self::reconcile_deferred_preview)); an edit to the same file
     /// is caught by its stamp, which is kept, at the next focus-gain.
     pub fn handle_focus_gained(&mut self) -> Effects {
-        let row = |node: &Node| (node.path.clone(), node.kind);
-        let before = self.tree.selected().as_ref().map(row);
-        self.refresh_git_state();
-        let selected = self.tree.selected();
-        let moved = selected.as_ref().map(row) != before;
-        if self.preview_held() {
-            if moved {
-                self.deferred_preview = DeferredPreview::Render;
-            }
-            return Effects::redraw();
-        }
-        if moved {
-            self.dispatch_render();
-        } else if let Some(node) = selected.filter(|n| n.kind == NodeKind::File) {
-            match self.preview_refresh(&node.path) {
-                Some(PreviewRefresh::Render) => self.dispatch_render(),
-                Some(PreviewRefresh::Reflow(mode)) => self.dispatch_reflow(node.path, mode),
-                None => {}
-            }
-        }
+        self.refresh_git(GitRefresh::Focus);
         Effects::redraw()
+    }
+
+    /// Read git again on this thread and bring the preview along, as `cause` calls for.
+    pub(super) fn refresh_git(&mut self, cause: GitRefresh) {
+        // This takes the place of a first status that is still on its way, and with it what that
+        // status would have owed the preview.
+        let cause = match cause {
+            GitRefresh::Focus if self.status_refresh_pending() => GitRefresh::Late,
+            _ => cause,
+        };
+        let before = self.selected_row();
+        self.refresh_git_state();
+        self.follow_git_state(cause, before);
+    }
+
+    /// The selected row's identity, for telling whether a refresh moved the selection.
+    pub(super) fn selected_row(&self) -> Option<(PathBuf, NodeKind)> {
+        self.tree.selected().map(|node| (node.path, node.kind))
+    }
+
+    /// Bring the preview in line with git state that was just applied, `before` being the row
+    /// selected until then. This is the one place that decides it:
+    ///
+    /// - [`Fresh`](GitRefresh::Fresh) always renders from the top.
+    /// - Otherwise a moved selection gets a full render, a stale preview the re-render
+    ///   [`preview_refresh`](Self::preview_refresh) calls for, anything else nothing.
+    /// - While the preview is held, a moved selection is rendered once the hold ends. Whether the
+    ///   file on screen is stale is asked again then only for [`Late`](GitRefresh::Late) state.
+    pub(super) fn follow_git_state(
+        &mut self,
+        cause: GitRefresh,
+        before: Option<(PathBuf, NodeKind)>,
+    ) {
+        if cause == GitRefresh::Fresh {
+            return self.dispatch_render();
+        }
+        let moved = self.selected_row() != before;
+        if self.preview_held() {
+            let owed = match cause {
+                _ if moved => DeferredPreview::Render,
+                GitRefresh::Late => DeferredPreview::Recheck,
+                GitRefresh::Focus | GitRefresh::Fresh => DeferredPreview::None,
+            };
+            self.deferred_preview = self.deferred_preview.max(owed);
+        } else if moved {
+            self.dispatch_render();
+        } else {
+            self.refresh_stale_preview();
+        }
+    }
+
+    /// Re-render the selected file if its preview is stale.
+    fn refresh_stale_preview(&mut self) {
+        let Some(node) = self.tree.selected().filter(|n| n.kind == NodeKind::File) else {
+            return;
+        };
+        match self.preview_refresh(&node.path) {
+            Some(PreviewRefresh::Render) => self.dispatch_render(),
+            Some(PreviewRefresh::Reflow(mode)) => self.dispatch_reflow(node.path, mode),
+            None => {}
+        }
     }
 
     /// Whether replacing the displayed document now would clobber something the user is in the
@@ -74,6 +116,7 @@ impl Controller {
         match std::mem::take(&mut self.deferred_preview) {
             DeferredPreview::None => {}
             DeferredPreview::Reflow => self.rerender_after_resize(),
+            DeferredPreview::Recheck => self.refresh_stale_preview(),
             DeferredPreview::Render => self.dispatch_render(),
         }
     }
@@ -196,8 +239,8 @@ impl Controller {
     /// against the active baseline (AC-16), updating the tree caches. Without a repo only the
     /// tree's cached directory listings and fold shapes are dropped (AC-26 — no git is queried).
     /// Runs on the calling thread, but only on deliberate, infrequent actions — launch, editor
-    /// return, the `r` refresh key, and focus-gain — never the hot navigation path, where the diff is
-    /// fetched off-thread (AC-23).
+    /// return, the `r` refresh key, focus-gain, and `b` while a switched worktree's first status is
+    /// pending — never the hot navigation path, where the diff is fetched off-thread (AC-23).
     pub(super) fn refresh_git_state(&mut self) {
         // Before the repo guard: this is the viewer's "the world may have moved" moment, and a
         // directory without a repo still gains and loses files. The tree caches its directory
@@ -206,8 +249,7 @@ impl Controller {
         if !self.is_git_repo {
             return;
         }
-        let status = self.git.status();
-        let changed = self.git.changed_set(self.baseline);
+        let (status, changed) = self.git.refresh(self.baseline);
         self.apply_git_state(&status, changed);
         // Refresh the cached branch too: `refresh_git_state` runs on `r`,
         // editor-return, and focus-gain to pick up EXTERNAL git changes — so an external
@@ -231,6 +273,19 @@ impl Controller {
     }
 }
 
+/// Why git state was read again, which decides what the preview does about it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum GitRefresh {
+    /// Launch, `r`, or back from the editor: show the file afresh, from the top.
+    Fresh,
+    /// The pane regained focus: the user did not navigate, so they keep their place. An edit found
+    /// while the preview is held waits for the next refresh.
+    Focus,
+    /// A switched worktree's status arrived after the tree was shown. It comes once, so there is no
+    /// later refresh to leave anything to.
+    Late,
+}
+
 /// What a held preview ([`Controller::preview_held`]) still has to do once released. Ordered: a
 /// render also lays the document out afresh, so it covers a reflow and is never downgraded to one.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -239,6 +294,8 @@ pub(super) enum DeferredPreview {
     None,
     /// The pane was resized: lay the same document out at the new width.
     Reflow,
+    /// Git state changed underneath: ask again whether the document is stale.
+    Recheck,
     /// The selection moved, so the pane shows another file than the tree.
     Render,
 }

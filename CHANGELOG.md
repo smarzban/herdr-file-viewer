@@ -12,22 +12,29 @@ All notable changes to this project are documented here. The format is based on
 
 ### Changed
 - The `f` finder now ranks matches with fzf-style scoring: consecutive letters and word starts rank higher (e.g. `set` puts `settings.rs` above `sweet.rs`), file-name matches still outrank directory-only matches, shorter paths break ties, and case folding covers non-ASCII letters. Thanks @shakhin85 (#233) → [usage](docs/usage.md#finding-a-file-fast)
+- The viewer opens, refreshes and shows diffs faster: it starts fewer git processes and no longer pauses after each one. → [usage](docs/usage.md#git-awareness)
+- In the `d` view, moving off a folder with many new files shows the next file at once instead of waiting for the whole folder diff. → [usage](docs/usage.md#git-awareness)
 
 ### Fixed
 - Untrusted partial clones can no longer trigger lazy fetches or remote transport helpers (`uploadpack`, `ssh`, `ext::`) while browsing, and an inherited `GIT_CONFIG` can no longer hide repository filters from the filter inventory. → [security](SECURITY.md)
+- Control characters hidden inside a malformed colour sequence are dropped from file content, and names in the open-at-directory prompt are cleaned like every other name. Neither reached the terminal before. → [security](SECURITY.md)
 - Wheel bursts coalesce intermediate redraws while input is queued, and scroll steps at a preview or tree edge skip redundant redraws and rescans, so rapid scrolling stays responsive. Thanks @gavraz (#222) → [usage](docs/usage.md#using-the-mouse)
 - On Windows, `O` and `R` pass native backslash paths and quote the path for Explorer (`/select,"<path>"`), so files in folders with spaces, commas, or `=` open and reveal instead of falling back to Documents. Thanks @oakbal (#227) → [usage](docs/usage.md#handing-a-file-off)
 - A crash in a background render or search no longer leaves the terminal unusable while the viewer is still running, and a crashed project search says so instead of `No matches`.
 - Moving through the tree no longer lags in a directory with thousands of files: the tree reads each open folder once and remembers it. A file created or deleted elsewhere now shows at the next refresh (`r`, regaining focus, returning from the editor, or `b`) or when its folder is reopened, not on the next keypress. Thanks @shakhin85 (#234) → [usage](docs/usage.md#the-tree)
+- The `c` and `d` views stay responsive with thousands of changed files spread over many folders. → [usage](docs/usage.md#git-awareness)
 - Deleting a file elsewhere while selecting its lines with `L`, or annotating them, no longer attributes the copied reference or the note to another file. → [usage](docs/usage.md#git-awareness)
 - A note started with `a` right after `L` is no longer lost when the source view finishes loading. Any popup opened in that moment now stays open. → [usage](docs/usage.md#annotating-files-and-ranges)
 - In the `c` and `d` views, `e`, `O` and `R` no longer open a file outside the tree when its folder was replaced by a symlink. → [usage](docs/usage.md#the-tree)
+- A file's content appears sooner after you select it, and holding `j` shows the files that load fast enough instead of only `Rendering…`. → [usage](docs/usage.md#viewing-a-file)
 - A repository can no longer run a program through a submodule `diff.external` (or, on older git, a submodule textconv) while a diff is shown. Nested submodule diffs stay a one-line gitlink summary. → [security](SECURITY.md)
+- The tab launcher answers faster when the workspace has no viewer yet: it no longer asks git which repository you are in. → [summoning](docs/summoning.md)
 - A filter configured only inside a populated submodule no longer runs when the viewer reads status or a diff. Submodule worktrees are skipped during status and diff; changed submodule commits are still shown, and opening a submodule as the root inspects its files as usual. → [security](SECURITY.md) · [usage](docs/usage.md#git-awareness)
 - A file or folder whose name contains `[`, `*` or `?`, or starts with `:`, now shows its own diff. An untracked `app/[id]/page.tsx` could show the diff of `app/i/page.tsx`. → [usage](docs/usage.md#git-awareness)
 - The `?` Keybindings list and the remappable-actions table now describe `L` as tree-scroll or line-select, and `Tab` as cycling tree, active preview, and pinned preview. → [keys](docs/keys.md) · [configuration](docs/configuration.md#keybindings)
 - Reading a repository's filter configuration no longer waits forever when an included file does not return. The read gives up after a short budget and git features are unavailable in that repository, rather than running git with an unknown filter set.
 - A repository `core.worktree` that points at another directory no longer becomes the viewed tree. The viewer stays on the directory that was opened. → [usage](docs/usage.md#the-tree)
+- After a worktree switch, git status arriving late no longer resets the scroll and search of a file it does not change, replaces a file while its lines are being selected, or drops a queued `:` jump. Pressing `b` during the switch no longer empties the `d` view. → [usage](docs/usage.md#switching-worktree)
 
 ## [1.18.0] - 2026-10-08
 

@@ -128,15 +128,21 @@ pub fn launch_decision_tab(
     // to it would pull the user out of their current workspace, so we OPEN a fresh viewer here
     // instead. If the focused pane's workspace is unknown, we can't scope safely → OPEN.
     let focused_ws = workspace_of(focused);
+    let mut candidates = panes
+        .iter()
+        .filter(|p| focused_ws.is_some() && is_viewer(p) && workspace_of(p) == focused_ws)
+        .peekable();
+    // Resolving a root asks git, and delays the keypress. With no viewer to compare against (every
+    // first summon in a workspace) the answer cannot matter.
+    if candidates.peek().is_none() {
+        return "OPEN".to_string();
+    }
     let focused_root = root_of(focused);
     let shows_focused_root = |p: &Pane| match &focused_root {
         Some(want) => root_of(p).as_ref() == Some(want),
         None => true,
     };
-    if focused_ws.is_some()
-        && let Some(elsewhere) = panes
-            .iter()
-            .find(|p| is_viewer(p) && workspace_of(p) == focused_ws && shows_focused_root(p))
+    if let Some(elsewhere) = candidates.find(|p| shows_focused_root(p))
         && let Some(tab) = elsewhere.tab_id.as_deref().filter(|t| is_flag_safe(t))
     {
         return format!("SWITCHTAB {tab}");
@@ -285,6 +291,22 @@ mod tests {
     fn tab_no_files_anywhere_opens() {
         let j = list(&[pane("wE:p1", "", true, "wE:t1")]);
         assert_eq!(launch_decision_tab(&j, no_roots), "OPEN");
+    }
+
+    #[test]
+    fn tab_resolves_no_root_without_a_viewer_to_compare() {
+        // Each resolve is a git query standing between the keypress and the new tab.
+        let no_resolve = |_: &Path| -> Option<PathBuf> { panic!("resolved a root for nothing") };
+        for j in [
+            list(&[pane_cwd("wE:p1", "", true, "wE:t1", "/repo")]),
+            // A viewer in another workspace is never switched to, whatever it shows.
+            list(&[
+                pane_cwd("wE:p1", "", true, "wE:t1", "/repo"),
+                pane_cwd("wC:pA", "Files", false, "wC:t2", "/repo"),
+            ]),
+        ] {
+            assert_eq!(launch_decision_tab(&j, no_resolve), "OPEN");
+        }
     }
 
     #[test]

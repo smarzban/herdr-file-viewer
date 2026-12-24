@@ -8,7 +8,7 @@
 
 use crate::controller::{
     Clipboard, Components, ContentProvider, Controller, DiffRenderMode, EditorHandoff,
-    EditorOutcome, Effects, GitService, RenderResult, RootProviders,
+    EditorOutcome, Effects, GitService, RenderResult, RootProviders, StatusResult,
 };
 use crate::editor::{EditorLauncher, SpawnError, Spawner};
 use crate::git::{self, Baseline, Status};
@@ -38,9 +38,11 @@ use std::time::{Duration, Instant};
 /// How long the input poll blocks each tick before draining finished off-thread renders, so
 /// late content appears promptly without the loop busy-spinning.
 const TICK: Duration = Duration::from_millis(50);
-/// The poll interval while the finder is indexing or matching, so a result that outlasted the
-/// keystroke's settle budget paints soon after it lands instead of up to a full `TICK` later.
-const FINDER_BUSY_TICK: Duration = Duration::from_millis(10);
+/// The poll interval while a worker owes a result, so it paints soon after it lands instead of up
+/// to a full `TICK` later. It also lets a held `j` show the files it passes: at a key-repeat rate
+/// faster than `TICK`, every wait would otherwise end in the next key, which supersedes the render
+/// that had just finished.
+const BUSY_TICK: Duration = Duration::from_millis(10);
 
 /// Per-render wall-clock budget for an external renderer before the plain-text fallback.
 const RENDER_TIMEOUT: Duration = Duration::from_secs(5);
@@ -447,8 +449,8 @@ where
             // `draw_if_needed` asked for an immediate follow-up paint (e.g. post-draw scroll
             // clamp or deferred launch zoom); poll non-blockingly so it paints right away.
             Duration::ZERO
-        } else if controller.finder_busy() {
-            FINDER_BUSY_TICK
+        } else if controller.awaiting_worker() {
+            BUSY_TICK
         } else {
             TICK
         };
@@ -619,6 +621,16 @@ impl GitService for LiveGit {
     fn changed_set(&self, baseline: Baseline) -> BTreeMap<PathBuf, Status> {
         git::changed_set(&self.repo_root, baseline, self.base_hint.as_deref())
     }
+    fn refresh(&self, baseline: Baseline) -> StatusResult {
+        let status = git::status(&self.repo_root);
+        let changed = git::changed_set_from(
+            &status,
+            &self.repo_root,
+            baseline,
+            self.base_hint.as_deref(),
+        );
+        (status, changed)
+    }
     fn diff(&self, rel_path: &Path, baseline: Baseline, full_context: bool) -> String {
         git::diff(
             &self.repo_root,
@@ -628,12 +640,42 @@ impl GitService for LiveGit {
             full_context,
         )
     }
+    fn diff_unless(
+        &self,
+        rel_path: &Path,
+        baseline: Baseline,
+        full_context: bool,
+        superseded: &dyn Fn() -> bool,
+    ) -> Option<String> {
+        git::diff_unless(
+            &self.repo_root,
+            rel_path,
+            baseline,
+            self.base_hint.as_deref(),
+            full_context,
+            superseded,
+        )
+    }
     fn diff_directory(&self, rel_dir: &Path, baseline: Baseline) -> String {
         git::diff_directory(
             &self.repo_root,
             rel_dir,
             baseline,
             self.base_hint.as_deref(),
+        )
+    }
+    fn diff_directory_unless(
+        &self,
+        rel_dir: &Path,
+        baseline: Baseline,
+        superseded: &dyn Fn() -> bool,
+    ) -> Option<String> {
+        git::diff_directory_unless(
+            &self.repo_root,
+            rel_dir,
+            baseline,
+            self.base_hint.as_deref(),
+            superseded,
         )
     }
 }
@@ -1056,8 +1098,8 @@ fn suspend_tui() -> io::Result<()> {
 
 /// Choose the baseline for a fresh controller. An absent or invalid config value arrives as
 /// `None`, so the existing root-aware default remains authoritative.
-fn initial_baseline(default: Baseline, configured: Option<Baseline>) -> Baseline {
-    configured.unwrap_or(default)
+fn initial_baseline(default: impl FnOnce() -> Baseline, configured: Option<Baseline>) -> Baseline {
+    configured.unwrap_or_else(default)
 }
 
 /// Build the initial controller from the resolved root and settings. Keeping this seam pure over
@@ -1067,7 +1109,7 @@ fn startup_controller(
     eff: &crate::config::EffectiveSettings,
     components: Components,
 ) -> Controller {
-    let baseline = initial_baseline(git::default_baseline(&resolved), eff.baseline);
+    let baseline = initial_baseline(|| git::default_baseline(&resolved), eff.baseline);
     let mut controller = Controller::new_with_changed_file_view(
         resolved,
         baseline,
@@ -1628,23 +1670,134 @@ mod tests {
     #[test]
     fn initial_baseline_uses_configured_value_or_preserves_the_context_default() {
         assert_eq!(
-            initial_baseline(Baseline::Base, None),
+            initial_baseline(|| Baseline::Base, None),
             Baseline::Base,
             "an absent or invalid config value keeps the feature-branch default"
         );
         assert_eq!(
-            initial_baseline(Baseline::Head, None),
+            initial_baseline(|| Baseline::Head, None),
             Baseline::Head,
             "an absent or invalid config value keeps the default-branch default"
         );
         assert_eq!(
-            initial_baseline(Baseline::Base, Some(Baseline::Head)),
+            initial_baseline(|| Baseline::Base, Some(Baseline::Head)),
             Baseline::Head
         );
         assert_eq!(
-            initial_baseline(Baseline::Head, Some(Baseline::Base)),
+            initial_baseline(
+                || unreachable!("the default asks git, so a configured value must not"),
+                Some(Baseline::Base)
+            ),
             Baseline::Base
         );
+    }
+
+    /// Every git process costs milliseconds at launch or on each focus-gain, so the number is part
+    /// of the behaviour: raise one of these only for a question the same step does not already
+    /// answer. Each query counts twice, for itself and for the filter inventory that must precede it.
+    /// Only this thread's commands count, so the render worker's diff is not in these numbers.
+    #[test]
+    fn git_processes_per_action_stay_at_the_number_of_distinct_questions() {
+        let repo = std::env::temp_dir().join(format!("hfv-git-count-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&repo);
+        std::fs::create_dir_all(&repo).unwrap();
+        let run = |args: &[&str]| {
+            let mut command = Command::new("git");
+            // A git hook, for one, exports these; the fixture must never write to that repository.
+            for var in [
+                "GIT_DIR",
+                "GIT_WORK_TREE",
+                "GIT_COMMON_DIR",
+                "GIT_INDEX_FILE",
+                "GIT_OBJECT_DIRECTORY",
+                "GIT_CONFIG",
+            ] {
+                command.env_remove(var);
+            }
+            let done = command
+                .args(["-c", "user.name=T", "-c", "user.email=t@example.com"])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .current_dir(&repo)
+                .status()
+                .expect("git runs");
+            assert!(done.success(), "git {args:?}");
+        };
+        std::fs::write(repo.join("a.txt"), "1\n").unwrap();
+        run(&["init", "-q", "-b", "main"]);
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "one"]);
+        run(&["branch", "develop"]);
+        std::fs::write(repo.join("b.txt"), "1\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "two"]);
+        run(&["checkout", "-q", "-b", "feature"]);
+        std::fs::write(repo.join("a.txt"), "2\n").unwrap();
+        std::fs::write(repo.join("new.txt"), "1\n").unwrap();
+
+        fn counted<T>(action: impl FnOnce() -> T) -> (T, usize) {
+            let before = git::commands_built();
+            let out = action();
+            (out, git::commands_built() - before)
+        }
+        let ctx = crate::context::LaunchContext {
+            cwd: repo.clone(),
+            ..Default::default()
+        };
+        let (resolved, n) = counted(|| root::resolve(&ctx));
+        assert_eq!(n, 2, "resolving the root is one question");
+        let (baseline, n) = counted(|| git::default_baseline(&resolved));
+        assert_eq!((baseline, n), (Baseline::Base, 4), "base branch, HEAD");
+
+        let live = LiveGit {
+            repo_root: repo.clone(),
+            base_hint: None,
+        };
+        let ((status, changed), n) = counted(|| live.refresh(Baseline::Head));
+        assert_eq!((status.len(), changed.len(), n), (2, 2, 2), "one status");
+        let ((status, changed), n) = counted(|| live.refresh(Baseline::Base));
+        assert_eq!(
+            (status.len(), changed.len(), n),
+            (2, 2, 8),
+            "status, base branch, merge-base, diff"
+        );
+        // The trait would answer for a service that cannot give up, and hold up the next preview.
+        let ((file, folder), n) = counted(|| {
+            (
+                live.diff_unless(Path::new("a.txt"), Baseline::Base, false, &|| true),
+                live.diff_directory_unless(Path::new(""), Baseline::Base, &|| true),
+            )
+        });
+        assert_eq!((file, folder, n), (None, None, 0), "nobody wants them");
+        let hinted = LiveGit {
+            repo_root: repo.clone(),
+            base_hint: Some("develop".to_string()),
+        };
+        let (_, changed) = hinted.refresh(Baseline::Base);
+        assert_eq!(changed.len(), 3, "b.txt is new since the hinted base");
+
+        let components = Components {
+            providers: Box::new({
+                let repo = repo.clone();
+                move |_| RootProviders {
+                    git: Arc::new(LiveGit {
+                        repo_root: repo.clone(),
+                        base_hint: None,
+                    }),
+                    content: Box::new(RouteContent),
+                }
+            }),
+            editor: Box::new(RouteEditor),
+            clipboard: Box::new(RouteClipboard),
+            renderers: None,
+        };
+        let (mut controller, n) = counted(|| Controller::new(resolved, Baseline::Base, components));
+        assert_eq!(n, 10, "construction is one refresh plus HEAD");
+        assert_eq!(controller.view_state().branch.as_deref(), Some("feature"));
+        let (_, n) = counted(|| controller.handle_focus_gained());
+        assert_eq!(n, 10, "so is a focus-gain");
+        drop(controller);
+        let _ = std::fs::remove_dir_all(&repo); // the render worker's last git may still hold it
     }
 
     #[test]
@@ -1797,6 +1950,143 @@ mod tests {
             },
         );
         (controller, root)
+    }
+
+    /// The short tick must end with the work it waits for. Each state here either owes a result or
+    /// looks as if it might: a selection that bumps the render sequence without a job, a reflow that
+    /// was superseded, a renderer that crashed, a search that was closed.
+    #[test]
+    fn the_loop_polls_quickly_only_while_a_worker_result_is_due() {
+        use crate::intent::Intent;
+        use ratatui::backend::TestBackend;
+        use std::sync::{Condvar, Mutex};
+
+        #[derive(Clone, Default)]
+        struct Gate(Arc<(Mutex<bool>, Condvar)>);
+        impl Gate {
+            fn set(&self, open: bool) {
+                *self.0.0.lock().unwrap() = open;
+                self.0.1.notify_all();
+            }
+            fn pass(&self) {
+                let open = self.0.0.lock().unwrap();
+                drop(self.0.1.wait_while(open, |open| !*open).unwrap());
+            }
+        }
+        struct GatedRender(Gate);
+        impl ContentProvider for GatedRender {
+            fn render(&self, path: &Path, _: ViewMode, _: Option<&str>) -> RenderResult {
+                self.0.pass();
+                assert!(!path.ends_with("crash.rs"), "a renderer that panics");
+                RenderResult {
+                    content: ratatui::text::Text::raw("body"),
+                    notices: Vec::new(),
+                    source: None,
+                }
+            }
+        }
+
+        let root = tmp("busy-tick");
+        std::fs::create_dir(root.join("a-folder")).unwrap();
+        std::fs::write(root.join("crash.rs"), "x").unwrap();
+        std::fs::write(root.join("doc.md"), "x").unwrap();
+        let gate = Gate::default();
+        let provider_gate = gate.clone();
+        let mut controller = Controller::new(
+            root::Resolved {
+                root: root.clone(),
+                is_git_repo: false,
+                repo_root: None,
+                is_worktree: false,
+                base_branch: None,
+            },
+            Baseline::Head,
+            Components {
+                providers: Box::new(move |_| RootProviders {
+                    git: Arc::new(RouteGit),
+                    content: Box::new(GatedRender(provider_gate.clone())),
+                }),
+                editor: Box::new(RouteEditor),
+                clipboard: Box::new(RouteClipboard),
+                renderers: None,
+            },
+        );
+        let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
+        let mut state = EventLoopState::new(Instant::now());
+        // How long the loop is prepared to sleep in the controller's current state.
+        let mut tick = |controller: &mut Controller| {
+            loop {
+                let mut waited = Duration::ZERO;
+                run_event_loop_step(
+                    &mut terminal,
+                    controller,
+                    &mut state,
+                    Instant::now,
+                    |wait| {
+                        waited = wait;
+                        Ok(false)
+                    },
+                    || unreachable!("no event is ever ready"),
+                )
+                .unwrap();
+                if !waited.is_zero() {
+                    return waited; // a zero wait is a follow-up paint, not a sleep
+                }
+            }
+        };
+        let settle = |controller: &mut Controller| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while controller.awaiting_worker() {
+                controller.poll();
+                assert!(Instant::now() < deadline, "the result never landed");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+
+        assert_eq!((BUSY_TICK.as_millis(), TICK.as_millis()), (10, 50));
+        // The first draw sets the pane width. Were it to come after the moves below, it would start
+        // a reflow, and that would hide a render that is not waited for.
+        assert_eq!(tick(&mut controller), TICK, "a folder is selected");
+        controller.handle(Intent::NavDown); // crash.rs
+        controller.handle(Intent::NavDown); // doc.md
+        assert_eq!(tick(&mut controller), BUSY_TICK, "a render is due");
+        gate.set(true);
+        settle(&mut controller);
+        assert_eq!(tick(&mut controller), TICK, "it landed");
+
+        gate.set(false);
+        controller.set_content_viewport(40, 10);
+        assert_eq!(tick(&mut controller), BUSY_TICK, "a reflow is due");
+        controller.handle(Intent::NavUp);
+        controller.handle(Intent::NavUp); // a-folder: a new sequence number, but no job
+        assert_eq!(tick(&mut controller), TICK, "nothing is due for a folder");
+        gate.set(true);
+        controller.handle(Intent::NavDown); // crash.rs
+        settle(&mut controller);
+        assert_eq!(
+            tick(&mut controller),
+            TICK,
+            "a crashed render has landed too"
+        );
+
+        let scan = gate.clone();
+        controller.set_project_searcher(Arc::new(move |_, _| {
+            scan.pass();
+            None
+        }));
+        gate.set(false);
+        controller.handle(Intent::OpenProjectSearch);
+        controller.handle_project_search_key(route_key(crossterm::event::KeyCode::Char('x')));
+        assert_eq!(tick(&mut controller), BUSY_TICK, "a scan is running");
+        controller.handle_project_search_key(route_key(crossterm::event::KeyCode::Esc));
+        assert_eq!(
+            tick(&mut controller),
+            TICK,
+            "closing the search ends the wait"
+        );
+        gate.set(true);
+        drop(controller);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     fn route_key(code: crossterm::event::KeyCode) -> crossterm::event::KeyEvent {
