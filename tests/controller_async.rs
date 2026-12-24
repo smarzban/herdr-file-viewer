@@ -1201,6 +1201,38 @@ fn w_flips_the_markdown_wrap_width_between_fit_and_natural() {
     await_contains(&mut ctrl, "w=Some(40):doc.md");
 }
 
+/// The wrap width a render gets depends on the view it renders, whatever the wrap setting says: only
+/// rendered markdown is laid out to it.
+#[test]
+fn only_a_rendered_markdown_job_carries_the_wrap_width() {
+    let dir = TempDir::new();
+    std::fs::write(dir.path().join("a.rs"), "x\n").unwrap();
+    std::fs::write(dir.path().join("doc.md"), "# hi\n").unwrap();
+    let widths = Arc::new(Mutex::new(Vec::new()));
+    let mut ctrl = Controller::new(
+        common::resolved(dir.path().to_path_buf(), false),
+        Baseline::Head,
+        width_probe_components(Arc::clone(&widths), 5),
+    );
+    await_contains(&mut ctrl, "a.rs");
+    ctrl.set_content_viewport(40, 10);
+    ctrl.handle(Intent::ToggleWrap); // a code file starts unwrapped, so this forces wrap on
+    let mut rendered = |intent: Intent| {
+        let seen = widths.lock().unwrap().len();
+        ctrl.handle(intent);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while widths.lock().unwrap().len() == seen {
+            assert!(Instant::now() < deadline, "{intent:?} rendered nothing");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let widths = widths.lock().unwrap();
+        widths[seen]
+    };
+    assert_eq!(rendered(Intent::Refresh), None, "code");
+    assert_eq!(rendered(Intent::NavDown), Some(40), "rendered markdown");
+    assert_eq!(rendered(Intent::CycleView), None, "markdown as source");
+}
+
 // ---- advisory test-coverage backfill (empanel round 1) ---------------------------------------
 
 /// `toggle_wrap` unconditionally calls `rerender_markdown_reflow`, which is a no-op for a
@@ -1457,6 +1489,161 @@ fn status_mode_forces_working_tree_file_diff() {
             flatten(ctrl.content())
         );
         std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// A Git stub whose directory diff goes on until it is told nobody wants it, the way a folder of
+/// thousands of new files does, and so does the diff of `stuck.rs`, the way a git that hangs does.
+struct EndlessDiffs {
+    root: PathBuf,
+    started_tx: mpsc::Sender<()>,
+    stopped_tx: mpsc::Sender<PathBuf>,
+}
+impl EndlessDiffs {
+    fn until_superseded(&self, superseded: &dyn Fn() -> bool) -> Option<String> {
+        self.started_tx.send(()).expect("test observes the start");
+        // Only bounds a failure: the test ends this by moving the selection.
+        let give_up = Instant::now() + Duration::from_secs(20);
+        while !superseded() {
+            if Instant::now() > give_up {
+                return Some("never told to stop".into());
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        self.stopped_tx
+            .send(self.root.clone())
+            .expect("test observes the stop");
+        None
+    }
+}
+impl GitService for EndlessDiffs {
+    fn status(&self) -> BTreeMap<PathBuf, Status> {
+        ["src/a.rs", "src/b.rs", "src/stuck.rs"]
+            .map(|path| (PathBuf::from(path), Status::Modified))
+            .into()
+    }
+    fn changed_set(&self, _: Baseline) -> BTreeMap<PathBuf, Status> {
+        self.status()
+    }
+    fn diff(&self, _: &Path, _: Baseline, _full: bool) -> String {
+        unreachable!("the worker asks for a diff it can abandon")
+    }
+    fn diff_unless(
+        &self,
+        rel: &Path,
+        _: Baseline,
+        _full: bool,
+        superseded: &dyn Fn() -> bool,
+    ) -> Option<String> {
+        if rel.ends_with("stuck.rs") {
+            return self.until_superseded(superseded);
+        }
+        Some(format!("FILEDIFF:{}", rel.display()))
+    }
+    fn diff_directory(&self, _: &Path, _: Baseline) -> String {
+        unreachable!("the worker asks for a diff it can abandon")
+    }
+    fn diff_directory_unless(
+        &self,
+        _: &Path,
+        _: Baseline,
+        superseded: &dyn Fn() -> bool,
+    ) -> Option<String> {
+        self.until_superseded(superseded)
+    }
+}
+
+/// Moving off a folder in the `d` view must stop its diff, not wait behind it: there is one render
+/// worker, so the next file could not show until the whole folder had been read. The same goes for a
+/// file whose diff hangs. Switching worktree
+/// stops it too, and the new root's worker stops for the next selection just as the first one did.
+#[test]
+fn leaving_a_folder_abandons_its_diff_and_shows_the_next_file() {
+    let roots = [TempDir::new(), TempDir::new()];
+    for root in &roots {
+        common::git(root.path(), &["init", "-q", "-b", "main"]);
+        std::fs::create_dir_all(root.path().join("src")).unwrap();
+        std::fs::write(root.path().join("src/a.rs"), "a\n").unwrap();
+        std::fs::write(root.path().join("src/b.rs"), "b\n").unwrap();
+        std::fs::write(root.path().join("src/stuck.rs"), "c\n").unwrap();
+    }
+    let (started_tx, started_rx) = mpsc::channel();
+    let (stopped_tx, stopped_rx) = mpsc::channel();
+    let components = Components {
+        providers: Box::new(move |resolved| RootProviders {
+            git: Arc::new(EndlessDiffs {
+                root: resolved.root.clone(),
+                started_tx: started_tx.clone(),
+                stopped_tx: stopped_tx.clone(),
+            }),
+            content: Box::new(EchoDiffContent),
+        }),
+        editor: Box::new(NoEditor),
+        clipboard: Box::new(common::RecordingClipboard::default()),
+        renderers: None,
+    };
+    let mut ctrl = Controller::new(
+        common::resolved(roots[0].path().to_path_buf(), true),
+        Baseline::Head,
+        components,
+    );
+    let select = |ctrl: &mut Controller, name: &str, step: Intent| {
+        for _ in 0..4 {
+            if ctrl.tree().selected().unwrap().path.ends_with(name) {
+                return;
+            }
+            ctrl.handle(step);
+        }
+        panic!("{name} is not in the tree");
+    };
+    let await_file = |ctrl: &mut Controller| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !ctrl
+            .tree()
+            .visible_nodes()
+            .iter()
+            .any(|row| row.path.ends_with("src/a.rs"))
+        {
+            assert!(Instant::now() < deadline, "the changed files never came");
+            ctrl.poll();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let started = || {
+        started_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the folder's diff is running")
+    };
+    for (visit, root) in roots.iter().enumerate() {
+        if visit > 0 {
+            let old_root = ctrl.root().to_path_buf();
+            // Every earlier diff has said so by now: the one still running came after them.
+            while stopped_rx.try_recv().is_ok() {}
+            ctrl.re_root(root.path());
+            while stopped_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the old root's folder diff is told to stop")
+                != old_root
+            {}
+            await_file(&mut ctrl); // the new root's status comes in on its own thread
+        } else {
+            ctrl.handle(Intent::ToggleStatusMode);
+        }
+        select(&mut ctrl, "src", Intent::NavUp);
+        started();
+        // Twice in a row, so stopping one diff leaves the worker able to stop the next.
+        for file in ["a.rs", "b.rs"] {
+            select(&mut ctrl, file, Intent::NavDown);
+            await_contains(&mut ctrl, &format!("diff=FILEDIFF:src/{file}"));
+            select(&mut ctrl, "src", Intent::NavUp);
+            started();
+        }
+        select(&mut ctrl, "stuck.rs", Intent::NavDown);
+        started();
+        select(&mut ctrl, "b.rs", Intent::NavUp);
+        await_contains(&mut ctrl, "diff=FILEDIFF:src/b.rs");
+        select(&mut ctrl, "src", Intent::NavUp);
+        started();
     }
 }
 
@@ -1926,5 +2113,79 @@ fn focus_gained_after_a_deletion_keeps_a_queued_go_to_line_or_line_select() {
         assert_eq!(ctrl.render_seq(), seq + 1, "the pane catches up");
         started_rx.recv().expect("the catch-up render starts");
         release_tx.send(()).expect("release the catch-up");
+    }
+}
+
+/// `L` on a rendered view queues line-select for the source render it dispatches. A modal opened
+/// before that render lands owns the keyboard, so the landing must leave it, and any text already
+/// typed into it, alone. The gate holds the source render open so the modal is always the newer.
+#[test]
+fn a_queued_line_select_never_replaces_a_modal_opened_while_its_render_is_in_flight() {
+    let openers = [
+        Intent::AddAnnotation,
+        Intent::ShowAnnotations,
+        Intent::OpenFinder,
+        Intent::OpenProjectSearch,
+        Intent::OpenSearch,
+        Intent::ShowHelp,
+    ];
+    for opener in openers {
+        let dir = TempDir::new();
+        std::fs::write(dir.path().join("doc.md"), "x\n").unwrap();
+        let (started_tx, started_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let components = Components {
+            providers: Box::new(move |_resolved| RootProviders {
+                git: Arc::new(NoGit),
+                content: Box::new(GatedLines {
+                    started_tx: started_tx.clone(),
+                    release_rx: Arc::clone(&release_rx),
+                }),
+            }),
+            editor: Box::new(NoEditor),
+            clipboard: Box::new(common::RecordingClipboard::default()),
+            renderers: None,
+        };
+        let mut ctrl = Controller::new(
+            common::resolved(dir.path().to_path_buf(), false),
+            Baseline::Head,
+            components,
+        );
+        started_rx.recv().expect("the launch render starts");
+        release_tx.send(()).expect("release the launch render");
+        await_contains(&mut ctrl, "L0");
+
+        ctrl.enter_line_select_at_top();
+        started_rx.recv().expect("the source render is held open");
+        ctrl.handle(opener);
+        if opener == Intent::AddAnnotation {
+            for c in "note".chars() {
+                ctrl.handle_annotation_editor_key(key(KeyCode::Char(c)));
+            }
+        }
+        let modal_open = |c: &Controller| match opener {
+            Intent::AddAnnotation => c.annotation_editor().is_some_and(|e| e.text() == "note"),
+            Intent::ShowAnnotations => c.annotation_list().is_some(),
+            Intent::OpenFinder => c.finder_open(),
+            Intent::OpenProjectSearch => c.project_search_open(),
+            Intent::OpenSearch => c.prompt_open(),
+            Intent::ShowHelp => c.help_open(),
+            _ => unreachable!(),
+        };
+        assert!(
+            modal_open(&ctrl),
+            "precondition: {opener:?} opened its modal"
+        );
+
+        release_tx.send(()).expect("release the source render");
+        await_contains(&mut ctrl, "L0");
+        assert!(
+            modal_open(&ctrl),
+            "{opener:?}: the landing render replaced the open modal"
+        );
+        assert!(!ctrl.line_select_active(), "{opener:?}");
+        // Left queued, the entry would hold the preview for good: no reload, no reflow.
+        assert!(!ctrl.line_select_pending(), "{opener:?}: the entry stayed");
     }
 }
