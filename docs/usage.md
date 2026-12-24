@@ -465,7 +465,8 @@ commands are [configurable](configuration.md).
 Press `W` to re-root the viewer at **another git worktree** of the repo without relaunching. It
 opens a picker that marks the current worktree and pre-selects the one a herdr agent is working in,
 so you can jump straight to an agent's checkout. `↑`/`↓` move, `Enter` switches, `Esc` cancels.
-Read-only: it changes only *what you're viewing*, never the branch or any files.
+Read-only: it changes only *what you're viewing*, never the branch or any files. When herdr does not
+answer within 5 seconds, the picker opens without the agents.
 
 ## In-app help
 

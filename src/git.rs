@@ -651,6 +651,13 @@ fn base_git_command(repo_root: &Path) -> Command {
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_ALLOW_PROTOCOL", "")
         .env("GIT_TERMINAL_PROMPT", "0")
+        // Every path the viewer passes names one file or directory. Git would otherwise read
+        // `[`, `*`, `?` and a leading `:` in it as a pattern, and answer for a different file.
+        // Git refuses to run with this mode and an inherited glob or icase mode, so those go.
+        .env("GIT_LITERAL_PATHSPECS", "1")
+        .env_remove("GIT_GLOB_PATHSPECS")
+        .env_remove("GIT_NOGLOB_PATHSPECS")
+        .env_remove("GIT_ICASE_PATHSPECS")
         // Drop inherited repo-redirecting env so queries resolve against `-C <repo>`, not
         // a GIT_DIR/GIT_WORK_TREE the viewer happened to be launched with, and drop `GIT_CONFIG`
         // so `git config` (the filter inventory) consults the same config sources as
@@ -1141,6 +1148,7 @@ mod tests {
             ("GIT_NO_LAZY_FETCH", "1"),
             ("GIT_ALLOW_PROTOCOL", ""),
             ("GIT_TERMINAL_PROMPT", "0"),
+            ("GIT_LITERAL_PATHSPECS", "1"),
         ] {
             assert!(
                 envs.iter()
@@ -1155,6 +1163,9 @@ mod tests {
             "GIT_INDEX_FILE",
             "GIT_OBJECT_DIRECTORY",
             "GIT_CONFIG",
+            "GIT_GLOB_PATHSPECS",
+            "GIT_NOGLOB_PATHSPECS",
+            "GIT_ICASE_PATHSPECS",
         ] {
             assert!(
                 envs.iter().any(|(k, v)| k == var && v.is_none()),

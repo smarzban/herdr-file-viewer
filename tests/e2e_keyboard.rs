@@ -409,6 +409,34 @@ fn every_keyboard_function_drives_the_viewer_and_it_exits_cleanly() {
     }
 }
 
+/// The viewer asks herdr on its input thread. A herdr that never answers must cost it five seconds,
+/// after which the picker opens from git alone, and not freeze it for good.
+#[test]
+fn a_herdr_that_hangs_does_not_freeze_the_worktree_picker() {
+    use std::os::unix::fs::PermissionsExt;
+    let repo = TempDir::new();
+    init_repo_with_commit(repo.path());
+    let tools = TempDir::new();
+    let herdr = tools.path().join("fake-herdr");
+    // Far longer than the test waits below; `exec`, so that giving up ends the sleep itself.
+    std::fs::write(&herdr, "#!/bin/sh\nexec sleep 120\n").unwrap();
+    std::fs::set_permissions(&herdr, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut cmd = viewer_command(repo.path());
+    cmd.env("HERDR_BIN_PATH", &herdr);
+    let mut s = Session::spawn(cmd).expect("spawn the viewer in a pty");
+    s.set_expect_timeout(Some(Duration::from_secs(30)));
+    s.expect("seed.txt").expect("the tree is up");
+    s.send("W").expect("open the picker");
+    s.expect("Switch worktree")
+        .expect("the picker opens although herdr never answers");
+    // One press closes the picker, the next the viewer, sent apart so neither is merged.
+    s.send("q").expect("close the picker");
+    std::thread::sleep(Duration::from_millis(150));
+    s.send("q").expect("quit");
+    s.expect(Eof).expect("the viewer still takes keys");
+}
+
 /// M-1 (AC-5's e2e oracle): the worktree picker is fully keyboard-operable end to end. We
 /// open it (`W`), confirm the overlay renders (its `Switch worktree` title — a stable,
 /// blank-cell anchor, proving AC-1/AC-5), `Esc` to cancel (AC-6), then re-open, navigate

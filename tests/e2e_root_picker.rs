@@ -85,6 +85,30 @@ fn tab_completes_and_enter_opens_a_viewer_tab_rooted_there() {
     assert_eq!(argv, expected);
 }
 
+/// herdr can open the pane long after the viewer would have given up on an answer. The picker must
+/// wait for it: calling that a failure would leave the popup open, and the next Enter, which may have
+/// been pressed meanwhile, would open a second viewer.
+#[test]
+fn a_herdr_that_answers_late_opens_one_viewer() {
+    let home = TempDir::new();
+    let tools = TempDir::new();
+    std::fs::create_dir_all(home.path().join("beta")).unwrap();
+    let opened = tools.path().join("opened.txt");
+    let herdr = tools.path().join("fake-herdr");
+    // One second past the viewer's own limit of five.
+    let script = format!(
+        "#!/bin/sh\necho opened >> '{}'\nsleep 6\n",
+        opened.display()
+    );
+    std::fs::write(&herdr, script).unwrap();
+    std::fs::set_permissions(&herdr, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut s = picker_session(home.path(), &herdr, tools.path(), None);
+    s.send("beta\r\r").unwrap();
+    assert_clean_exit(&mut s);
+    assert_eq!(std::fs::read_to_string(&opened).unwrap(), "opened\n");
+}
+
 #[test]
 fn default_placement_opens_a_split_in_the_configured_direction() {
     let home = TempDir::new();
