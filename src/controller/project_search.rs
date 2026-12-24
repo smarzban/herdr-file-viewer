@@ -124,7 +124,7 @@ impl Controller {
         if self.project_search_tx.send(job).is_err()
             && let Some(state) = self.modal.project_search_mut()
         {
-            state.apply(crate::repo_search::SearchOutput::default(), true);
+            state.fail(); // the worker is gone
         }
     }
 

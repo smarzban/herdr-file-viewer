@@ -1960,3 +1960,77 @@ fn focus_gained_after_a_deletion_keeps_a_queued_go_to_line_or_line_select() {
         release_tx.send(()).expect("release the catch-up");
     }
 }
+
+/// `L` on a rendered view queues line-select for the source render it dispatches. A modal opened
+/// before that render lands owns the keyboard, so the landing must leave it, and any text already
+/// typed into it, alone. The gate holds the source render open so the modal is always the newer.
+#[test]
+fn a_queued_line_select_never_replaces_a_modal_opened_while_its_render_is_in_flight() {
+    let openers = [
+        Intent::AddAnnotation,
+        Intent::ShowAnnotations,
+        Intent::OpenFinder,
+        Intent::OpenProjectSearch,
+        Intent::OpenSearch,
+        Intent::ShowHelp,
+    ];
+    for opener in openers {
+        let dir = TempDir::new();
+        std::fs::write(dir.path().join("doc.md"), "x\n").unwrap();
+        let (started_tx, started_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let components = Components {
+            providers: Box::new(move |_resolved| RootProviders {
+                git: Arc::new(NoGit),
+                content: Box::new(GatedLines {
+                    started_tx: started_tx.clone(),
+                    release_rx: Arc::clone(&release_rx),
+                }),
+            }),
+            editor: Box::new(NoEditor),
+            clipboard: Box::new(common::RecordingClipboard::default()),
+            renderers: None,
+        };
+        let mut ctrl = Controller::new(
+            common::resolved(dir.path().to_path_buf(), false),
+            Baseline::Head,
+            components,
+        );
+        started_rx.recv().expect("the launch render starts");
+        release_tx.send(()).expect("release the launch render");
+        await_contains(&mut ctrl, "L0");
+
+        ctrl.enter_line_select_at_top();
+        started_rx.recv().expect("the source render is held open");
+        ctrl.handle(opener);
+        if opener == Intent::AddAnnotation {
+            for c in "note".chars() {
+                ctrl.handle_annotation_editor_key(key(KeyCode::Char(c)));
+            }
+        }
+        let modal_open = |c: &Controller| match opener {
+            Intent::AddAnnotation => c.annotation_editor().is_some_and(|e| e.text() == "note"),
+            Intent::ShowAnnotations => c.annotation_list().is_some(),
+            Intent::OpenFinder => c.finder_open(),
+            Intent::OpenProjectSearch => c.project_search_open(),
+            Intent::OpenSearch => c.prompt_open(),
+            Intent::ShowHelp => c.help_open(),
+            _ => unreachable!(),
+        };
+        assert!(
+            modal_open(&ctrl),
+            "precondition: {opener:?} opened its modal"
+        );
+
+        release_tx.send(()).expect("release the source render");
+        await_contains(&mut ctrl, "L0");
+        assert!(
+            modal_open(&ctrl),
+            "{opener:?}: the landing render replaced the open modal"
+        );
+        assert!(!ctrl.line_select_active(), "{opener:?}");
+        // Left queued, the entry would hold the preview for good: no reload, no reflow.
+        assert!(!ctrl.line_select_pending(), "{opener:?}: the entry stayed");
+    }
+}
