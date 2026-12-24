@@ -1076,11 +1076,13 @@ impl ContentProvider for LengthByName {
             Some("wide") => lines.push("x".repeat(200)),
             Some("fill") => lines.extend((1..12).map(|_| "x".repeat(width.unwrap_or(0).into()))),
             Some("wrap") => lines.extend((1..10).map(|_| "x".repeat(60))),
-            // Fills its rows, which are too many until the pane is zoomed. Then they just fit.
-            Some("fold") => {
+            // Fills its rows, which are too many until the pane is zoomed. Then they just fit, or
+            // with room to spare.
+            Some(kind @ ("fold" | "room")) => {
                 let given = width.unwrap();
                 let rows = match given {
                     ..80 => 40,
+                    _ if kind == "room" => PANE_ROWS - 2,
                     _ if given < all_columns => PANE_ROWS + 1,
                     _ => PANE_ROWS,
                 };
@@ -1832,9 +1834,9 @@ fn a_resize_renders_once_and_hiding_the_pane_renders_nothing() {
 fn a_resize_during_a_line_selection_is_made_up_for_after_it() {
     for (columns, expected) in [(130, 1), (100, 0)] {
         // Wrapped, it is too long for the first pane and not for the wider one.
-        let mut frames = FrameLoop::launch(&["a.rs", "fold.rs"], 100, true);
+        let mut frames = FrameLoop::launch(&["a.rs", "room.rs"], 100, true);
         frames.ctrl.handle(Intent::ToggleWrap);
-        frames.select("fold.rs");
+        frames.select("room.rs");
         assert!(frames.has_scrollbar());
         frames.ctrl.set_background_refresh(true);
         let git_held = Arc::clone(&frames.git_held);
@@ -1857,7 +1859,7 @@ fn a_resize_during_a_line_selection_is_made_up_for_after_it() {
 
         let (renders, _) = frames.cost(|frames| frames.ctrl.exit_line_select());
         assert_eq!(renders, expected, "at {columns} columns");
-        frames.assert_laid_out_as_drawn("fold.rs");
+        frames.assert_laid_out_as_drawn("room.rs");
         assert_eq!(frames.has_scrollbar(), columns == 100);
     }
 }
