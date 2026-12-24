@@ -257,10 +257,11 @@ fn every_keyboard_function_drives_the_viewer_and_it_exits_cleanly() {
     ] {
         s.send(key).expect("send key");
     }
-    // The editor hand-off suspends/resumes the terminal; this is the terminal-resume settle
-    // (raw-mode re-entry after the editor returns), not a screen-paint wait — `true` exits
-    // instantly and there's no new stable screen content to `expect` for. Keep the short sleep.
-    std::thread::sleep(Duration::from_millis(200));
+    // While the editor has the terminal, a key is not the viewer's to read, and macOS does not tell
+    // it about that key afterwards. The viewer takes raw mode back first and then switches to the
+    // alternate screen, so seeing that switch means `q` will be read.
+    s.expect("\x1b[?1049h")
+        .expect("the viewer has the terminal back after the editor");
 
     // The close key returns control and exits cleanly (AC-20).
     s.send("q").expect("send close");
