@@ -603,8 +603,11 @@ impl RenderJob {
             return run(self.width);
         };
         let height = usize::from(pane.height);
-        let rows_to_fit =
-            |laid_out: &LaidOut| pane.rows_to_fit(&laid_out.result, self.presentation);
+        // `None` when nobody wants the file any more: counting the rows of a long one takes a while,
+        // and the next preview waits for it. That is asked once more before a second run.
+        let rows_to_fit = |laid_out: &LaidOut| {
+            (!superseded()).then(|| pane.rows_to_fit(&laid_out.result, self.presentation))
+        };
         // A renderer that failed or stalled is not waited for again, and a file cut short says little
         // about its length.
         let noticed = |laid_out: &LaidOut| !laid_out.result.notices.is_empty();
@@ -617,19 +620,23 @@ impl RenderJob {
             if noticed(&narrow) {
                 return narrow;
             }
-            let at_least = rows_to_fit(&narrow).div_ceil(self.most_rows_saved());
+            let Some(rows) = rows_to_fit(&narrow) else {
+                return narrow;
+            };
+            let at_least = rows.div_ceil(self.most_rows_saved());
             if at_least > height {
                 return LaidOut {
                     rows_for_all_columns: Some(at_least),
                     ..narrow
                 };
             }
-            // Asked last: counting the rows of a long file takes a while too.
             if superseded() {
                 return narrow;
             }
             let whole = run(Some(pane.full));
-            let needed = rows_to_fit(&whole);
+            let Some(needed) = rows_to_fit(&whole) else {
+                return narrow;
+            };
             if needed <= height && !noticed(&whole) {
                 return whole;
             }
@@ -639,13 +646,15 @@ impl RenderJob {
             }
         } else {
             let whole = run(Some(pane.full));
-            let needed = rows_to_fit(&whole);
-            if noticed(&whole) || needed <= height || superseded() {
+            if noticed(&whole) {
                 return whole;
             }
-            LaidOut {
-                rows_for_all_columns: Some(needed),
-                ..run(Some(pane.beside_bar))
+            match rows_to_fit(&whole) {
+                Some(needed) if needed > height && !superseded() => LaidOut {
+                    rows_for_all_columns: Some(needed),
+                    ..run(Some(pane.beside_bar))
+                },
+                _ => whole,
             }
         }
     }
@@ -711,6 +720,8 @@ impl PaneFit {
     /// The rows a pane needs to show `result` in all of its columns without a scrollbar, its notices
     /// included, by the rule the Presenter goes by.
     fn rows_to_fit(&self, result: &RenderResult, presentation: PreviewPresentation) -> usize {
+        #[cfg(test)]
+        tests::ROW_COUNTS.set(tests::ROW_COUNTS.get() + 1);
         let (lines, wrap) = (&result.content.lines, presentation.wrap());
         // Without measuring all of a file that is far too long as it is.
         let long = lines.len() > 2 * usize::from(self.height);
@@ -4650,6 +4661,11 @@ mod tests {
     use crate::config::KeySpec;
     use crate::input;
 
+    thread_local! {
+        /// How often this thread has counted the rows of a render.
+        pub(super) static ROW_COUNTS: Cell<usize> = const { Cell::new(0) };
+    }
+
     /// A no-op Git Service stub (`is_git_repo = false` below means it is never actually queried).
     struct StubGit;
     impl GitService for StubGit {
@@ -5374,10 +5390,9 @@ mod tests {
         let md = (ViewMode::RenderedMarkdown, DiffRenderMode::Delta, true);
         let side = (ViewMode::Diff, DiffRenderMode::DeltaSideBySide, true);
         let unified = (ViewMode::Diff, DiffRenderMode::Delta, false);
-        // The widths tried in order, the one it settles on, and what it learnt.
-        let find = |outcome: &Outcome, view, first, raw_diff: Option<&String>, superseded: bool| {
+        let job = |view, first| {
             let (mode, diff_render_mode, wrap) = view;
-            let job = RenderJob {
+            RenderJob {
                 seq: 1,
                 path: PathBuf::from("/none/a.md"),
                 root: PathBuf::from("/none"),
@@ -5395,7 +5410,11 @@ mod tests {
                 }),
                 diff_render_mode,
                 presentation: PreviewPresentation::new(mode, wrap, true),
-            };
+            }
+        };
+        // The widths tried in order, the one it settles on, and what it learnt.
+        let find = |outcome: &Outcome, view, first, raw_diff: Option<&String>, superseded: bool| {
+            let job = job(view, first);
             let content = Recorded(outcome, RefCell::default());
             let raw_diff = raw_diff.map(String::as_str);
             let laid_out = job.render(&content, raw_diff, &|| superseded);
@@ -5433,6 +5452,25 @@ mod tests {
         // Nobody waits for the second run any more.
         assert_eq!(find(&long, md, full, None, true), "[80] -> 80");
         assert_eq!(find(&fits, md, narrow, None, true), "[78] -> 78");
+
+        // Nor for the rows of a file to be counted. From which question on it is no longer wanted, the
+        // runs made and how many of them were counted.
+        let abandoned = |outcome: &Outcome, first, from: usize| {
+            let (content, asked) = (Recorded(outcome, RefCell::default()), Cell::new(0));
+            let before = ROW_COUNTS.get();
+            job(md, first).render(&content, None, &|| {
+                asked.set(asked.get() + 1);
+                asked.get() >= from
+            });
+            (content.1.into_inner(), ROW_COUNTS.get() - before)
+        };
+        assert_eq!(abandoned(&fits, narrow, 1), (vec![78], 0));
+        assert_eq!(abandoned(&fits, narrow, 2), (vec![78], 1));
+        assert_eq!(abandoned(&fits, narrow, 3), (vec![78, 80], 1));
+        assert_eq!(abandoned(&fits, narrow, 4), (vec![78, 80], 2));
+        assert_eq!(abandoned(&long, full, 1), (vec![80], 0));
+        assert_eq!(abandoned(&long, full, 2), (vec![80], 1));
+        assert_eq!(abandoned(&long, full, 3), (vec![80, 78], 1));
 
         // A first run that failed is not repeated. One that failed second never takes the place of a
         // good one that fits, and its notice takes a row too.
