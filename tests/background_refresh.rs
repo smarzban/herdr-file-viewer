@@ -700,8 +700,16 @@ impl OnBranches {
 
     /// Refocus, with git reading its state and then holding on to the answer.
     fn refocus_with_git_held(&mut self) {
+        self.refresh_with_git_held(None);
+    }
+
+    /// The same for a key, or for refocusing without one.
+    fn refresh_with_git_held(&mut self, key: Option<Intent>) {
         self.hold.store(true, Ordering::SeqCst);
-        self.ctrl.handle_focus_gained();
+        match key {
+            Some(intent) => self.ctrl.handle(intent),
+            None => self.ctrl.handle_focus_gained(),
+        };
         let running = self.git_is_running.recv_timeout(PATIENCE);
         running.expect("git is asked");
     }
@@ -721,39 +729,41 @@ impl OnBranches {
 /// document names the right one all the same: a pin made of it meanwhile keeps that name for good.
 #[test]
 fn a_file_reloaded_before_git_answers_names_the_new_branch_and_so_does_its_pin() {
-    let mut repo = OnBranches::new("feature, longer\n", None, Box::new(Lines));
-    common::git(repo.dir.path(), &["checkout", "-q", "feature"]);
-    repo.refocus_with_git_held();
-    repo.until_the_file_is_from("feature");
-    assert!(
-        repo.ctrl.status_refresh_pending(),
-        "git has not answered yet"
-    );
-    repo.ctrl.handle(Intent::PinPreview);
+    for key in [None, Some(Intent::Refresh)] {
+        let mut repo = OnBranches::new("feature, longer\n", None, Box::new(Lines));
+        common::git(repo.dir.path(), &["checkout", "-q", "feature"]);
+        repo.refresh_with_git_held(key);
+        repo.until_the_file_is_from("feature");
+        assert!(
+            repo.ctrl.status_refresh_pending(),
+            "git has not answered yet"
+        );
+        repo.ctrl.handle(Intent::PinPreview);
 
-    // The file is what the viewer last read, however often it is looked at until git answers.
-    let renders = repo.ctrl.render_seq();
-    repo.ctrl.handle_focus_gained();
-    repo.ctrl.handle_focus_gained();
-    assert_eq!(repo.ctrl.render_seq(), renders);
+        // The file is what the viewer last read, however often it is looked at until git answers.
+        let renders = repo.ctrl.render_seq();
+        repo.ctrl.handle_focus_gained();
+        repo.ctrl.handle_focus_gained();
+        assert_eq!(repo.ctrl.render_seq(), renders);
 
-    repo.hold.store(false, Ordering::SeqCst);
-    repo.release.send(()).unwrap();
-    settle(&mut repo.ctrl);
-    let view = repo.ctrl.view_state();
-    assert_eq!(view.branch.as_deref(), Some("feature"));
-    assert_eq!(
-        repo.ctrl.render_seq(),
-        renders,
-        "nothing was left to correct"
-    );
-    let pinned = view.pinned.expect("the pin stays").origin.unwrap();
-    assert_eq!(pinned.branch(), &BranchState::Named("feature".into()));
-    repo.ctrl.handle(Intent::PinPreview);
-    assert!(
-        repo.ctrl.view_state().pinned.is_none(),
-        "it is the same file"
-    );
+        repo.hold.store(false, Ordering::SeqCst);
+        repo.release.send(()).unwrap();
+        settle(&mut repo.ctrl);
+        let view = repo.ctrl.view_state();
+        assert_eq!(view.branch.as_deref(), Some("feature"));
+        assert_eq!(
+            repo.ctrl.render_seq(),
+            renders,
+            "nothing was left to correct"
+        );
+        let pinned = view.pinned.expect("the pin stays").origin.unwrap();
+        assert_eq!(pinned.branch(), &BranchState::Named("feature".into()));
+        repo.ctrl.handle(Intent::PinPreview);
+        assert!(
+            repo.ctrl.view_state().pinned.is_none(),
+            "it is the same file"
+        );
+    }
 }
 
 /// A file that is the same on both branches is not read again at first, as nothing about it tells
