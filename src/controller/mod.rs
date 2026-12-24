@@ -600,7 +600,7 @@ impl RenderJob {
         };
         if likely_long {
             let narrow = run(Some(pane.beside_bar));
-            if noticed(&narrow) || superseded() {
+            if noticed(&narrow) {
                 return narrow;
             }
             let at_least = rows_to_fit(&narrow).div_ceil(self.most_rows_saved());
@@ -609,6 +609,10 @@ impl RenderJob {
                     rows_for_all_columns: Some(at_least),
                     ..narrow
                 };
+            }
+            // Asked last: counting the rows of a long file takes a while too.
+            if superseded() {
+                return narrow;
             }
             let whole = run(Some(pane.full));
             let needed = rows_to_fit(&whole);
@@ -4088,7 +4092,8 @@ impl Controller {
     }
 
     /// Re-render a width-sensitive selection for the pane, or for the `corrected` width. A file that is
-    /// to get all of the columns keeps what it has until it is known to fit in them.
+    /// to get all of the columns keeps what it has until it is known to fit in them, unless its
+    /// renderer fails there: then one more correction brings the narrower layout back.
     fn rerender_for_width(&mut self, corrected: Option<u16>) {
         let Some(node) = self.tree.selected() else {
             return;
