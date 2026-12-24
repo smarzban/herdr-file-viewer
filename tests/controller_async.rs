@@ -1201,6 +1201,38 @@ fn w_flips_the_markdown_wrap_width_between_fit_and_natural() {
     await_contains(&mut ctrl, "w=Some(40):doc.md");
 }
 
+/// The wrap width a render gets depends on the view it renders, whatever the wrap setting says: only
+/// rendered markdown is laid out to it.
+#[test]
+fn only_a_rendered_markdown_job_carries_the_wrap_width() {
+    let dir = TempDir::new();
+    std::fs::write(dir.path().join("a.rs"), "x\n").unwrap();
+    std::fs::write(dir.path().join("doc.md"), "# hi\n").unwrap();
+    let widths = Arc::new(Mutex::new(Vec::new()));
+    let mut ctrl = Controller::new(
+        common::resolved(dir.path().to_path_buf(), false),
+        Baseline::Head,
+        width_probe_components(Arc::clone(&widths), 5),
+    );
+    await_contains(&mut ctrl, "a.rs");
+    ctrl.set_content_viewport(40, 10);
+    ctrl.handle(Intent::ToggleWrap); // a code file starts unwrapped, so this forces wrap on
+    let mut rendered = |intent: Intent| {
+        let seen = widths.lock().unwrap().len();
+        ctrl.handle(intent);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while widths.lock().unwrap().len() == seen {
+            assert!(Instant::now() < deadline, "{intent:?} rendered nothing");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let widths = widths.lock().unwrap();
+        widths[seen]
+    };
+    assert_eq!(rendered(Intent::Refresh), None, "code");
+    assert_eq!(rendered(Intent::NavDown), Some(40), "rendered markdown");
+    assert_eq!(rendered(Intent::CycleView), None, "markdown as source");
+}
+
 // ---- advisory test-coverage backfill (empanel round 1) ---------------------------------------
 
 /// `toggle_wrap` unconditionally calls `rerender_markdown_reflow`, which is a no-op for a

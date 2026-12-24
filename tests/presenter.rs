@@ -7,13 +7,14 @@ use herdr_file_viewer::presenter::{
     AnnotationEditorKind, AnnotationEditorView, AnnotationIndicatorsView, AnnotationOverviewView,
     AnnotationRowView, AnnotationTargetView, CharSelView, ContentSearch, DiscardConfirmView,
     FinderKind, FinderView, FlashLine, Focus, HelpView, LineSelectView, PickerRowView, PickerView,
-    PreviewProjection, ViewState, draw,
+    PreviewProjection, ViewState, draw, geometry,
 };
 use herdr_file_viewer::render::to_text;
 use herdr_file_viewer::search::Match;
 use herdr_file_viewer::tree::{Node, NodeKind};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
+use ratatui::layout::Rect;
 use std::path::PathBuf;
 
 fn node(path: &str, kind: NodeKind, depth: usize, expanded: bool, status: Option<Status>) -> Node {
@@ -4783,4 +4784,80 @@ fn a_compacted_directory_row_renders_its_chain_label() {
         frame.contains("App.java"),
         "its child still renders one level in\n{frame}"
     );
+}
+
+/// Only the rows on screen are built, so a scrolled tree must show exactly the rows a pane tall
+/// enough for all of them shows at the same place, wide characters and sideways scroll included.
+#[test]
+fn a_scrolled_tree_paints_the_same_rows_as_an_unscrolled_one() {
+    const WIDTH: u16 = 60;
+    let mut state = sample_state();
+    state.nodes = (0..60)
+        .map(|i| {
+            let name = format!("/r/{i:02}-漢字-{}", "x".repeat(i));
+            let kind = if i % 4 == 0 {
+                NodeKind::Dir
+            } else {
+                NodeKind::File
+            };
+            node(&name, kind, i % 5, false, None)
+        })
+        .collect();
+    let paint = |state: &ViewState, height: u16| {
+        let mut terminal = Terminal::new(TestBackend::new(WIDTH, height)).unwrap();
+        terminal
+            .draw(|f| {
+                draw(f, state);
+            })
+            .unwrap();
+        let geometry = geometry(Rect::new(0, 0, WIDTH, height), state);
+        (terminal.backend().buffer().clone(), geometry)
+    };
+    for hscroll in [0, 3, 8] {
+        state.tree_hscroll = hscroll;
+        for cursor in [0, 9, 10, 31, 58, 59] {
+            state.selected = cursor;
+            let (tall, tall_geometry) = paint(&state, 80);
+            let (short, short_geometry) = paint(&state, 14);
+            let (whole, window) = (
+                tall_geometry.tree_inner.unwrap(),
+                short_geometry.tree_inner.unwrap(),
+            );
+            assert!(whole.height >= 60, "precondition: nothing scrolls");
+            assert!(window.height < 60, "precondition: this one does");
+            let offset = short_geometry.tree_scroll;
+            for y in 0..window.height {
+                for x in 0..window.width {
+                    assert_eq!(
+                        short[(window.x + x, window.y + y)],
+                        tall[(whole.x + x, whole.y + offset + y)],
+                        "cursor {cursor}, hscroll {hscroll}, row {y}, column {x}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Scroll offsets are 16 bits wide, so a longer tree stops scrolling there. What is drawn must stop
+/// at the same row that the geometry reports, or a click would open another file.
+#[test]
+fn a_tree_longer_than_the_scroll_range_draws_the_rows_it_reports() {
+    let mut state = sample_state();
+    state.nodes = (0..66_000)
+        .map(|i| node(&format!("/r/n{i}"), NodeKind::File, 0, false, None))
+        .collect();
+    state.selected = 65_999;
+    let area = Rect::new(0, 0, 60, 14);
+    let reported = geometry(area, &state).tree_scroll;
+    assert_eq!(reported, u16::MAX);
+    let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+    terminal
+        .draw(|f| {
+            draw(f, &state);
+        })
+        .unwrap();
+    let frame = terminal.backend().to_string();
+    let first = frame.lines().nth(1).expect("the first tree row");
+    assert!(first.contains(&format!("n{reported} ")), "{first}");
 }
