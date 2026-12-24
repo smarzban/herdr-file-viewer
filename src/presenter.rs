@@ -628,8 +628,12 @@ fn bar_layout(inner: Rect, vbar: bool, hbar: bool) -> (Rect, Option<Rect>, Optio
     let text = Rect {
         x: inner.x,
         y: inner.y,
-        width: inner.width.saturating_sub(if vbar { 2 } else { 0 }),
-        height: inner.height.saturating_sub(if hbar { 2 } else { 0 }),
+        width: inner
+            .width
+            .saturating_sub(if vbar { SCROLLBAR_COLUMNS } else { 0 }),
+        height: inner
+            .height
+            .saturating_sub(if hbar { SIDEWAYS_BAR_ROWS } else { 0 }),
     };
     let vbar_rect = (vbar && inner.width > 0).then(|| Rect {
         x: inner.x + inner.width - 1,
@@ -733,6 +737,36 @@ fn content_bars(
     let needs_v = total_rows > content_area.height.saturating_sub(if h0 { 2 } else { 0 }) as usize;
     let needs_h = max_w > content_area.width.saturating_sub(if v0 { 2 } else { 0 }) as usize;
     bar_layout(content_area, needs_v, needs_h)
+}
+
+/// The columns a vertical scrollbar takes from the text beside it, gap included.
+pub(crate) const SCROLLBAR_COLUMNS: u16 = 2;
+/// The columns [`PreviewProjection::pad_left`] takes from the content pane's text.
+pub(crate) const LEFT_GAP_COLUMNS: u16 = 1;
+
+/// The rows a horizontal scrollbar takes from the text above it, gap included.
+const SIDEWAYS_BAR_ROWS: u16 = 2;
+
+/// The rows the horizontal scrollbar of such text takes in a content area `width` columns wide.
+pub(crate) fn sideways_bar_rows(max_line_width: usize, width: u16, wrap: bool) -> usize {
+    let overflows = !wrap && max_line_width > usize::from(width);
+    if overflows {
+        SIDEWAYS_BAR_ROWS.into()
+    } else {
+        0
+    }
+}
+
+/// The width text of `total_rows` rows is drawn at in a content area of `width` by `height`: all of
+/// it, or what a vertical scrollbar leaves.
+pub(crate) fn content_text_width(
+    (width, height): (u16, u16),
+    total_rows: usize,
+    max_line_width: usize,
+    wrap: bool,
+) -> u16 {
+    let area = Rect::new(0, 0, width, height);
+    content_bars(area, total_rows, max_line_width, wrap).0.width
 }
 
 /// The gutter glyph on the marker (cursor) line — a caret so the active line is visible even with
@@ -1158,7 +1192,7 @@ fn draw_tree(frame: &mut Frame, area: Rect, state: &ViewState) {
 fn content_block(preview: &PreviewProjection) -> Block<'static> {
     let block = Block::bordered();
     if preview.pad_left {
-        block.padding(Padding::left(1))
+        block.padding(Padding::left(LEFT_GAP_COLUMNS))
     } else {
         block
     }
@@ -1269,7 +1303,7 @@ fn draw_content(
     let max_width = preview.max_line_width();
     let (text, vbar, hbar) =
         content_bars(content_area, preview.rows.into(), max_width, preview.wrap);
-    // `preview.rows` was counted at the last frame's width. The text and the thumb go by this one's.
+    // `preview.rows` only decides on the scrollbar. The text and the thumb go by the rows beside it.
     let rows = preview.rows_at(text.width);
 
     if !text.is_empty() {
@@ -1529,6 +1563,15 @@ pub struct PaneGeometry {
     /// widths + `HELP_TAB_SEP`), so a click maps to the tab actually drawn. Empty when the overlay is
     /// closed. The controller hit-tests a left-click against these to switch sections (AC-10).
     pub help_tabs: Vec<(usize, Rect)>,
+}
+
+impl PaneGeometry {
+    /// The rows the content pane has under its notices, a horizontal scrollbar's included.
+    pub(crate) fn content_rows(&self) -> u16 {
+        let bottom = self.content_hbar.or(self.content_inner).map(Rect::bottom);
+        let top = self.content_inner.map(|text| text.y);
+        bottom.unwrap_or(0).saturating_sub(top.unwrap_or(0))
+    }
 }
 
 /// Compute the [`PaneGeometry`] for hit-testing the current frame — the same layout [`draw`]
