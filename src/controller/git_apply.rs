@@ -424,7 +424,7 @@ impl Controller {
 /// One answer to "what does git say now", computed off the input thread.
 pub(super) struct GitAnswer {
     state: StatusResult,
-    /// The branch and HEAD's commit, unless git could not be asked for them.
+    /// The branch and HEAD's commit, unless there was no answer about them.
     head: Option<(Option<String>, Option<String>)>,
 }
 

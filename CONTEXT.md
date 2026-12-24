@@ -15,7 +15,8 @@ Canonical vocabulary for this repo. Glossary only: no implementation detail, no 
   **pinned snapshot** exists and width permits, it shares the content area with that snapshot.
 - **pinned snapshot**: one session-only, frozen copy of a file's displayed preview, including its
   **pinned origin identity**. It does not follow later file changes or refreshes, survives a
-  **worktree switch**, and remains until replaced, explicitly unpinned, or the viewer exits.
+  **worktree switch**, and remains until replaced, explicitly unpinned, or the viewer exits. Asked for
+  before git has named the branch, it is taken once git has.
 - **pinned origin identity**: the exact `(root/worktree, branch state, root-relative path)` tuple
   captured with a **pinned snapshot**; branch state is either the captured branch name or detached.
 - **split-preview layout**: the comparison state that presents the **tree**, one **pinned snapshot**,

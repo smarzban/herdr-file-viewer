@@ -434,6 +434,8 @@ fn a_worktree_switch_does_not_wait_for_the_query_before_it() {
     session.until("z.rs Diff");
     assert_eq!(session.marker("z.rs"), Some(Status::Modified));
     assert!(session.ctrl.view_state().pinned.is_none());
+    let notice = "Not pinned: git did not name the branch";
+    assert_eq!(session.ctrl.action_notice(), Some(notice));
     session.git_is_given_up();
 }
 
@@ -848,8 +850,10 @@ fn a_file_queued_before_the_checkout_gets_the_name_of_the_branch_it_is_read_on()
     repo.refocus_with_git_held();
     assert_eq!(repo.ctrl.render_seq(), renders, "`a.rs` is still to come");
     repo.release.send(()).unwrap();
+    let deadline = Instant::now() + PATIENCE;
     while repo.ctrl.status_refresh_pending() {
         repo.ctrl.poll();
+        assert!(Instant::now() < deadline, "git's answer never came");
         std::thread::sleep(Duration::from_millis(1));
     }
     assert!(repo.ctrl.active_document().is_none(), "still on `b.rs`");
@@ -890,8 +894,7 @@ fn a_waiting_pin_is_made_or_given_up_with_a_reason() {
             "edited" => {
                 std::fs::write(repo.dir.path().join("a.rs"), "edited\n").unwrap();
                 repo.release.send(()).unwrap();
-                // What was on screen came from `main`, as far as anyone knows.
-                (None, main)
+                (Some("Not pinned: the preview has changed since"), main)
             }
             "crash" => {
                 repo.crash.store(true, Ordering::SeqCst);
@@ -913,13 +916,6 @@ fn a_waiting_pin_is_made_or_given_up_with_a_reason() {
         };
         settle(&mut repo.ctrl);
         assert_eq!(repo.ctrl.action_notice(), notice, "{end}");
-        if end == "edited" {
-            assert!(
-                repo.ctrl.view_state().pinned.is_none(),
-                "the same as before"
-            );
-            continue;
-        }
         assert_eq!(pinned_on(&repo), branch, "{end}");
         if end == "crash" || end == "refused" {
             // Git is asked once more for the next try.
@@ -1002,8 +998,8 @@ fn judge_drag_across_a_branch_only_refresh() {
     }
 }
 
-/// A preview's branch lookup has no answer, as when its one-second budget expires.
-/// The normal status query stays on the gate while the real file is read and pinned.
+/// Git has no answer about the branch while it is held, as when it hangs or takes long.
+/// The status query stays on the gate while the real file is read and pinned.
 fn pin_with_unknown_head(prior_pin: bool) {
     struct ReadFile;
     impl ContentProvider for ReadFile {

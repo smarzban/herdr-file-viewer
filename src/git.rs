@@ -805,28 +805,15 @@ pub fn head_state(repo_root: &Path) -> (Option<String>, Option<String>) {
     head_state_unless(repo_root, &|| false).unwrap_or_default()
 }
 
-/// [`head_state`] for a caller that may stop waiting for the answer: `None` once `give_up` says so,
-/// and when git could not be asked at all.
+/// [`head_state`] for a caller that may stop waiting for the answer: `None` once `give_up` says so.
 pub(crate) fn head_state_unless(
     repo_root: &Path,
     give_up: &dyn Fn() -> bool,
 ) -> Option<(Option<String>, Option<String>)> {
-    if give_up() {
-        return None;
-    }
-    let mut command = git_command(repo_root, HEAD_STATE_ARGS);
-    let captured = crate::proc::capture(&mut command, u64::MAX, give_up).ok()?;
-    if captured.success() {
-        return Some(parse_head_state(&trimmed(captured.stdout)));
-    }
-    // Git ran and found no commit or no repository. It exits otherwise when the command was refused
-    // because the filters of this repository are not known, which says nothing about HEAD.
-    (captured.status.and_then(|status| status.code()) == Some(NO_SUCH_REVISION))
-        .then_some((None, None))
+    let answer = run_bytes_unless(repo_root, HEAD_STATE_ARGS, give_up);
+    // An answer cut off half-way looks like a repository without a commit.
+    (!give_up()).then(|| answer.map_or((None, None), |out| parse_head_state(&trimmed(out))))
 }
-
-/// What `git rev-parse` exits with when HEAD has no commit yet, or there is no repository.
-const NO_SUCH_REVISION: i32 = 128;
 
 const HEAD_STATE_ARGS: &[&str] = &["rev-parse", "HEAD", "--abbrev-ref", "HEAD"];
 
@@ -1181,6 +1168,40 @@ mod tests {
             got.is_some(),
             "a readable repository config is still a complete inventory"
         );
+    }
+
+    /// Whatever keeps git from naming a branch, both ways of asking say the same: `p` pins such a
+    /// file as detached, after a background refresh as at launch. Only giving up has no answer.
+    #[test]
+    fn a_repository_that_names_no_branch_is_no_reason_to_give_up() {
+        let root = std::env::temp_dir().join(format!("hfv-no-branch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let git = |args: &[&str]| {
+            let run = Command::new("git").args(args).current_dir(&root).status();
+            assert!(run.unwrap().success(), "{args:?}");
+        };
+        let asked = |give_up: bool| (head_state(&root), head_state_unless(&root, &|| give_up));
+        let none = (None, None);
+        assert_eq!(
+            asked(false),
+            (none.clone(), Some(none.clone())),
+            "no repository"
+        );
+        git(&["init", "-q"]);
+        assert_eq!(
+            asked(false),
+            (none.clone(), Some(none.clone())),
+            "no commit"
+        );
+        std::fs::write(root.join(".git/config"), "[broken").unwrap();
+        assert!(
+            configured_filter_overrides(&root).is_none(),
+            "git is refused"
+        );
+        assert_eq!(asked(false), (none.clone(), Some(none.clone())), "refused");
+        assert_eq!(asked(true).1, None);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A repo-local `include.path` that never yields bytes used to block `git config` forever,

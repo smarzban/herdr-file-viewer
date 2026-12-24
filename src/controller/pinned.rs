@@ -67,44 +67,42 @@ impl Controller {
         let withdrawn = self.pending_pin.take().is_some_and(|pin| {
             pin.document.origin().absolute_path() == document.origin().absolute_path()
         });
-        if !self.branch_known && withdrawn {
-            self.action_notice = Some("Not pinned".into());
-            return Effects::redraw();
-        }
-        self.action_notice = Some("Pins once git has named the branch".into());
-        self.pending_pin = Some(PendingPin {
-            document,
-            interaction: self.active_interaction.clone(),
-            stamp: self.displayed_stamp.clone(),
-        });
         if self.branch_known {
-            self.settle_pending_pin();
-        } else if self.pending_git.is_none() {
-            self.request_git_state(GitRefresh::Late); // the last one got no answer
+            if document.origin().branch() == &BranchState::Unknown {
+                // The file changed while git was being asked, and its new text is on its way.
+                self.action_notice = Some("Cannot pin while preview is rendering".into());
+            } else {
+                self.toggle_pin(document, self.active_interaction.clone());
+            }
+        } else if withdrawn {
+            self.action_notice = Some("Not pinned".into());
+        } else {
+            self.action_notice = Some("Pins once git has named the branch".into());
+            self.pending_pin = Some(PendingPin {
+                document,
+                interaction: self.active_interaction.clone(),
+                stamp: self.displayed_stamp.clone(),
+            });
+            if self.pending_git.is_none() {
+                self.request_git_state(GitRefresh::Late); // the last one got no answer
+            }
         }
         Effects::redraw()
     }
 
-    /// Do what `p` was pressed for, now that git has named the branch or will not.
+    /// Do what `p` was pressed for, now that git has named the branch or will not. Without that name
+    /// the pin there was stays: whether this is the same file cannot be told.
     pub(super) fn settle_pending_pin(&mut self) {
-        let Some(PendingPin {
-            mut document,
-            interaction,
-            stamp,
-        }) = self.pending_pin.take()
-        else {
+        let Some(mut pin) = self.pending_pin.take() else {
             return;
         };
-        if let Some(branch) = stamp.and_then(|stamp| self.branch_of(&stamp)) {
-            document.set_branch(branch);
-        }
-        let named = document.origin().branch() != &BranchState::Unknown;
-        if !self.branch_known {
-            self.action_notice = Some("Not pinned: git did not name the branch".into());
-        } else if named {
-            self.toggle_pin(document, interaction);
+        if let Some(branch) = pin.stamp.and_then(|stamp| self.branch_of(&stamp)) {
+            pin.document.set_branch(branch);
+            self.toggle_pin(pin.document, pin.interaction);
+        } else if self.branch_known {
+            self.action_notice = Some("Not pinned: the preview has changed since".into());
         } else {
-            self.action_notice = Some("Not pinned: the file has changed since".into());
+            self.action_notice = Some("Not pinned: git did not name the branch".into());
         }
     }
 

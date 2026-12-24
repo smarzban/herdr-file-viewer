@@ -237,7 +237,7 @@ pub trait GitService: Send + Sync {
         Some(self.refresh(baseline))
     }
     /// The branch and HEAD's commit as they are now, or `None` when git has not said so by the time
-    /// `give_up` does, or could not be asked. The live service overrides it.
+    /// `give_up` does. The live service overrides it; one that does not has no answer.
     fn head_unless(&self, give_up: &dyn Fn() -> bool) -> Option<(Option<String>, Option<String>)> {
         let _ = give_up;
         None
@@ -1642,7 +1642,8 @@ impl Controller {
             .as_deref()
             .map_or((None, None), crate::git::head_state);
         self.branch_known = true;
-        self.pending_pin = None; // nobody asks about the old root's branch any more
+        // Nobody asks about the old root's branch any more.
+        let unpinned = self.pending_pin.take().is_some();
 
         // Reset navigation/view state (AC-13). The picker is closed on a switch (AC-13 "picker
         // is closed"); `herdr`/`our_workspace_id` are session-level and deliberately left intact.
@@ -1667,6 +1668,9 @@ impl Controller {
                 if cleared_annotations == 1 { "" } else { "s" }
             )
         });
+        if unpinned && self.action_notice.is_none() {
+            self.action_notice = Some("Not pinned: git did not name the branch".into());
+        }
         self.changed = BTreeMap::new();
         self.git_status = BTreeMap::new();
         // The diff-presentation flash is bound to the file it was raised over; drop it so a stale
