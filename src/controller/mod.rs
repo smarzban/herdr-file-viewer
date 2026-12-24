@@ -4197,11 +4197,13 @@ impl Controller {
                 // correct even if the `w` wrap override is on. A render that landed EMPTY (a zero-line
                 // body) opens nothing: the marker would otherwise fabricate a `path:1` reference to a
                 // line that does not exist — the same guard the synchronous `L` entry has (its
-                // `active_lines().is_empty()` inert branch). The pending entry is cleared either way.
+                // `active_lines().is_empty()` inert branch). Neither does one that finds a modal open:
+                // the user opened it after `L`, and replacing it would lose what they typed into it.
+                // The pending entry is cleared either way.
                 if let Some(pseq) = self.pending_line_select
                     && pseq == seq
                 {
-                    if !self.active_lines().is_empty() {
+                    if matches!(self.modal, Modal::None) && !self.active_lines().is_empty() {
                         let last = self.active_lines().len();
                         let top = self
                             .line_at_content_row(self.active_interaction.vertical_scroll as usize)
