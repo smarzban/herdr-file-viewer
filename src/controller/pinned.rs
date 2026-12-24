@@ -6,6 +6,7 @@ fn branch_label(branch: &crate::preview::BranchState) -> &str {
     match branch {
         crate::preview::BranchState::Named(name) => name,
         crate::preview::BranchState::Detached => "detached",
+        crate::preview::BranchState::Unknown => "unknown",
     }
 }
 
@@ -19,6 +20,14 @@ pub(super) struct PinnedSnapshot {
     pub(super) interaction: PreviewInteractionState,
     /// The document's wrapped rows at the pinned width, kept while that width stays the same.
     pub(super) wrap_index: RefCell<Option<Arc<WrapIndex>>>,
+}
+
+/// A document to pin once git has named its branch. Whether it replaces the pin there is or takes it
+/// away depends on that name.
+pub(super) struct PendingPin {
+    document: PreviewDocument,
+    interaction: PreviewInteractionState,
+    stamp: Option<PreviewStamp>,
 }
 
 impl Controller {
@@ -38,7 +47,9 @@ impl Controller {
 
     /// Create, replace, remove, or reject the one in-memory pinned snapshot.
     ///
-    /// It never starts a render because a pin is a clone of the already-applied document.
+    /// It never starts a render because a pin is a clone of the already-applied document. While git is
+    /// being asked which branch this is, the pin waits for the answer; asking for it once more takes
+    /// that back.
     pub fn pin_active_preview(&mut self) -> Effects {
         let Some(document) = self.active_document().cloned() else {
             self.action_notice = Some(
@@ -53,6 +64,52 @@ impl Controller {
             return Effects::redraw();
         };
 
+        let withdrawn = self.pending_pin.take().is_some_and(|pin| {
+            pin.document.origin().absolute_path() == document.origin().absolute_path()
+        });
+        if !self.branch_known && withdrawn {
+            self.action_notice = Some("Not pinned".into());
+            return Effects::redraw();
+        }
+        self.action_notice = Some("Pins once git has named the branch".into());
+        self.pending_pin = Some(PendingPin {
+            document,
+            interaction: self.active_interaction.clone(),
+            stamp: self.displayed_stamp.clone(),
+        });
+        if self.branch_known {
+            self.settle_pending_pin();
+        } else if self.pending_git.is_none() {
+            self.request_git_state(GitRefresh::Late); // the last one got no answer
+        }
+        Effects::redraw()
+    }
+
+    /// Do what `p` was pressed for, now that git has named the branch or will not.
+    pub(super) fn settle_pending_pin(&mut self) {
+        let Some(PendingPin {
+            mut document,
+            interaction,
+            stamp,
+        }) = self.pending_pin.take()
+        else {
+            return;
+        };
+        if let Some(branch) = stamp.and_then(|stamp| self.branch_of(&stamp)) {
+            document.set_branch(branch);
+        }
+        let named = document.origin().branch() != &BranchState::Unknown;
+        if !self.branch_known {
+            self.action_notice = Some("Not pinned: git did not name the branch".into());
+        } else if named {
+            self.toggle_pin(document, interaction);
+        } else {
+            self.action_notice = Some("Not pinned: the file has changed since".into());
+        }
+    }
+
+    /// Pin `document`, or take the pin away when it is of the same file on the same branch.
+    fn toggle_pin(&mut self, document: PreviewDocument, interaction: PreviewInteractionState) {
         self.action_notice = None;
         if self
             .pinned_snapshot
@@ -79,14 +136,13 @@ impl Controller {
             });
             self.pinned_snapshot = Some(PinnedSnapshot {
                 document,
-                interaction: self.active_interaction.clone(),
+                interaction,
                 wrap_index: RefCell::new(None),
             });
             if let Some((old, new)) = branch_change {
                 self.action_notice = Some(format!("Replaced pin (branch changed: {old} → {new})"));
             }
         }
-        Effects::redraw()
     }
 
     /// The rows `pin` is drawn on, laid out only from its own document and measured width.

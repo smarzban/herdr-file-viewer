@@ -332,15 +332,16 @@ The tree includes git status:
   focus, so a merge, pull, or commit you make elsewhere shows up on its own. The open file reloads
   too when it was edited, its git status changed, or, for a diff, HEAD moved (a partial commit, an
   amend), keeping your scroll position and search. If its view changes (a committed file goes from
-  diff to content) it starts from the top. An unchanged file is re-rendered only when you switched
-  branches elsewhere, so that a pin made of it names the right one, and the reload
+  diff to content) it starts from the top. An unchanged file is not re-rendered, and the reload
   waits for the next refresh while an `L` line selection (or the note being added to it) is open. If
   the file was deleted or left the filter meanwhile, the lines you are selecting stay on screen, and
   the pane moves on to the tree's new selection as soon as the selection or note closes. There is no
   background watcher: focus is the refresh point (see [The tree](#the-tree) for what else re-reads
   folders). `r` forces a full refresh on demand, which also returns the preview to the top. Git runs
   in the background for these refreshes, so in a large repository the markers, the `c` and `d` filters
-  and the branch name follow a moment later while you keep working.
+  and the branch name follow a moment later while you keep working. A pin made in that moment waits
+  for the branch name. If git hangs, `r` stops it and asks again; without that it is given up after 30
+  seconds.
 - **Submodules**: in a superproject, git status and diffs report changes to submodule commits and
   skip modified or untracked files inside submodule worktrees (this command-line policy also takes
   precedence over per-submodule `submodule.<name>.ignore` settings). Open a submodule directly as

@@ -64,7 +64,7 @@ use crate::view_policy::{
 use annotation::{AnnotationEditorState, AnnotationListState};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use git_apply::{DeferredPreview, GitRefresh, PendingGit, PreviewStamp};
-use pinned::PinnedSnapshot;
+use pinned::{PendingPin, PinnedSnapshot};
 use ratatui::layout::Position;
 use ratatui::text::{Line, Text};
 use std::cell::{Cell, RefCell};
@@ -139,10 +139,9 @@ const PREVIEW_SPLIT_STEP: u16 = 5;
 const SPLIT_DRAG_MIN: u16 = 10;
 /// How many columns one horizontal-scroll keypress moves the content pane.
 const HSCROLL_STEP: u16 = 8;
-/// How long a preview waits for git to name the branch it is read on, once git's filters are known,
-/// which has a time limit of its own. Git takes the name from a file or two, so one that needs longer
-/// is stuck.
-const BRANCH_PATIENCE: Duration = Duration::from_secs(1);
+/// How long a background refresh waits for git. Even a huge repository that nothing has read yet
+/// answers sooner, and `r` replaces a refresh that hangs at once.
+const REFRESH_PATIENCE: Duration = Duration::from_secs(30);
 /// How long a [`Flash`] stays at full brightness before it starts to dim.
 const FLASH_FULL: Duration = Duration::from_millis(1600);
 /// How long a [`Flash`] lingers dimmed after [`FLASH_FULL`] before it disappears entirely. The
@@ -227,8 +226,18 @@ pub trait GitService: Send + Sync {
         let _ = superseded;
         Some(self.diff_directory(rel_dir, baseline))
     }
+    /// [`refresh`](Self::refresh), giving up with `None` once `give_up` says so. A background refresh
+    /// asks this way, so that a git that hangs can be stopped. The live service overrides it.
+    fn refresh_unless(
+        &self,
+        baseline: Baseline,
+        give_up: &dyn Fn() -> bool,
+    ) -> Option<StatusResult> {
+        let _ = give_up;
+        Some(self.refresh(baseline))
+    }
     /// The branch and HEAD's commit as they are now, or `None` when git has not said so by the time
-    /// `give_up` does. The live service overrides it.
+    /// `give_up` does, or could not be asked. The live service overrides it.
     fn head_unless(&self, give_up: &dyn Fn() -> bool) -> Option<(Option<String>, Option<String>)> {
         let _ = give_up;
         None
@@ -1177,8 +1186,13 @@ pub struct Controller {
     /// The git query running off the input thread, for a refresh or a re-root (AC-17). `Some` until
     /// the tick that takes its answer, or until something newer makes that worthless.
     pending_git: Option<PendingGit>,
-    /// Whether `pending_git` is `Some`, for the render worker.
-    branch_unsettled: Arc<AtomicBool>,
+    /// Whether `current_branch` is what git said last. It is not while a query is on its way, nor
+    /// after one that got no answer.
+    branch_known: bool,
+    /// What the document on screen was dispatched against: `preview_stamp`, once that has landed.
+    displayed_stamp: Option<PreviewStamp>,
+    /// A pin that waits for git to name the branch.
+    pending_pin: Option<PendingPin>,
     /// Whether focus, `r` and editor return read git off the input thread.
     background_refresh: bool,
     /// The currently open modal overlay, or [`Modal::None`] when the columns have focus.
@@ -1296,13 +1310,8 @@ impl Controller {
         // channel (AC-23). The worker exits when the job sender (held by the controller) is
         // dropped — which is also how a re-root retires the old worker.
         let render_latest = Arc::new(AtomicU64::new(0));
-        let branch_unsettled = Arc::new(AtomicBool::new(false));
-        let (job_tx, result_rx) = Self::spawn_worker(
-            Arc::clone(&git),
-            content,
-            Arc::clone(&render_latest),
-            Arc::clone(&branch_unsettled),
-        );
+        let (job_tx, result_rx) =
+            Self::spawn_worker(Arc::clone(&git), content, Arc::clone(&render_latest));
         let project_search_latest = Arc::new(AtomicU64::new(0));
         let (project_search_tx, project_search_rx) = Self::spawn_project_search_worker(
             Arc::new(crate::repo_search::search_with),
@@ -1380,7 +1389,9 @@ impl Controller {
             spotlight_dismissal_store: None,
             notice_rx: None,
             pending_git: None,
-            branch_unsettled,
+            branch_known: true,
+            displayed_stamp: None,
+            pending_pin: None,
             background_refresh: false,
             modal: Modal::None,
             pending_goto: None,
@@ -1415,7 +1426,6 @@ impl Controller {
         git: Arc<dyn GitService>,
         content: Box<dyn ContentProvider>,
         latest: Arc<AtomicU64>,
-        branch_unsettled: Arc<AtomicBool>,
     ) -> (mpsc::Sender<RenderJob>, mpsc::Receiver<RenderCompletion>) {
         let (job_tx, job_rx) = mpsc::channel::<RenderJob>();
         let (result_tx, result_rx) = mpsc::channel::<RenderCompletion>();
@@ -1441,17 +1451,6 @@ impl Controller {
                 // seq.
                 let seq = job.seq;
                 let superseded = || latest.load(Ordering::Acquire) > seq;
-                // A file read while a refresh waits for git may be on another branch than the last
-                // answer said. A git that does not say so soon must not keep the file from showing;
-                // it is then named after the branch known so far, until the refresh is answered.
-                if branch_unsettled.load(Ordering::Acquire) {
-                    let asked = Instant::now();
-                    let give_up = || superseded() || asked.elapsed() > BRANCH_PATIENCE;
-                    let ask = AssertUnwindSafe(|| git.head_unless(&give_up));
-                    if let Ok(Some((branch, _))) = std::panic::catch_unwind(ask) {
-                        job.branch = branch_state(branch);
-                    }
-                }
                 let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
                     let raw_diff = if matches!(job.mode, ViewMode::Diff | ViewMode::FullDiff)
                         && job.is_git
@@ -1623,12 +1622,8 @@ impl Controller {
         // `job_tx` drops the old sender, so the old worker (holding the old git Arc + content)
         // exits; the new worker owns the new providers.
         let RootProviders { git, content } = (self.providers)(&resolved);
-        let (job_tx, result_rx) = Self::spawn_worker(
-            Arc::clone(&git),
-            content,
-            Arc::clone(&self.render_latest),
-            Arc::clone(&self.branch_unsettled),
-        );
+        let (job_tx, result_rx) =
+            Self::spawn_worker(Arc::clone(&git), content, Arc::clone(&self.render_latest));
         self.git = git;
         self.job_tx = job_tx;
         self.result_rx = result_rx;
@@ -1646,6 +1641,8 @@ impl Controller {
             .repo_root
             .as_deref()
             .map_or((None, None), crate::git::head_state);
+        self.branch_known = true;
+        self.pending_pin = None; // nobody asks about the old root's branch any more
 
         // Reset navigation/view state (AC-13). The picker is closed on a switch (AC-13 "picker
         // is closed"); `herdr`/`our_workspace_id` are session-level and deliberately left intact.
@@ -2714,7 +2711,11 @@ impl Controller {
     }
 
     fn captured_branch(&self) -> BranchState {
-        branch_state(self.current_branch.clone())
+        if self.branch_known {
+            branch_state(self.current_branch.clone())
+        } else {
+            BranchState::Unknown
+        }
     }
 
     // ---- intent handling ---------------------------------------------------------------
@@ -4372,7 +4373,6 @@ impl Controller {
             } = laid_out;
             let seq = job.seq;
             if seq == self.latest_seq {
-                self.stamp_preview_branch(&job.branch);
                 // A width-reflow re-render (a resize, not a selection change): its content replaces
                 // the current body, but scroll and search must survive — the user did not navigate.
                 // Cleared unconditionally so a later selection-change render is never mistaken for a
@@ -4409,6 +4409,8 @@ impl Controller {
                     ))
                 };
                 self.active_display = display;
+                self.displayed_stamp = self.preview_stamp.clone();
+                self.name_document(); // git may have answered since the dispatch
                 // Covers the placeholder→land window: a selection dragged over "Rendering…" after
                 // dispatch_render's clear must not carry its stale coordinates onto the new body.
                 // (Also dropped on a reflow: an ambient selection's line/col coords are against the
@@ -5886,11 +5888,29 @@ mod tests {
         }
     }
 
-    /// The longest a stuck git may keep a file from showing. `a_git_that_hangs_after_launch…` in
-    /// `tests/e2e_keyboard.rs` shows that there is an end to it.
+    /// The longest a refresh may wait for a git that hangs. It is stopped then, and the run loop goes
+    /// back to its idle interval, unless another refresh was asked for meanwhile.
     #[test]
-    fn the_time_limit_for_naming_a_previews_branch_is_a_second() {
-        assert_eq!(BRANCH_PATIENCE, Duration::from_secs(1));
+    fn a_refresh_that_git_does_not_answer_ends() {
+        assert_eq!(REFRESH_PATIENCE, Duration::from_secs(30));
+        for ask_again in [false, true] {
+            let mut ctrl = wiring_controller();
+            let (_hangs, rx) = mpsc::channel();
+            let mut pending = PendingGit::new(rx, GitRefresh::Late);
+            pending.ask_again = ask_again;
+            let unwanted = Arc::clone(&pending.unwanted.0);
+            ctrl.pending_git = Some(pending);
+            ctrl.poll();
+            assert!(!unwanted.load(Ordering::Acquire), "it has only just begun");
+
+            let pending = ctrl.pending_git.as_mut().expect("still waited for");
+            pending.asked = Instant::now().checked_sub(REFRESH_PATIENCE).unwrap();
+            ctrl.poll();
+            assert!(unwanted.load(Ordering::Acquire), "git is stopped");
+            assert_eq!(ctrl.awaiting_worker(), ask_again);
+            let notice = (!ask_again).then_some("Git did not answer; refresh to ask again");
+            assert_eq!(ctrl.action_notice(), notice);
+        }
     }
 
     /// The states the loop test in `app` does not reach: a switched worktree's status, the file
@@ -5901,11 +5921,7 @@ mod tests {
         assert!(!ctrl.awaiting_worker(), "an empty tree owes nothing");
 
         let (tx, rx) = mpsc::channel();
-        ctrl.pending_git = Some(PendingGit {
-            rx,
-            cause: GitRefresh::Late,
-            ask_again: false,
-        });
+        ctrl.pending_git = Some(PendingGit::new(rx, GitRefresh::Late));
         assert!(ctrl.awaiting_worker(), "the status is on its way");
         drop(tx); // its worker ended without an answer
         ctrl.poll();

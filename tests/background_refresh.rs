@@ -1,6 +1,6 @@
 //! Git refreshes that run off the input thread (`set_background_refresh`): the input thread never
 //! waits, at most one query runs for a root with one owed, and an answer that is no longer current is
-//! dropped.
+//! dropped. So is a query that nobody waits for any more.
 //! Git is held on a gate, so each ordering is forced rather than hoped for.
 
 mod common;
@@ -24,6 +24,8 @@ use std::time::{Duration, Instant};
 
 const PATIENCE: Duration = Duration::from_secs(10);
 
+type StatusResult = (BTreeMap<PathBuf, Status>, BTreeMap<PathBuf, Status>);
+
 /// Reads the state first and answers with it only once released, like a git that takes long.
 struct HeldGit {
     now: Arc<Mutex<BTreeMap<PathBuf, Status>>>,
@@ -32,32 +34,56 @@ struct HeldGit {
     crash: Arc<AtomicBool>,
     entered: mpsc::Sender<()>,
     release: Mutex<mpsc::Receiver<()>>,
-    /// The repository whose HEAD a preview may ask for, and how often one did.
+    given_up: Arc<AtomicUsize>,
+    /// The repository whose HEAD is asked for, and how often that happened.
     root: PathBuf,
     heads: Arc<AtomicUsize>,
+    /// Whether that question has an answer while git is held.
+    head_available: bool,
+    /// Whether it has none at all.
+    headless: Arc<AtomicBool>,
+    held: AtomicBool,
 }
 
-impl GitService for HeldGit {
-    /// However long git takes: the live service's time limit has no place in these tests.
-    fn head_unless(&self, _: &dyn Fn() -> bool) -> Option<(Option<String>, Option<String>)> {
-        self.heads.fetch_add(1, Ordering::SeqCst);
-        assert!(!self.crash.load(Ordering::SeqCst), "this query crashes");
-        Some(herdr_file_viewer::git::head_state(&self.root))
-    }
-    fn status(&self) -> BTreeMap<PathBuf, Status> {
+impl HeldGit {
+    fn state_unless(&self, give_up: &dyn Fn() -> bool) -> Option<BTreeMap<PathBuf, Status>> {
         self.asked.fetch_add(1, Ordering::SeqCst);
         assert!(!self.crash.load(Ordering::SeqCst), "this query crashes");
         let answer = self.now.lock().unwrap().clone();
         if self.hold.load(Ordering::SeqCst) {
+            self.held.store(true, Ordering::SeqCst);
             self.entered.send(()).expect("the test watches");
-            let _ = self.release.lock().unwrap().recv();
+            while self.release.lock().unwrap().try_recv() == Err(mpsc::TryRecvError::Empty) {
+                if give_up() {
+                    self.given_up.fetch_add(1, Ordering::SeqCst);
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            self.held.store(false, Ordering::SeqCst);
         }
-        answer
+        Some(answer)
+    }
+}
+
+impl GitService for HeldGit {
+    fn head_unless(&self, _: &dyn Fn() -> bool) -> Option<(Option<String>, Option<String>)> {
+        self.heads.fetch_add(1, Ordering::SeqCst);
+        let has_answer = self.head_available || !self.held.load(Ordering::SeqCst);
+        (has_answer && !self.headless.load(Ordering::SeqCst))
+            .then(|| herdr_file_viewer::git::head_state(&self.root))
+    }
+    fn refresh_unless(&self, _: Baseline, give_up: &dyn Fn() -> bool) -> Option<StatusResult> {
+        self.state_unless(give_up)
+            .map(|state| (state.clone(), state))
+    }
+    fn status(&self) -> BTreeMap<PathBuf, Status> {
+        self.state_unless(&|| false).unwrap()
     }
     fn changed_set(&self, _: Baseline) -> BTreeMap<PathBuf, Status> {
         self.now.lock().unwrap().clone()
     }
-    fn refresh(&self, _: Baseline) -> (BTreeMap<PathBuf, Status>, BTreeMap<PathBuf, Status>) {
+    fn refresh(&self, _: Baseline) -> StatusResult {
         let status = self.status();
         (status.clone(), status)
     }
@@ -100,6 +126,7 @@ struct Session {
     crash: Arc<AtomicBool>,
     entered: mpsc::Receiver<()>,
     release: mpsc::Sender<()>,
+    given_up: Arc<AtomicUsize>,
     heads: Arc<AtomicUsize>,
     dir: TempDir,
 }
@@ -114,6 +141,7 @@ impl Session {
         let now = Arc::new(Mutex::new(BTreeMap::new()));
         let (hold, asked) = (Arc::<AtomicBool>::default(), Arc::<AtomicUsize>::default());
         let (crash, heads) = (Arc::<AtomicBool>::default(), Arc::<AtomicUsize>::default());
+        let given_up = Arc::<AtomicUsize>::default();
         let (entered_tx, entered) = mpsc::channel();
         let (release, release_rx) = mpsc::channel();
         let git: Arc<dyn GitService> = Arc::new(HeldGit {
@@ -123,8 +151,12 @@ impl Session {
             crash: Arc::clone(&crash),
             entered: entered_tx,
             release: Mutex::new(release_rx),
+            given_up: Arc::clone(&given_up),
             root: dir.path().to_path_buf(),
             heads: Arc::clone(&heads),
+            head_available: true,
+            headless: Arc::default(),
+            held: AtomicBool::new(false),
         });
         let components = Components {
             providers: Box::new(move |_| RootProviders {
@@ -150,6 +182,7 @@ impl Session {
             crash,
             entered,
             release,
+            given_up,
             heads,
             dir,
         };
@@ -172,6 +205,15 @@ impl Session {
         self.entered
             .recv_timeout(PATIENCE)
             .expect("a git query starts");
+    }
+
+    /// The query that was held has ended, without having been released.
+    fn git_is_given_up(&self) {
+        let deadline = Instant::now() + PATIENCE;
+        while self.given_up.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < deadline, "git still runs for nobody");
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     /// Poll until the preview shows `text` and nothing is owed.
@@ -333,70 +375,45 @@ fn a_crashed_query_does_not_stop_later_ones() {
     session.until("a.rs Diff");
 }
 
-/// Nor does a crash while a preview asks for its branch: the file still shows, and so does the next.
+/// Moving through files costs no git process and no wait for one, whatever git is doing.
 #[test]
-fn a_crashed_branch_question_does_not_stop_the_previews() {
+fn a_preview_never_asks_git_for_its_branch() {
     let mut session = Session::new();
     session.hold_git();
     session.ctrl.handle_focus_gained();
     session.git_is_running();
-    session.crash.store(true, Ordering::SeqCst);
-    session.ctrl.handle(Intent::NavDown);
-    let deadline = Instant::now() + PATIENCE;
-    while session.heads.load(Ordering::SeqCst) == 0 {
-        assert!(Instant::now() < deadline, "the preview never asks");
-        std::thread::sleep(Duration::from_millis(1));
+    let heads = session.heads.load(Ordering::SeqCst);
+    for (step, name) in [(Intent::NavDown, "b.rs"), (Intent::NavUp, "a.rs")] {
+        session.ctrl.handle(step);
+        let deadline = Instant::now() + PATIENCE;
+        while !session.shown().contains(name) {
+            session.ctrl.poll();
+            assert!(Instant::now() < deadline, "{name} never came");
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
-    session.release_git();
-    session.until("b.rs SyntaxContent");
-    session.ctrl.handle(Intent::NavUp);
-    session.until("a.rs SyntaxContent");
+    assert_eq!(session.heads.load(Ordering::SeqCst), heads);
+    assert!(session.ctrl.status_refresh_pending());
 }
 
-/// A preview asks git for its branch only while an answer is on its way, so moving through files
-/// costs no git process at any other time.
+/// The way past a git that hangs: `r` and the editor's return stop it and ask anew. Nothing releases
+/// the held query here, so one that was waited for would never let the new state through.
 #[test]
-fn a_preview_asks_for_its_branch_only_until_git_has_answered() {
-    for end in ["answer", "crash", "baseline"] {
-        let crash = end == "crash";
+fn a_query_that_hangs_is_replaced_on_request() {
+    for key in [Intent::Refresh, Intent::OpenInEditor] {
         let mut session = Session::new();
-        let heads = Arc::clone(&session.heads);
-        let look_at = |session: &mut Session, step, name: &str| {
-            let before = heads.load(Ordering::SeqCst);
-            session.ctrl.handle(step);
-            let deadline = Instant::now() + PATIENCE;
-            while !session.shown().contains(name) {
-                session.ctrl.poll();
-                assert!(Instant::now() < deadline, "{name} never came");
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            heads.load(Ordering::SeqCst) - before
-        };
-        assert_eq!(look_at(&mut session, Intent::NavDown, "b.rs"), 0);
         session.hold_git();
-        session.crash.store(crash, Ordering::SeqCst);
         session.ctrl.handle_focus_gained();
-        if !crash {
-            session.git_is_running();
-            assert_eq!(look_at(&mut session, Intent::NavUp, "a.rs"), 1);
-        }
-        match end {
-            "answer" => session.release_git(),
-            // Reads git at once and has no use for the answer any more.
-            "baseline" => {
-                session.hold.store(false, Ordering::SeqCst);
-                session.ctrl.handle(Intent::ToggleBaseline);
-            }
-            _ => {}
-        }
-        settle(&mut session.ctrl);
-        assert!(!session.ctrl.status_refresh_pending());
-        let (step, name) = if crash {
-            (Intent::NavUp, "a.rs")
-        } else {
-            (Intent::NavDown, "b.rs")
-        };
-        assert_eq!(look_at(&mut session, step, name), 0, "{end}");
+        session.git_is_running();
+        session.ctrl.handle_focus_gained();
+        assert_eq!(session.given_up.load(Ordering::SeqCst), 0, "focus waits");
+
+        session.hold.store(false, Ordering::SeqCst);
+        session.change("a.rs");
+        session.ctrl.handle(key);
+        session.until("a.rs Diff");
+        assert_eq!(session.marker("a.rs"), Some(Status::Modified));
+        session.git_is_given_up();
     }
 }
 
@@ -408,6 +425,7 @@ fn a_worktree_switch_does_not_wait_for_the_query_before_it() {
     session.ctrl.handle_focus_gained();
     session.git_is_running();
     session.hold.store(false, Ordering::SeqCst); // for later queries: this one stays held
+    session.ctrl.handle(Intent::PinPreview); // waits for the branch, which nobody will name now
     let other = TempDir::new();
     std::fs::write(other.path().join("z.rs"), "x\n").unwrap();
     common::git(other.path(), &["init", "-q"]);
@@ -415,6 +433,8 @@ fn a_worktree_switch_does_not_wait_for_the_query_before_it() {
     session.ctrl.re_root(other.path());
     session.until("z.rs Diff");
     assert_eq!(session.marker("z.rs"), Some(Status::Modified));
+    assert!(session.ctrl.view_state().pinned.is_none());
+    session.git_is_given_up();
 }
 
 #[test]
@@ -626,7 +646,7 @@ fn an_answer_older_than_a_baseline_switch_is_dropped() {
         !session.ctrl.status_refresh_pending(),
         "the old query is dropped"
     );
-    let _ = session.release.send(()); // its answer has nowhere to go
+    session.git_is_given_up();
     session.until("a.rs Diff");
     assert_eq!(session.marker("a.rs"), Some(Status::Modified));
 }
@@ -635,6 +655,8 @@ fn an_answer_older_than_a_baseline_switch_is_dropped() {
 struct OnBranches {
     ctrl: Controller,
     hold: Arc<AtomicBool>,
+    crash: Arc<AtomicBool>,
+    headless: Arc<AtomicBool>,
     git_is_running: mpsc::Receiver<()>,
     release: mpsc::Sender<()>,
     dir: TempDir,
@@ -645,6 +667,15 @@ const MAIN: &str = "main\n";
 impl OnBranches {
     /// `a.rs` reads `on_feature` on the other branch, and is `status` in the working tree.
     fn new(on_feature: &str, status: Option<Status>, content: Box<dyn ContentProvider>) -> Self {
+        Self::with_head(on_feature, status, content, true)
+    }
+
+    fn with_head(
+        on_feature: &str,
+        status: Option<Status>,
+        content: Box<dyn ContentProvider>,
+        head_available: bool,
+    ) -> Self {
         let dir = TempDir::new();
         let git = |args: &[&str]| common::git(dir.path(), args);
         common::init_repo_with_commit(dir.path());
@@ -659,17 +690,22 @@ impl OnBranches {
 
         let (entered, git_is_running) = mpsc::channel();
         let (release, release_rx) = mpsc::channel();
-        let hold = Arc::<AtomicBool>::default();
+        let (hold, crash) = (Arc::<AtomicBool>::default(), Arc::<AtomicBool>::default());
+        let headless = Arc::<AtomicBool>::default();
         let now = status.map(|status| (PathBuf::from("a.rs"), status));
         let held: Arc<dyn GitService> = Arc::new(HeldGit {
             now: Arc::new(Mutex::new(now.into_iter().collect())),
             hold: Arc::clone(&hold),
             asked: Arc::default(),
-            crash: Arc::default(),
+            crash: Arc::clone(&crash),
             entered,
             release: Mutex::new(release_rx),
+            given_up: Arc::default(),
             root: dir.path().to_path_buf(),
             heads: Arc::default(),
+            head_available,
+            headless: Arc::clone(&headless),
+            held: AtomicBool::new(false),
         });
         let content = Mutex::new(Some(content));
         let mut ctrl = Controller::new(
@@ -692,6 +728,8 @@ impl OnBranches {
         Self {
             ctrl,
             hold,
+            crash,
+            headless,
             git_is_running,
             release,
             dir,
@@ -715,7 +753,10 @@ impl OnBranches {
     }
 
     fn until_the_file_is_from(&mut self, branch: &str) {
-        let branch = BranchState::Named(branch.into());
+        self.until_the_branch_is(BranchState::Named(branch.into()));
+    }
+
+    fn until_the_branch_is(&mut self, branch: BranchState) {
         let deadline = Instant::now() + PATIENCE;
         while self.ctrl.active_document().map(|d| d.origin().branch()) != Some(&branch) {
             self.ctrl.poll();
@@ -725,20 +766,21 @@ impl OnBranches {
     }
 }
 
-/// After a checkout elsewhere a file is read again before git has said which branch this is now. The
-/// document names the right one all the same: a pin made of it meanwhile keeps that name for good.
+/// After a checkout elsewhere a file is read again before git has said which branch this is now. A pin
+/// of it keeps its name for good, so it waits for the right one.
 #[test]
-fn a_file_reloaded_before_git_answers_names_the_new_branch_and_so_does_its_pin() {
+fn a_file_reloaded_before_git_answers_is_pinned_on_the_new_branch() {
     for key in [None, Some(Intent::Refresh)] {
         let mut repo = OnBranches::new("feature, longer\n", None, Box::new(Lines));
         common::git(repo.dir.path(), &["checkout", "-q", "feature"]);
         repo.refresh_with_git_held(key);
-        repo.until_the_file_is_from("feature");
+        repo.until_the_branch_is(BranchState::Unknown);
         assert!(
             repo.ctrl.status_refresh_pending(),
             "git has not answered yet"
         );
         repo.ctrl.handle(Intent::PinPreview);
+        assert!(repo.ctrl.view_state().pinned.is_none(), "under what name?");
 
         // The file is what the viewer last read, however often it is looked at until git answers.
         let renders = repo.ctrl.render_seq();
@@ -766,8 +808,7 @@ fn a_file_reloaded_before_git_answers_names_the_new_branch_and_so_does_its_pin()
     }
 }
 
-/// A file that is the same on both branches is not read again at first, as nothing about it tells
-/// that the branch is another one. The answer does.
+/// A file that is the same on both branches is not read again, and gets the other name with the answer.
 #[test]
 fn a_file_the_checkout_did_not_touch_gets_the_new_branch_with_the_answer() {
     let mut repo = OnBranches::new(MAIN, None, Box::new(Lines));
@@ -777,12 +818,12 @@ fn a_file_the_checkout_did_not_touch_gets_the_new_branch_with_the_answer() {
     assert_eq!(repo.ctrl.render_seq(), renders);
     repo.release.send(()).unwrap();
     repo.until_the_file_is_from("feature");
-    assert_eq!(repo.ctrl.render_seq(), renders + 1);
+    assert_eq!(repo.ctrl.render_seq(), renders);
 }
 
 /// A file still waiting for its turn when the checkout and the refresh happen is read after them.
 #[test]
-fn a_file_queued_before_the_checkout_names_the_branch_it_is_read_on() {
+fn a_file_queued_before_the_checkout_gets_the_name_of_the_branch_it_is_read_on() {
     /// Holds the worker on `b.rs` until released.
     struct HeldOnB(mpsc::Sender<()>, Mutex<mpsc::Receiver<()>>);
     impl ContentProvider for HeldOnB {
@@ -806,10 +847,90 @@ fn a_file_queued_before_the_checkout_names_the_branch_it_is_read_on() {
     let renders = repo.ctrl.render_seq();
     repo.refocus_with_git_held();
     assert_eq!(repo.ctrl.render_seq(), renders, "`a.rs` is still to come");
+    repo.release.send(()).unwrap();
+    while repo.ctrl.status_refresh_pending() {
+        repo.ctrl.poll();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(repo.ctrl.active_document().is_none(), "still on `b.rs`");
     finish_b.send(()).unwrap();
     repo.until_the_file_is_from("feature");
-    assert!(repo.ctrl.status_refresh_pending());
-    repo.release.send(()).unwrap();
+    assert_eq!(repo.ctrl.render_seq(), renders);
+}
+
+/// `p` pressed before git has named the branch, and what becomes of it. The pin there was stays until
+/// then.
+#[test]
+fn a_waiting_pin_is_made_or_given_up_with_a_reason() {
+    for end in ["again", "edited", "crash", "refused", "baseline"] {
+        let mut repo = OnBranches::new(MAIN, None, Box::new(Lines));
+        repo.ctrl.handle(Intent::PinPreview);
+        let pinned_on = |repo: &OnBranches| {
+            let origin = repo.ctrl.view_state().pinned.expect("a pin").origin;
+            origin.unwrap().branch().clone()
+        };
+        let named = |name: &str| BranchState::Named(name.into());
+        let main = pinned_on(&repo);
+        common::git(repo.dir.path(), &["checkout", "-q", "feature"]);
+        repo.refocus_with_git_held();
+        repo.ctrl.handle(Intent::PinPreview);
+        assert_eq!(
+            repo.ctrl.action_notice(),
+            Some("Pins once git has named the branch")
+        );
+        assert_eq!(pinned_on(&repo), main);
+
+        let (notice, branch) = match end {
+            "again" => {
+                repo.ctrl.handle(Intent::PinPreview);
+                assert_eq!(repo.ctrl.action_notice(), Some("Not pinned"));
+                repo.release.send(()).unwrap();
+                (Some("Not pinned"), main)
+            }
+            "edited" => {
+                std::fs::write(repo.dir.path().join("a.rs"), "edited\n").unwrap();
+                repo.release.send(()).unwrap();
+                // What was on screen came from `main`, as far as anyone knows.
+                (None, main)
+            }
+            "crash" => {
+                repo.crash.store(true, Ordering::SeqCst);
+                repo.ctrl.handle_focus_gained(); // asks again after this one
+                repo.release.send(()).unwrap();
+                (Some("Not pinned: git did not name the branch"), main)
+            }
+            "refused" => {
+                repo.headless.store(true, Ordering::SeqCst);
+                repo.release.send(()).unwrap();
+                (Some("Not pinned: git did not name the branch"), main)
+            }
+            _ => {
+                repo.hold.store(false, Ordering::SeqCst);
+                repo.ctrl.handle(Intent::ToggleBaseline); // reads git at once
+                let replaced = "Replaced pin (branch changed: main → feature)";
+                (Some(replaced), named("feature"))
+            }
+        };
+        settle(&mut repo.ctrl);
+        assert_eq!(repo.ctrl.action_notice(), notice, "{end}");
+        if end == "edited" {
+            assert!(
+                repo.ctrl.view_state().pinned.is_none(),
+                "the same as before"
+            );
+            continue;
+        }
+        assert_eq!(pinned_on(&repo), branch, "{end}");
+        if end == "crash" || end == "refused" {
+            // Git is asked once more for the next try.
+            repo.crash.store(false, Ordering::SeqCst);
+            repo.headless.store(false, Ordering::SeqCst);
+            repo.hold.store(false, Ordering::SeqCst);
+            repo.ctrl.handle(Intent::PinPreview);
+            settle(&mut repo.ctrl);
+            assert_eq!(pinned_on(&repo), named("feature"));
+        }
+    }
 }
 
 /// A commit elsewhere can change what a diff is against and leave the file and its status alone.
@@ -836,4 +957,97 @@ fn settle(ctrl: &mut Controller) {
         assert!(Instant::now() < deadline, "never settled");
         std::thread::sleep(Duration::from_millis(1));
     }
+}
+
+#[test]
+fn judge_drag_across_a_branch_only_refresh() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    use herdr_file_viewer::presenter::geometry;
+    use ratatui::layout::Rect;
+    for change in [false, true] {
+        let mut repo = OnBranches::new(MAIN, None, Box::new(Lines));
+        if change {
+            common::git(repo.dir.path(), &["checkout", "-q", "feature"]);
+        }
+        repo.refocus_with_git_held();
+        let geom = geometry(Rect::new(0, 0, 120, 40), &repo.ctrl.view_state());
+        let area = geom.content_inner.unwrap();
+        repo.ctrl.set_pane_geometry(geom);
+        let event = |kind, x: u16| MouseEvent {
+            kind,
+            column: area.x + x,
+            row: area.y,
+            modifiers: KeyModifiers::NONE,
+        };
+        repo.ctrl
+            .handle_mouse(event(MouseEventKind::Down(MouseButton::Left), 0));
+        repo.ctrl
+            .handle_mouse(event(MouseEventKind::Drag(MouseButton::Left), 4));
+        assert!(
+            repo.ctrl.view_state().active.selection.is_some(),
+            "selection was not set up"
+        );
+        let before = repo.ctrl.content().clone();
+        repo.release.send(()).unwrap();
+        settle(&mut repo.ctrl);
+        assert_eq!(&before, repo.ctrl.content());
+        eprintln!(
+            "branch changed = {change}, highlighted after refresh = {}",
+            repo.ctrl.view_state().active.selection.is_some()
+        );
+        assert!(
+            repo.ctrl.view_state().active.selection.is_some(),
+            "a branch-only update dropped the mouse selection"
+        );
+    }
+}
+
+/// A preview's branch lookup has no answer, as when its one-second budget expires.
+/// The normal status query stays on the gate while the real file is read and pinned.
+fn pin_with_unknown_head(prior_pin: bool) {
+    struct ReadFile;
+    impl ContentProvider for ReadFile {
+        fn render(&self, path: &Path, _: ViewMode, _: Option<&str>) -> RenderResult {
+            RenderResult {
+                content: Text::raw(std::fs::read_to_string(path).unwrap()),
+                notices: vec![],
+                source: None,
+            }
+        }
+    }
+    let mut repo = OnBranches::with_head("from feature\n", None, Box::new(ReadFile), false);
+    if prior_pin {
+        repo.ctrl.handle(Intent::PinPreview);
+        assert!(repo.ctrl.view_state().pinned.is_some());
+    }
+    common::git(repo.dir.path(), &["checkout", "-q", "feature"]);
+    repo.refocus_with_git_held();
+    let deadline = Instant::now() + PATIENCE;
+    while !repo.ctrl.content().to_string().contains("from feature") {
+        repo.ctrl.poll();
+        assert!(Instant::now() < deadline, "the file never appeared");
+        std::thread::yield_now();
+    }
+    assert!(repo.ctrl.status_refresh_pending());
+    repo.ctrl.handle(Intent::PinPreview);
+    repo.release.send(()).unwrap();
+    settle(&mut repo.ctrl);
+    let view = repo.ctrl.view_state();
+    assert_eq!(view.branch.as_deref(), Some("feature"));
+    let pin = view
+        .pinned
+        .expect("a different branch must not toggle off the pin");
+    assert_eq!(
+        pin.origin.unwrap().branch(),
+        &BranchState::Named("feature".into())
+    );
+    assert!(pin.content.to_string().contains("from feature"));
+}
+#[test]
+fn judge_new_pin_after_branch_lookup_times_out() {
+    pin_with_unknown_head(false);
+}
+#[test]
+fn judge_existing_pin_after_branch_lookup_times_out() {
+    pin_with_unknown_head(true);
 }

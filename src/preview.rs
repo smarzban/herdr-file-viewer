@@ -13,6 +13,9 @@ pub enum BranchState {
     Named(String),
     /// The preview came from a detached HEAD (or another branchless root).
     Detached,
+    /// Git has not said yet. A preview is never pinned like this: two of them say nothing about
+    /// whether they show the same file.
+    Unknown,
 }
 
 /// The identity used to determine whether two previews represent the same file.
@@ -261,6 +264,11 @@ impl PreviewDocument {
     /// Return the original file location and branch metadata.
     pub fn origin(&self) -> &PreviewOrigin {
         &self.origin
+    }
+
+    /// Name the branch the content was read on, once git has said which one it is.
+    pub(crate) fn set_branch(&mut self, branch: BranchState) {
+        self.origin.branch = branch;
     }
 }
 

@@ -55,14 +55,18 @@ impl Controller {
     /// Ask for git state off the input thread. For one root, at most one query runs and one more is
     /// owed: a request made while one runs may be about a change that one has already read past, so
     /// git is asked again when it is done, once, however many requests came in between.
+    ///
+    /// `r` and the editor's return don't wait for the running one: it is stopped and replaced. That
+    /// is also the way past a git that hangs.
     pub(super) fn request_git_state(&mut self, cause: GitRefresh) {
+        let replace = cause == GitRefresh::Fresh;
         // `Fresh` has had its render when it was asked for, so what is left of it is `Late`. And a
         // hold that begins while git runs puts off what the answer finds, it does not cancel it.
         let cause = match cause {
             GitRefresh::Focus if self.preview_held() => GitRefresh::Focus,
             _ => GitRefresh::Late,
         };
-        if let Some(pending) = &mut self.pending_git {
+        if let Some(pending) = self.pending_git.as_mut().filter(|_| !replace) {
             // One answer will stand for every request so far, so it does what the most demanding
             // of them needs.
             if cause == GitRefresh::Late {
@@ -73,35 +77,31 @@ impl Controller {
         }
         let git = Arc::clone(&self.git);
         let baseline = self.baseline;
-        let root = self.root.clone();
         let (tx, rx) = mpsc::channel();
+        let pending = PendingGit::new(rx, cause);
+        let unwanted = Arc::clone(&pending.unwanted.0);
         let query = std::thread::Builder::new().spawn(move || {
+            let give_up = || unwanted.load(Ordering::Acquire);
             // Contain a git-query panic so the thread can't abort the process — parity with the
             // render worker. On panic we simply don't send; `poll` handles the `Disconnected`
             // channel, so the markers just don't change rather than the viewer crashing.
-            let answer = std::panic::catch_unwind(AssertUnwindSafe(|| GitAnswer {
-                state: git.refresh(baseline),
-                head: crate::git::head_state(&root),
+            let answer = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                Some(GitAnswer {
+                    state: git.refresh_unless(baseline, &give_up)?,
+                    head: git.head_unless(&give_up),
+                })
             }));
-            if let Ok(answer) = answer {
+            if let Ok(Some(answer)) = answer {
                 let _ = tx.send(answer); // receiver may be gone if re-rooted again — fine
             }
         });
         // With no thread to be had, it is as with a query that crashed: the next refresh asks again.
-        self.set_pending_git(query.is_ok().then_some(PendingGit {
-            rx,
-            cause,
-            ask_again: false,
-        }));
+        self.pending_git = query.is_ok().then_some(pending);
+        self.branch_known = false;
     }
 
-    fn set_pending_git(&mut self, pending: Option<PendingGit>) {
-        self.branch_unsettled
-            .store(pending.is_some(), Ordering::Release);
-        self.pending_git = pending;
-    }
-
-    /// Apply git state that was asked for off-thread, if it has arrived. Returns whether it had.
+    /// Apply git state that was asked for off-thread, if it has arrived, or stop waiting for it.
+    /// Returns whether anything on screen may have changed.
     ///
     /// An answer that a newer request has overtaken is dropped unseen, and git asked again: a file
     /// changed and changed back would otherwise turn into its diff and back, and lose the reader's
@@ -111,10 +111,11 @@ impl Controller {
         let Some(pending) = &self.pending_git else {
             return false;
         };
+        let overdue = pending.asked.elapsed() >= REFRESH_PATIENCE;
         let answer = match pending.rx.try_recv() {
             Ok(answer) => Some(answer),
-            Err(mpsc::TryRecvError::Disconnected) => None,
-            Err(mpsc::TryRecvError::Empty) => return false,
+            Err(mpsc::TryRecvError::Empty) if !overdue => return false,
+            Err(_) => None,
         };
         let Some(PendingGit {
             cause, ask_again, ..
@@ -128,22 +129,54 @@ impl Controller {
             self.request_git_state(cause);
             return false;
         }
-        self.set_pending_git(None);
-        let arrived = answer.is_some();
-        if let Some(GitAnswer {
+        let Some(GitAnswer {
             state: (status, changed),
             head,
         }) = answer
-        {
-            let before = self.selected_row();
-            self.apply_git_state(&status, changed);
-            (self.current_branch, self.head_oid) = head;
-            // The preview was rendered against the state before this one, so a file whose status
-            // changed is shown in its new view (changed → Diff, AC-9). A file it says nothing about
-            // keeps its document, scroll and search.
-            self.follow_git_state(cause, before);
+        else {
+            // It crashed or hangs. The screen stays as it is, and the next refresh asks again.
+            if overdue {
+                self.action_notice = Some("Git did not answer; refresh to ask again".into());
+            }
+            self.settle_pending_pin();
+            return true;
+        };
+        let before = self.selected_row();
+        self.apply_git_state(&status, changed);
+        if let Some(head) = head {
+            self.learn_head(head);
         }
-        arrived
+        // The preview was rendered against the state before this one, so a file whose status
+        // changed is shown in its new view (changed → Diff, AC-9). A file it says nothing about
+        // keeps its document, scroll and search.
+        self.follow_git_state(cause, before);
+        self.settle_pending_pin();
+        true
+    }
+
+    /// Take over what git says about HEAD.
+    fn learn_head(&mut self, head: (Option<String>, Option<String>)) {
+        (self.current_branch, self.head_oid) = head;
+        self.branch_known = true;
+        self.name_document();
+    }
+
+    /// The branch the document stamped `stamp` belongs to, unless git has not named it or the file is
+    /// not what it was: the text may be another branch's then.
+    pub(super) fn branch_of(&self, stamp: &PreviewStamp) -> Option<BranchState> {
+        (self.branch_known && !self.is_stale(stamp)).then(|| self.captured_branch())
+    }
+
+    /// Put the branch git has named on the document on screen. A file that is the same on two
+    /// branches is not rendered again when one takes the other's place: only a pin shows the name, so
+    /// everything else about the preview stays, a selection being made included.
+    pub(super) fn name_document(&mut self) {
+        let branch = (self.displayed_stamp.as_ref()).and_then(|stamp| self.branch_of(stamp));
+        if let ActiveDisplay::Document(document) = &mut self.active_display
+            && let Some(branch) = branch
+        {
+            document.set_branch(branch);
+        }
     }
 
     /// The selected row's identity, for telling whether a refresh moved the selection.
@@ -266,12 +299,14 @@ impl Controller {
         if mode != stamp.mode {
             return Some(PreviewRefresh::Render);
         }
-        let stale = stamp.file != FileStamp::of(path)
-            || stamp.status != self.change_status(path)
-            || stamp.head != self.head_token(mode)
-            // The document names the branch it came from. Until git answers it knows better.
-            || (self.pending_git.is_none() && stamp.branch != self.captured_branch());
-        stale.then_some(PreviewRefresh::Reflow(mode))
+        self.is_stale(stamp).then_some(PreviewRefresh::Reflow(mode))
+    }
+
+    /// Whether what a preview was dispatched against has changed since.
+    fn is_stale(&self, stamp: &PreviewStamp) -> bool {
+        stamp.file != FileStamp::of(&stamp.path)
+            || stamp.status != self.change_status(&stamp.path)
+            || stamp.head != self.head_token(stamp.mode)
     }
 
     /// What a `mode` preview depends on beyond the file and its status: HEAD's commit for a diff
@@ -291,15 +326,7 @@ impl Controller {
             status: self.change_status(path),
             mode,
             head: self.head_token(mode),
-            branch: self.captured_branch(),
         });
-    }
-
-    /// Record the branch a landed preview was read on, which its render may have had to ask for.
-    pub(super) fn stamp_preview_branch(&mut self, branch: &BranchState) {
-        if let Some(stamp) = &mut self.preview_stamp {
-            stamp.branch.clone_from(branch);
-        }
     }
 
     /// Store the baseline-dependent changed-set in the tree even while `c` is off: full-tree
@@ -378,35 +405,59 @@ impl Controller {
         // Without this the label went stale. `git rev-parse` from the tree root resolves the repo
         // even when the root is a subdir; `None` on a detached HEAD (border omits the branch).
         // One `git rev-parse` reads HEAD's commit alongside it, for the focus-gain diff check.
-        (self.current_branch, self.head_oid) = crate::git::head_state(&self.root);
+        self.learn_head(crate::git::head_state(&self.root));
         // This has just produced the authoritative status/changed-set, so an older answer still on
         // its way must not later clobber it in `poll`. Invariant: every synchronous git-state
         // recompute invalidates a pending query.
         self.drop_pending_status();
+        self.settle_pending_pin();
     }
 
     /// Drop any pending query so its answer cannot later overwrite a freshly-recomputed synchronous
     /// git state in [`poll`], or another root's. Must be called after every synchronous git-state
     /// recompute.
     pub(super) fn drop_pending_status(&mut self) {
-        self.set_pending_git(None);
+        self.pending_git = None;
     }
 }
 
 /// One answer to "what does git say now", computed off the input thread.
 pub(super) struct GitAnswer {
     state: StatusResult,
-    /// The branch and HEAD's commit.
-    head: (Option<String>, Option<String>),
+    /// The branch and HEAD's commit, unless git could not be asked for them.
+    head: Option<(Option<String>, Option<String>)>,
 }
 
 /// A git query running off the input thread.
 pub(super) struct PendingGit {
-    pub(super) rx: mpsc::Receiver<GitAnswer>,
+    rx: mpsc::Receiver<GitAnswer>,
     /// What the answer has to do: [`Focus`](GitRefresh::Focus) or [`Late`](GitRefresh::Late).
-    pub(super) cause: GitRefresh,
+    cause: GitRefresh,
     /// Whether a refresh was asked for while this query ran, so its answer may be outdated.
     pub(super) ask_again: bool,
+    pub(super) asked: Instant,
+    /// Stops git once nobody waits for the answer.
+    pub(super) unwanted: SetOnDrop,
+}
+
+impl PendingGit {
+    pub(super) fn new(rx: mpsc::Receiver<GitAnswer>, cause: GitRefresh) -> Self {
+        Self {
+            rx,
+            cause,
+            ask_again: false,
+            asked: Instant::now(),
+            unwanted: SetOnDrop(Arc::default()),
+        }
+    }
+}
+
+pub(super) struct SetOnDrop(pub(super) Arc<AtomicBool>);
+
+impl Drop for SetOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
 }
 
 /// Why git state was read again, which decides what the preview does about it.
@@ -446,13 +497,13 @@ pub(super) enum PreviewRefresh {
 
 /// What the latest content dispatch rendered: the file, its [`FileStamp`], git status and view
 /// mode, and for a diff the HEAD commit it was taken against.
+#[derive(Clone)]
 pub(super) struct PreviewStamp {
     path: PathBuf,
     file: Option<FileStamp>,
     status: Option<Status>,
     mode: ViewMode,
     head: Option<String>,
-    branch: BranchState,
 }
 
 /// A cheap change tell for a file on disk: its length and modification time (no content hash).

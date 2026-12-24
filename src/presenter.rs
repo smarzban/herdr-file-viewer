@@ -1410,6 +1410,7 @@ fn pinned_origin_title(origin: &PreviewOrigin, foreign_root: Option<&str>) -> St
     let branch = match origin.branch() {
         crate::preview::BranchState::Named(branch) => sanitize_control(branch),
         crate::preview::BranchState::Detached => "detached".to_string(),
+        crate::preview::BranchState::Unknown => "unknown branch".to_string(),
     };
     match foreign_root {
         Some(root) => format!("Pinned: [{} @ {}]", branch, sanitize_control(root)),

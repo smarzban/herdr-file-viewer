@@ -609,14 +609,19 @@ impl GitService for LiveGit {
         git::changed_set(&self.repo_root, baseline, self.base_hint.as_deref())
     }
     fn refresh(&self, baseline: Baseline) -> StatusResult {
-        let status = git::status(&self.repo_root);
-        let changed = git::changed_set_from(
-            &status,
+        self.refresh_unless(baseline, &|| false).unwrap_or_default()
+    }
+    fn refresh_unless(
+        &self,
+        baseline: Baseline,
+        give_up: &dyn Fn() -> bool,
+    ) -> Option<StatusResult> {
+        git::refresh_unless(
             &self.repo_root,
             baseline,
             self.base_hint.as_deref(),
-        );
-        (status, changed)
+            give_up,
+        )
     }
     fn diff(&self, rel_path: &Path, baseline: Baseline, full_context: bool) -> String {
         git::diff(

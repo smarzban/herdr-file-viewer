@@ -84,7 +84,11 @@ pub enum Baseline {
 
 /// Per-file working-tree status, keyed by repo-root-relative path.
 pub fn status(repo_root: &Path) -> BTreeMap<PathBuf, Status> {
-    match run_bytes(repo_root, STATUS_ARGS) {
+    status_with(&|args| run_bytes(repo_root, args))
+}
+
+fn status_with(run: Run) -> BTreeMap<PathBuf, Status> {
+    match run(STATUS_ARGS) {
         // Not a repo / git unavailable → empty (AC-26).
         None => BTreeMap::new(),
         Some(out) => parse_porcelain_status(&out),
@@ -208,28 +212,50 @@ pub fn changed_set_from(
     baseline: Baseline,
     base_hint: Option<&str>,
 ) -> BTreeMap<PathBuf, Status> {
+    let run: Run = &|args| run_bytes(repo_root, args);
+    changed_set_with(run, status, baseline, base_hint)
+}
+
+/// [`status`] and [`changed_set_from`] it in one go, for a caller that may stop waiting: `None` once
+/// `give_up` says so. The running git is stopped then and no further one started.
+pub fn refresh_unless(
+    repo_root: &Path,
+    baseline: Baseline,
+    base_hint: Option<&str>,
+    give_up: &dyn Fn() -> bool,
+) -> Option<(BTreeMap<PathBuf, Status>, BTreeMap<PathBuf, Status>)> {
+    let run: Run = &|args| run_bytes_unless(repo_root, args, give_up);
+    let status = status_with(run);
+    let changed = changed_set_with(run, &status, baseline, base_hint);
+    // An answer cut off half-way looks like a clean repository.
+    (!give_up()).then_some((status, changed))
+}
+
+fn changed_set_with(
+    run: Run,
+    status: &BTreeMap<PathBuf, Status>,
+    baseline: Baseline,
+    base_hint: Option<&str>,
+) -> BTreeMap<PathBuf, Status> {
     match baseline {
         // Uncommitted changes vs HEAD — exactly the working-tree status.
         Baseline::Head => status.clone(),
         Baseline::Base => {
             // No resolvable base → degrade to a HEAD comparison (consistent with diff()).
-            let Some(fork) = base_fork_point(&|args| run_bytes(repo_root, args), base_hint) else {
+            let Some(fork) = base_fork_point(run, base_hint) else {
                 return status.clone();
             };
             // `git diff <fork>` compares the fork-point tree to the working tree, so it
             // already includes committed-on-branch AND uncommitted tracked changes.
             let mut map = BTreeMap::new();
-            if let Some(out) = run_bytes(
-                repo_root,
-                &[
-                    "diff",
-                    "--no-ext-diff",
-                    "--no-textconv",
-                    "--name-status",
-                    "-z",
-                    &fork,
-                ],
-            ) {
+            if let Some(out) = run(&[
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--name-status",
+                "-z",
+                &fork,
+            ]) {
                 map = parse_name_status(&out);
             }
             // Untracked files aren't in `git diff` but are part of the body of work.
@@ -776,18 +802,31 @@ pub fn current_branch(repo_root: &Path) -> Option<String> {
 /// The current branch (as [`current_branch`]) and HEAD's commit id, from ONE `git rev-parse`.
 /// Both `None` outside a repo or before the first commit (an unborn HEAD fails the call).
 pub fn head_state(repo_root: &Path) -> (Option<String>, Option<String>) {
-    run_trimmed(repo_root, HEAD_STATE_ARGS).map_or((None, None), |out| parse_head_state(&out))
+    head_state_unless(repo_root, &|| false).unwrap_or_default()
 }
 
 /// [`head_state`] for a caller that may stop waiting for the answer: `None` once `give_up` says so,
-/// and when git has none.
+/// and when git could not be asked at all.
 pub(crate) fn head_state_unless(
     repo_root: &Path,
     give_up: &dyn Fn() -> bool,
 ) -> Option<(Option<String>, Option<String>)> {
-    let answer = run_bytes_unless(repo_root, HEAD_STATE_ARGS, give_up)?;
-    Some(parse_head_state(&trimmed(answer)))
+    if give_up() {
+        return None;
+    }
+    let mut command = git_command(repo_root, HEAD_STATE_ARGS);
+    let captured = crate::proc::capture(&mut command, u64::MAX, give_up).ok()?;
+    if captured.success() {
+        return Some(parse_head_state(&trimmed(captured.stdout)));
+    }
+    // Git ran and found no commit or no repository. It exits otherwise when the command was refused
+    // because the filters of this repository are not known, which says nothing about HEAD.
+    (captured.status.and_then(|status| status.code()) == Some(NO_SUCH_REVISION))
+        .then_some((None, None))
 }
+
+/// What `git rev-parse` exits with when HEAD has no commit yet, or there is no repository.
+const NO_SUCH_REVISION: i32 = 128;
 
 const HEAD_STATE_ARGS: &[&str] = &["rev-parse", "HEAD", "--abbrev-ref", "HEAD"];
 

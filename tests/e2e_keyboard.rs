@@ -26,7 +26,7 @@ use expectrl::{Eof, Expect, Session};
 use std::time::Duration;
 
 /// Regaining focus asks git again. One that never answers must not take anything else with it: not the
-/// keys, and not the next file, which needs nothing from git.
+/// keys, and not the next file, which needs nothing from git. `r` stops it and asks anew.
 #[test]
 fn a_git_that_hangs_after_launch_leaves_the_viewer_usable() {
     use std::os::unix::fs::PermissionsExt;
@@ -39,14 +39,18 @@ fn a_git_that_hangs_after_launch_leaves_the_viewer_usable() {
     git(dir.path(), &["add", "."]);
     git(dir.path(), &["commit", "-q", "-m", "three files"]);
 
-    // Waits for as long as the file `stuck` exists, so nothing is left running after the test.
+    // Waits for as long as the file `stuck` exists, so nothing is left running after the test, and
+    // leaves its process id behind.
     let path = std::env::var_os("PATH").expect("git is found through it");
     let real = std::env::split_paths(&path).map(|dir| dir.join("git"));
     let real = real.into_iter().find(|git| git.is_file()).unwrap();
     let (wrapper, stuck) = (tools.path().join("git"), tools.path().join("stuck"));
+    let waiting = tools.path().join("waiting");
     let script = format!(
-        "#!/bin/sh\nwhile [ -e '{}' ]; do sleep 0.05; done\nexec '{}' \"$@\"\n",
+        "#!/bin/sh\n[ -e '{0}' ] && echo $$ >> '{1}'\n\
+         while [ -e '{0}' ]; do sleep 0.05; done\nexec '{2}' \"$@\"\n",
         stuck.display(),
+        waiting.display(),
         real.display()
     );
     std::fs::write(&wrapper, script).unwrap();
@@ -66,10 +70,34 @@ fn a_git_that_hangs_after_launch_leaves_the_viewer_usable() {
     s.expect("BMARK").expect("the next file, without git");
     s.send("j").expect("send j");
     s.expect("CMARK").expect("and the one after");
+
+    let first_waiting = || {
+        let ids = std::fs::read_to_string(&waiting).unwrap_or_default();
+        ids.lines().next().map(str::to_owned)
+    };
+    until("git is asked", || first_waiting().is_some());
+    let hung = first_waiting().unwrap();
+    let runs = || {
+        let ask = std::process::Command::new("kill")
+            .args(["-0", &hung])
+            .output();
+        ask.unwrap().status.success()
+    };
+    assert!(runs(), "it hangs");
+    s.send("r").expect("send r");
+    until("the hung git is stopped", || !runs());
     std::fs::remove_file(&stuck).unwrap();
 
     s.send("q").expect("send q");
     s.expect(Eof).expect("the viewer ends");
+}
+
+fn until(what: &str, done: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while !done() {
+        assert!(std::time::Instant::now() < deadline, "never: {what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 /// AC-7 e2e oracle: the go-to-file finder routes printable keys to the query (not the tree),
