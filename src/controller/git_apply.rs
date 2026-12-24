@@ -249,8 +249,7 @@ impl Controller {
         if !self.is_git_repo {
             return;
         }
-        let status = self.git.status();
-        let changed = self.git.changed_set(self.baseline);
+        let (status, changed) = self.git.refresh(self.baseline);
         self.apply_git_state(&status, changed);
         // Refresh the cached branch too: `refresh_git_state` runs on `r`,
         // editor-return, and focus-gain to pick up EXTERNAL git changes — so an external

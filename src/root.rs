@@ -24,11 +24,15 @@ pub struct Resolved {
 
 /// Resolve the tree root and git-presence for a launch context.
 pub fn resolve(ctx: &LaunchContext) -> Resolved {
-    match trusted_toplevel(&ctx.cwd) {
-        Some(root) => Resolved {
+    let trusted = repo_paths(&ctx.cwd).and_then(|paths| {
+        let root = trusted_toplevel(&ctx.cwd, &paths)?;
+        Some((root, paths.is_linked_worktree))
+    });
+    match trusted {
+        Some((root, is_worktree)) => Resolved {
             is_git_repo: true,
             repo_root: Some(root.clone()),
-            is_worktree: is_linked_worktree(&ctx.cwd),
+            is_worktree,
             base_branch: ctx.base_branch.clone(),
             root,
         },
@@ -52,10 +56,9 @@ pub fn resolve(ctx: &LaunchContext) -> Resolved {
 /// ancestor of `cwd` whose `.git` entry resolves to the git dir git itself reports; git's
 /// toplevel is accepted only when the two canonical paths are the same. A mismatch degrades to
 /// a non-repo rooted at `cwd`, so later reads and git queries stay on the opened tree.
-fn trusted_toplevel(cwd: &Path) -> Option<PathBuf> {
-    let reported = PathBuf::from(git_output(cwd, &["rev-parse", "--show-toplevel"])?);
-    let git_dir = git_output(cwd, &["rev-parse", "--path-format=absolute", "--git-dir"])?;
-    let discovered = directory_owning_git_dir(cwd, Path::new(&git_dir))?;
+fn trusted_toplevel(cwd: &Path, paths: &RepoPaths) -> Option<PathBuf> {
+    let reported = PathBuf::from(&paths.toplevel);
+    let discovered = directory_owning_git_dir(cwd, Path::new(&paths.git_dir))?;
     let reported_canon = reported.canonicalize().ok()?;
     // Keep git's own toplevel string when it names that same directory, so a trusted repo
     // resolves exactly as before.
@@ -116,16 +119,40 @@ fn git_output(dir: &Path, args: &[&str]) -> Option<String> {
     }
 }
 
-/// A linked worktree's git-dir (`.git/worktrees/<name>`) differs from the shared
-/// common dir (`.git`); the main working tree's are the same.
-fn is_linked_worktree(dir: &Path) -> bool {
-    let git_dir = git_output(dir, &["rev-parse", "--path-format=absolute", "--git-dir"]);
-    let common = git_output(
-        dir,
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-    );
-    match (git_dir, common) {
-        (Some(g), Some(c)) => g != c,
-        _ => false,
+/// What git says about the repository containing a directory, exactly as printed.
+struct RepoPaths {
+    toplevel: String,
+    git_dir: String,
+    /// A linked worktree's git-dir (`.git/worktrees/<name>`) differs from the shared common dir
+    /// (`.git`); the main working tree's are the same.
+    is_linked_worktree: bool,
+}
+
+/// Ask git for all three paths in one query. `None` outside a repository.
+///
+/// `--show-toplevel` precedes `--path-format`, which applies only to what follows it, so the top
+/// level is git's own string, the one [`trusted_toplevel`] must judge. A path may contain a
+/// newline, so output that is not exactly three lines is not guessed at: each path is asked for on
+/// its own.
+fn repo_paths(dir: &Path) -> Option<RepoPaths> {
+    let git_dir = ["--path-format=absolute", "--git-dir"];
+    let common_dir = ["--path-format=absolute", "--git-common-dir"];
+    let ask = |flags: &[&str]| git_output(dir, &[&["rev-parse"], flags].concat());
+
+    let all = ask(&[&["--show-toplevel"][..], &git_dir, &common_dir[1..]].concat())?;
+    if let [toplevel, git_dir, common_dir] = all.split('\n').collect::<Vec<_>>()[..] {
+        return Some(RepoPaths {
+            toplevel: toplevel.to_string(),
+            git_dir: git_dir.to_string(),
+            is_linked_worktree: git_dir != common_dir,
+        });
     }
+    let toplevel = ask(&["--show-toplevel"])?;
+    let git_dir = ask(&git_dir)?;
+    let common_dir = ask(&common_dir);
+    Some(RepoPaths {
+        is_linked_worktree: common_dir.is_some_and(|common| common != git_dir),
+        toplevel,
+        git_dir,
+    })
 }

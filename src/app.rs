@@ -8,7 +8,7 @@
 
 use crate::controller::{
     Clipboard, Components, ContentProvider, Controller, DiffRenderMode, EditorHandoff,
-    EditorOutcome, Effects, GitService, RenderResult, RootProviders,
+    EditorOutcome, Effects, GitService, RenderResult, RootProviders, StatusResult,
 };
 use crate::editor::{EditorLauncher, SpawnError, Spawner};
 use crate::git::{self, Baseline, Status};
@@ -621,6 +621,16 @@ impl GitService for LiveGit {
     fn changed_set(&self, baseline: Baseline) -> BTreeMap<PathBuf, Status> {
         git::changed_set(&self.repo_root, baseline, self.base_hint.as_deref())
     }
+    fn refresh(&self, baseline: Baseline) -> StatusResult {
+        let status = git::status(&self.repo_root);
+        let changed = git::changed_set_from(
+            &status,
+            &self.repo_root,
+            baseline,
+            self.base_hint.as_deref(),
+        );
+        (status, changed)
+    }
     fn diff(&self, rel_path: &Path, baseline: Baseline, full_context: bool) -> String {
         git::diff(
             &self.repo_root,
@@ -1058,8 +1068,8 @@ fn suspend_tui() -> io::Result<()> {
 
 /// Choose the baseline for a fresh controller. An absent or invalid config value arrives as
 /// `None`, so the existing root-aware default remains authoritative.
-fn initial_baseline(default: Baseline, configured: Option<Baseline>) -> Baseline {
-    configured.unwrap_or(default)
+fn initial_baseline(default: impl FnOnce() -> Baseline, configured: Option<Baseline>) -> Baseline {
+    configured.unwrap_or_else(default)
 }
 
 /// Build the initial controller from the resolved root and settings. Keeping this seam pure over
@@ -1069,7 +1079,7 @@ fn startup_controller(
     eff: &crate::config::EffectiveSettings,
     components: Components,
 ) -> Controller {
-    let baseline = initial_baseline(git::default_baseline(&resolved), eff.baseline);
+    let baseline = initial_baseline(|| git::default_baseline(&resolved), eff.baseline);
     let mut controller = Controller::new_with_changed_file_view(
         resolved,
         baseline,
@@ -1630,23 +1640,126 @@ mod tests {
     #[test]
     fn initial_baseline_uses_configured_value_or_preserves_the_context_default() {
         assert_eq!(
-            initial_baseline(Baseline::Base, None),
+            initial_baseline(|| Baseline::Base, None),
             Baseline::Base,
             "an absent or invalid config value keeps the feature-branch default"
         );
         assert_eq!(
-            initial_baseline(Baseline::Head, None),
+            initial_baseline(|| Baseline::Head, None),
             Baseline::Head,
             "an absent or invalid config value keeps the default-branch default"
         );
         assert_eq!(
-            initial_baseline(Baseline::Base, Some(Baseline::Head)),
+            initial_baseline(|| Baseline::Base, Some(Baseline::Head)),
             Baseline::Head
         );
         assert_eq!(
-            initial_baseline(Baseline::Head, Some(Baseline::Base)),
+            initial_baseline(
+                || unreachable!("the default asks git, so a configured value must not"),
+                Some(Baseline::Base)
+            ),
             Baseline::Base
         );
+    }
+
+    /// Every git process costs milliseconds at launch or on each focus-gain, so the number is part
+    /// of the behaviour: raise one of these only for a question the same step does not already
+    /// answer. Each query counts twice, for itself and for the filter inventory that must precede it.
+    /// Only this thread's commands count, so the render worker's diff is not in these numbers.
+    #[test]
+    fn git_processes_per_action_stay_at_the_number_of_distinct_questions() {
+        let repo = std::env::temp_dir().join(format!("hfv-git-count-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&repo);
+        std::fs::create_dir_all(&repo).unwrap();
+        let run = |args: &[&str]| {
+            let mut command = Command::new("git");
+            // A git hook, for one, exports these; the fixture must never write to that repository.
+            for var in [
+                "GIT_DIR",
+                "GIT_WORK_TREE",
+                "GIT_COMMON_DIR",
+                "GIT_INDEX_FILE",
+                "GIT_OBJECT_DIRECTORY",
+                "GIT_CONFIG",
+            ] {
+                command.env_remove(var);
+            }
+            let done = command
+                .args(["-c", "user.name=T", "-c", "user.email=t@example.com"])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .current_dir(&repo)
+                .status()
+                .expect("git runs");
+            assert!(done.success(), "git {args:?}");
+        };
+        std::fs::write(repo.join("a.txt"), "1\n").unwrap();
+        run(&["init", "-q", "-b", "main"]);
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "one"]);
+        run(&["branch", "develop"]);
+        std::fs::write(repo.join("b.txt"), "1\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "two"]);
+        run(&["checkout", "-q", "-b", "feature"]);
+        std::fs::write(repo.join("a.txt"), "2\n").unwrap();
+        std::fs::write(repo.join("new.txt"), "1\n").unwrap();
+
+        fn counted<T>(action: impl FnOnce() -> T) -> (T, usize) {
+            let before = git::commands_built();
+            let out = action();
+            (out, git::commands_built() - before)
+        }
+        let ctx = crate::context::LaunchContext {
+            cwd: repo.clone(),
+            ..Default::default()
+        };
+        let (resolved, n) = counted(|| root::resolve(&ctx));
+        assert_eq!(n, 2, "resolving the root is one question");
+        let (baseline, n) = counted(|| git::default_baseline(&resolved));
+        assert_eq!((baseline, n), (Baseline::Base, 4), "base branch, HEAD");
+
+        let live = LiveGit {
+            repo_root: repo.clone(),
+            base_hint: None,
+        };
+        let ((status, changed), n) = counted(|| live.refresh(Baseline::Head));
+        assert_eq!((status.len(), changed.len(), n), (2, 2, 2), "one status");
+        let ((status, changed), n) = counted(|| live.refresh(Baseline::Base));
+        assert_eq!(
+            (status.len(), changed.len(), n),
+            (2, 2, 8),
+            "status, base branch, merge-base, diff"
+        );
+        let hinted = LiveGit {
+            repo_root: repo.clone(),
+            base_hint: Some("develop".to_string()),
+        };
+        let (_, changed) = hinted.refresh(Baseline::Base);
+        assert_eq!(changed.len(), 3, "b.txt is new since the hinted base");
+
+        let components = Components {
+            providers: Box::new({
+                let repo = repo.clone();
+                move |_| RootProviders {
+                    git: Arc::new(LiveGit {
+                        repo_root: repo.clone(),
+                        base_hint: None,
+                    }),
+                    content: Box::new(RouteContent),
+                }
+            }),
+            editor: Box::new(RouteEditor),
+            clipboard: Box::new(RouteClipboard),
+            renderers: None,
+        };
+        let (mut controller, n) = counted(|| Controller::new(resolved, Baseline::Base, components));
+        assert_eq!(n, 10, "construction is one refresh plus HEAD");
+        assert_eq!(controller.view_state().branch.as_deref(), Some("feature"));
+        let (_, n) = counted(|| controller.handle_focus_gained());
+        assert_eq!(n, 10, "so is a focus-gain");
+        drop(controller);
+        let _ = std::fs::remove_dir_all(&repo); // the render worker's last git may still hold it
     }
 
     #[test]

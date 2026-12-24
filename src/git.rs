@@ -20,6 +20,7 @@
 //! *compute* it.
 
 use crate::root::Resolved;
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::io::Read;
@@ -190,13 +191,24 @@ pub fn changed_set(
     baseline: Baseline,
     base_hint: Option<&str>,
 ) -> BTreeMap<PathBuf, Status> {
+    changed_set_from(&status(repo_root), repo_root, baseline, base_hint)
+}
+
+/// [`changed_set`] from a [`status`] the caller already has, so one refresh scans the working tree
+/// once and its markers and changed-set describe the same moment.
+pub fn changed_set_from(
+    status: &BTreeMap<PathBuf, Status>,
+    repo_root: &Path,
+    baseline: Baseline,
+    base_hint: Option<&str>,
+) -> BTreeMap<PathBuf, Status> {
     match baseline {
         // Uncommitted changes vs HEAD — exactly the working-tree status.
-        Baseline::Head => status(repo_root),
+        Baseline::Head => status.clone(),
         Baseline::Base => {
             // No resolvable base → degrade to a HEAD comparison (consistent with diff()).
             let Some(fork) = base_fork_point(repo_root, base_hint) else {
-                return status(repo_root);
+                return status.clone();
             };
             // `git diff <fork>` compares the fork-point tree to the working tree, so it
             // already includes committed-on-branch AND uncommitted tracked changes.
@@ -215,9 +227,9 @@ pub fn changed_set(
                 map = parse_name_status(&out);
             }
             // Untracked files aren't in `git diff` but are part of the body of work.
-            for (path, s) in status(repo_root) {
-                if s == Status::Untracked {
-                    map.entry(path).or_insert(Status::Untracked);
+            for (path, s) in status {
+                if *s == Status::Untracked {
+                    map.entry(path.clone()).or_insert(Status::Untracked);
                 }
             }
             map
@@ -476,11 +488,11 @@ fn configured_filter_overrides_within(
             .map(|_| buf);
         let _ = sender.send(read);
     });
-    // On overrun the child is killed and reaped. Do not parse a partial listing.
+    // Read first, then wait: end of output means the child is exiting, so the wait is short. On
+    // overrun the wait kills and reaps the child. Do not parse a partial listing.
+    let read = receiver.recv_timeout(deadline.saturating_duration_since(Instant::now()));
     let status = crate::proc::wait_until(&mut child, deadline)?;
-    let stdout = receiver
-        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        .ok()??;
+    let stdout = read.ok()??;
     if stdout.len() as u64 >= MAX_FILTER_INVENTORY_BYTES {
         return None;
     }
@@ -524,6 +536,7 @@ fn filter_overrides_from_config(output: &[u8]) -> Option<Vec<OsString>> {
 /// inventory and every viewer query. The inventory runs only the built-in `git config`, which
 /// reads configuration but does not read attributes/index content or invoke filter drivers.
 fn base_git_command(repo_root: &Path) -> Command {
+    COMMANDS_BUILT.set(COMMANDS_BUILT.get() + 1);
     let mut cmd = Command::new("git");
     cmd.env("GIT_OPTIONAL_LOCKS", "0")
         // Refuse promisor lazy fetches and every transport protocol: a hostile partial clone with
@@ -566,6 +579,17 @@ fn base_git_command(repo_root: &Path) -> Command {
         // by `--ignore-submodules=dirty` on the status and diff argv below.
         .args(["-c", "diff.submodule=short"]);
     cmd
+}
+
+thread_local! {
+    static COMMANDS_BUILT: Cell<usize> = const { Cell::new(0) };
+}
+
+/// How many git commands this thread has built, filter inventories included. Every process costs
+/// several milliseconds, and most run on the input thread, so a test pins the number per action.
+#[doc(hidden)]
+pub fn commands_built() -> usize {
+    COMMANDS_BUILT.get()
 }
 
 /// Build a `git -C <dir> <args>` command hardened for read-only use against an **untrusted**
