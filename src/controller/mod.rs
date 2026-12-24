@@ -50,11 +50,12 @@ use crate::presenter::{
 };
 use crate::preview::{
     BranchState, PreviewDocument, PreviewInteractionState, PreviewOrigin, PreviewPresentation,
-    PreviewSelection,
+    PreviewSelection, PreviewText,
 };
 use crate::project_search::ProjectSearchState;
 use crate::render::Renderers;
 use crate::root::Resolved;
+use crate::text_layout::{MarkedLines, RowMap, WrapIndex};
 use crate::tree::{Node, NodeKind, TreeModel};
 use crate::update::{self, NoticeSnapshot, UpdateState};
 use crate::view_policy::{
@@ -62,10 +63,11 @@ use crate::view_policy::{
 };
 use annotation::{AnnotationEditorState, AnnotationListState};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
-use git_apply::{DeferredPreview, PreviewStamp};
+use git_apply::{DeferredPreview, GitRefresh, PreviewStamp};
 use pinned::PinnedSnapshot;
 use ratatui::layout::Position;
 use ratatui::text::{Line, Text};
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::panic::AssertUnwindSafe;
@@ -74,90 +76,39 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak, mpsc};
 use std::time::{Duration, Instant};
 
-/// Count the rows a preview's displayed lines occupy at its measured viewport width.
-///
-/// Layout remains controller behavior: a pinned preview passes its own lines and
-/// interaction value without teaching [`PreviewInteractionState`] about ratatui text layout.
-fn rendered_rows(
-    interaction: &PreviewInteractionState,
-    lines: &[Line<'_>],
-    wrap: bool,
-    overlay_columns: usize,
-) -> u16 {
-    let count = if wrap {
-        wrapped_rows_before(interaction, lines, lines.len(), overlay_columns)
-    } else {
-        lines.len()
-    };
-    count.min(u16::MAX as usize) as u16
-}
-
-/// Count wrapped display rows before source line `n` at an interaction's measured width.
-fn wrapped_rows_before(
-    interaction: &PreviewInteractionState,
-    lines: &[Line<'_>],
-    n: usize,
-    overlay_columns: usize,
-) -> usize {
-    let width = interaction.viewport_width as usize;
-    lines
-        .iter()
-        .take(n)
-        .map(|line| crate::text_layout::line_wrapped_rows_prefixed(line, width, overlay_columns))
-        .sum()
-}
-
-/// Find the one-based source line shown at a zero-based display row.
-fn line_at_row(
-    interaction: &PreviewInteractionState,
-    lines: &[Line<'_>],
-    row: usize,
-    wrap: bool,
-    overlay_columns: usize,
-) -> usize {
-    if !wrap {
-        return row + 1;
-    }
-    let mut rows = 0usize;
-    for (index, line) in lines.iter().enumerate() {
-        rows += crate::text_layout::line_wrapped_rows_prefixed(
-            line,
-            interaction.viewport_width as usize,
-            overlay_columns,
-        );
-        if row < rows {
-            return index + 1;
-        }
-    }
-    lines.len().max(1)
-}
-
-fn max_line_width(lines: &[Line<'_>]) -> u16 {
-    lines
-        .iter()
-        .map(Line::width)
-        .max()
-        .unwrap_or(0)
-        .min(u16::MAX as usize) as u16
-}
-
-/// Clamp an interaction's viewport offsets to the supplied displayed lines.
+/// Clamp an interaction's viewport offsets to the preview it scrolls.
 fn clamp_offsets(
     interaction: &mut PreviewInteractionState,
-    lines: &[Line<'_>],
+    rows: &RowMap,
+    text: &PreviewText,
     wrap: bool,
-    overlay_columns: usize,
 ) {
-    interaction.vertical_scroll = interaction.vertical_scroll.min(
-        rendered_rows(interaction, lines, wrap, overlay_columns)
-            .saturating_sub(interaction.viewport_height),
-    );
-    let horizontal_max = if wrap {
-        0
-    } else {
-        max_line_width(lines).saturating_sub(interaction.viewport_width)
-    };
-    interaction.horizontal_scroll = interaction.horizontal_scroll.min(horizontal_max);
+    interaction.vertical_scroll = interaction
+        .vertical_scroll
+        .min(max_scroll(interaction, rows));
+    interaction.horizontal_scroll =
+        interaction
+            .horizontal_scroll
+            .min(max_hscroll(interaction, text, wrap));
+}
+
+/// The largest valid vertical offset: the preview's rows minus the viewport height.
+fn max_scroll(interaction: &PreviewInteractionState, rows: &RowMap) -> u16 {
+    clamped_rows(rows).saturating_sub(interaction.viewport_height)
+}
+
+/// The largest valid horizontal offset: the widest line minus the viewport width. Zero while
+/// wrapping, where no line overflows the pane.
+fn max_hscroll(interaction: &PreviewInteractionState, text: &PreviewText, wrap: bool) -> u16 {
+    if wrap {
+        return 0;
+    }
+    (text.max_width().min(u16::MAX as usize) as u16).saturating_sub(interaction.viewport_width)
+}
+
+/// A preview's row count as a scroll offset can address it.
+fn clamped_rows(rows: &RowMap) -> u16 {
+    rows.total().min(u16::MAX as usize) as u16
 }
 
 /// Tree-column width as a percentage of the pane: its default and the bounds the resize keys
@@ -229,6 +180,12 @@ pub trait GitService: Send + Sync {
     /// The set of files changed against `baseline` (drives the changed-only filter, AC-6,
     /// and is recomputed when the baseline toggles, AC-16).
     fn changed_set(&self, baseline: Baseline) -> BTreeMap<PathBuf, Status>;
+    /// [`status`](Self::status) and [`changed_set`](Self::changed_set) for one refresh. The live
+    /// service overrides it: the changed-set is built from the status, so asking for the two
+    /// separately scans the working tree twice.
+    fn refresh(&self, baseline: Baseline) -> StatusResult {
+        (self.status(), self.changed_set(baseline))
+    }
     /// Raw unified diff text for one repo-root-relative path against `baseline` (AC-9). With
     /// `full_context`, git emits the whole file as context (for the full-file diff view);
     /// otherwise it returns the compact hunks-only diff.
@@ -237,6 +194,31 @@ pub trait GitService: Send + Sync {
     /// `baseline`. Empty `rel_dir` means the whole tree root. Used by git-status mode (`d`)
     /// when a directory is selected.
     fn diff_directory(&self, rel_dir: &Path, baseline: Baseline) -> String;
+    /// [`diff`](Self::diff), giving up with `None` once `superseded` says the answer is no longer
+    /// wanted. The render worker asks this way, because it cannot start the next preview until the
+    /// answer is in: a git that hangs would keep every later preview from showing. The live service
+    /// overrides it.
+    fn diff_unless(
+        &self,
+        rel_path: &Path,
+        baseline: Baseline,
+        full_context: bool,
+        superseded: &dyn Fn() -> bool,
+    ) -> Option<String> {
+        let _ = superseded;
+        Some(self.diff(rel_path, baseline, full_context))
+    }
+    /// [`diff_directory`](Self::diff_directory) on the same terms. A folder of new files takes one
+    /// git call each, so a large one runs for seconds. The live service overrides it.
+    fn diff_directory_unless(
+        &self,
+        rel_dir: &Path,
+        baseline: Baseline,
+        superseded: &dyn Fn() -> bool,
+    ) -> Option<String> {
+        let _ = superseded;
+        Some(self.diff_directory(rel_dir, baseline))
+    }
 }
 
 /// Which command the Diff/FullDiff views delegate to. Cycled by `D`:
@@ -375,35 +357,27 @@ enum EmptyReason {
 /// mistake guidance or an in-flight placeholder for a pinnable file.
 enum ActiveDisplay {
     Loading {
-        content: Arc<Text<'static>>,
+        content: PreviewText,
         previous_title: Option<String>,
         previous_presentation: Option<PreviewPresentation>,
         previous_origin: Option<PreviewOrigin>,
     },
     Directory {
-        content: Arc<Text<'static>>,
+        content: PreviewText,
         notices: Vec<String>,
         presentation: PreviewPresentation,
     },
-    EmptyTree(Arc<Text<'static>>),
+    EmptyTree(PreviewText),
     Document(PreviewDocument),
 }
 
 impl ActiveDisplay {
-    fn content(&self) -> &Text<'static> {
+    fn text(&self) -> &PreviewText {
         match self {
-            Self::Loading { content, .. } | Self::EmptyTree(content) => content,
-            Self::Directory { content, .. } => content,
-            Self::Document(document) => document.content(),
-        }
-    }
-
-    /// A shared handle to the displayed content — what every per-frame projection clones.
-    fn shared_content(&self) -> Arc<Text<'static>> {
-        match self {
-            Self::Loading { content, .. } | Self::EmptyTree(content) => Arc::clone(content),
-            Self::Directory { content, .. } => Arc::clone(content),
-            Self::Document(document) => document.shared_content(),
+            Self::Loading { content, .. }
+            | Self::EmptyTree(content)
+            | Self::Directory { content, .. } => content,
+            Self::Document(document) => document.preview_text(),
         }
     }
 
@@ -605,15 +579,16 @@ struct ProjectSearchJob {
 /// scan runs) or the final result (`done == true`).
 struct ProjectSearchCompletion {
     seq: u64,
-    output: crate::repo_search::SearchOutput,
+    /// `None` when the scan crashed.
+    output: Option<crate::repo_search::SearchOutput>,
     done: bool,
 }
 
-/// A re-root's off-thread git result: the working-tree status (tree markers, AC-7) and the
-/// changed-set against the active baseline (the changed-only filter, AC-6), both keyed by
-/// repo-root-relative path. Carried over a one-shot channel from the worker `re_root` spawns to
-/// the `poll` that applies them.
-type StatusResult = (BTreeMap<PathBuf, Status>, BTreeMap<PathBuf, Status>);
+/// One refresh's git result: the working-tree status (tree markers, AC-7) and the changed-set
+/// against the active baseline (the changed-only filter, AC-6), both keyed by repo-root-relative
+/// path. A re-root carries it over a one-shot channel from the worker it spawns to the `poll` that
+/// applies it.
+pub type StatusResult = (BTreeMap<PathBuf, Status>, BTreeMap<PathBuf, Status>);
 
 /// The single open modal overlay, or [`Modal::None`] when the columns have focus. Opening any
 /// variant replaces the previous one; `Modal::None` closes it (including on
@@ -781,62 +756,12 @@ impl Modal {
     }
 }
 
-#[derive(Clone)]
-struct VerticalExtentKey {
+/// The active preview's wrapped rows, kept until its content, width or line-select marks change.
+struct ActiveWrap {
     /// Held as a `Weak` so replaced documents free their lines while still keeping the `ArcInner`
-    /// address reserved (preventing ABA reuse). `wrap` is carried explicitly because `w` updates
-    /// wrapping on the same `Arc` until any reflow lands.
+    /// address reserved (preventing ABA reuse).
     content: Weak<Text<'static>>,
-    width: u16,
-    height: u16,
-    overlay: usize,
-    wrap: bool,
-}
-
-impl PartialEq for VerticalExtentKey {
-    fn eq(&self, other: &Self) -> bool {
-        Weak::ptr_eq(&self.content, &other.content)
-            && self.width == other.width
-            && self.height == other.height
-            && self.overlay == other.overlay
-            && self.wrap == other.wrap
-    }
-}
-
-impl Eq for VerticalExtentKey {}
-
-struct VerticalExtent {
-    key: VerticalExtentKey,
-    max: u16,
-}
-
-#[derive(Clone)]
-struct PinnedExtentKey {
-    content: Weak<Text<'static>>,
-    width: u16,
-    height: u16,
-    wrap: bool,
-}
-
-impl PartialEq for PinnedExtentKey {
-    fn eq(&self, other: &Self) -> bool {
-        Weak::ptr_eq(&self.content, &other.content)
-            && self.width == other.width
-            && self.height == other.height
-            && self.wrap == other.wrap
-    }
-}
-
-impl Eq for PinnedExtentKey {}
-
-struct PinnedExtent {
-    key: PinnedExtentKey,
-    max: u16,
-}
-
-struct HorizontalExtent {
-    content: Weak<Text<'static>>,
-    max_width: u16,
+    index: Arc<WrapIndex>,
 }
 
 fn scroll_effects(moved: bool) -> Effects {
@@ -888,12 +813,9 @@ pub struct Controller {
     /// Mutable viewport, search, and displayed-text selection state for the active preview.
     /// A pinned snapshot owns a distinct clone of this value.
     active_interaction: PreviewInteractionState,
-    content_v_extent: Option<VerticalExtent>,
-    pinned_v_extent: Option<PinnedExtent>,
-    content_h_extent: Option<HorizontalExtent>,
-    pinned_h_extent: Option<HorizontalExtent>,
+    active_wrap_index: RefCell<Option<ActiveWrap>>,
     /// How many times a wheel/key scroll missed an extent memo and re-walked the document.
-    extent_recomputes: usize,
+    extent_recomputes: Cell<usize>,
     /// The one optional frozen document and independently evolving interaction state.
     pinned_snapshot: Option<PinnedSnapshot>,
     /// The pinned preview's share of the preview area, preserved across removal/recreation.
@@ -986,6 +908,9 @@ pub struct Controller {
     job_tx: mpsc::Sender<RenderJob>,
     result_rx: mpsc::Receiver<RenderCompletion>,
     latest_seq: u64,
+    /// `latest_seq` as the render worker sees it, so a directory diff nobody is waiting for any more
+    /// stops instead of holding up the next preview.
+    render_latest: Arc<AtomicU64>,
     /// Dedicated project-content search worker. Its sequence is bumped synchronously on every query
     /// edit, open, close, and re-root, so [`poll`](Self::poll) can discard results for a superseded
     /// query or closed modal. `project_search_latest` mirrors the sequence for the worker, whose
@@ -1168,17 +1093,13 @@ impl Controller {
         // The launch base-branch hint is session-level — recorded once here and carried across
         // re-roots (F). It is `None` outside a repo / when herdr gave no hint.
         let base_branch = resolved.base_branch.clone();
-        // The current branch for the tree's bottom-border title, from the resolved repo root
-        // (cached, never per-frame). `None` outside a repo / on detached HEAD.
-        let (current_branch, head_oid) = resolved
-            .repo_root
-            .as_deref()
-            .map_or((None, None), crate::git::head_state);
         // The Content Renderer (and the diff query it needs) live on a worker thread; the
         // controller talks to it over a job channel and reads finished renders off a result
         // channel (AC-23). The worker exits when the job sender (held by the controller) is
         // dropped — which is also how a re-root retires the old worker.
-        let (job_tx, result_rx) = Self::spawn_worker(Arc::clone(&git), content);
+        let render_latest = Arc::new(AtomicU64::new(0));
+        let (job_tx, result_rx) =
+            Self::spawn_worker(Arc::clone(&git), content, Arc::clone(&render_latest));
         let project_search_latest = Arc::new(AtomicU64::new(0));
         let (project_search_tx, project_search_rx) = Self::spawn_project_search_worker(
             Arc::new(crate::repo_search::search_with),
@@ -1204,11 +1125,8 @@ impl Controller {
             focus: Focus::Tree,
             prompt_target: PreviewTarget::Active,
             active_interaction: PreviewInteractionState::default(),
-            content_v_extent: None,
-            pinned_v_extent: None,
-            content_h_extent: None,
-            pinned_h_extent: None,
-            extent_recomputes: 0,
+            active_wrap_index: RefCell::new(None),
+            extent_recomputes: Cell::new(0),
             pinned_snapshot: None,
             preview_split_pct: 50,
             wheel_step: crate::config::DEFAULT_SCROLL_LINES as isize,
@@ -1223,7 +1141,7 @@ impl Controller {
             changed: BTreeMap::new(),
             overrides: HashMap::new(),
             changed_file_view,
-            active_display: ActiveDisplay::EmptyTree(Arc::new(Text::raw(""))),
+            active_display: ActiveDisplay::EmptyTree(PreviewText::new(Text::raw(""))),
             action_notice: None,
             flash: None,
             annotations: AnnotationStore::new(),
@@ -1235,6 +1153,7 @@ impl Controller {
             job_tx,
             result_rx,
             latest_seq: 0,
+            render_latest,
             project_search_tx,
             project_search_rx,
             project_search_seq: 0,
@@ -1242,7 +1161,7 @@ impl Controller {
             reflow_seq: None,
             preview_stamp: None,
             deferred_preview: DeferredPreview::None,
-            head_oid,
+            head_oid: None,
             geom: PaneGeometry::default(),
             last_click: None,
             last_tree_click: None,
@@ -1264,7 +1183,8 @@ impl Controller {
             herdr: None,
             our_workspace_id: None,
             base_branch,
-            current_branch,
+            // Read with the rest of the git state by `refresh_git_state` below.
+            current_branch: None,
             opener: None,
             // Valid default bindings so the run loop can decode before (and if) `app::run` wires the
             // config's `[keys]` overrides via `set_keybindings`; tests inherit these unchanged.
@@ -1275,8 +1195,7 @@ impl Controller {
         // letting it climb into an unrelated enclosing directory/repository (see
         // `index::walk_builder`); a no-op (stays `false`) outside a repo.
         ctrl.tree.set_is_git_repo(is_git_repo);
-        ctrl.refresh_git_state();
-        ctrl.dispatch_render();
+        ctrl.refresh_git(GitRefresh::Fresh);
         ctrl
     }
 
@@ -1287,6 +1206,7 @@ impl Controller {
     fn spawn_worker(
         git: Arc<dyn GitService>,
         content: Box<dyn ContentProvider>,
+        latest: Arc<AtomicU64>,
     ) -> (mpsc::Sender<RenderJob>, mpsc::Receiver<RenderCompletion>) {
         let (job_tx, job_rx) = mpsc::channel::<RenderJob>();
         let (result_tx, result_rx) = mpsc::channel::<RenderCompletion>();
@@ -1306,37 +1226,53 @@ impl Controller {
                 // during load is `previous_title`, and `poll` replaces `active_display` when a
                 // result arrives. A panic outside the guard kills the worker before that send, so
                 // the pane stays on the `Rendering…` placeholder for the session.
+                //
+                // Only git is abandoned part-way. A superseded job that has its diff goes on through
+                // the renderer, which has a time limit of its own, and `poll` drops its result by
+                // seq.
+                let superseded = || latest.load(Ordering::Acquire) > job.seq;
                 let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                    let raw_diff =
-                        if matches!(job.mode, ViewMode::Diff | ViewMode::FullDiff) && job.is_git {
-                            if job.directory_diff {
-                                // Status mode on a directory: pathspec-scoped working-tree/baseline
-                                // diff (rel is empty for the tree root).
-                                let rel = job.rel.as_deref().unwrap_or_else(|| Path::new(""));
-                                Some(git.diff_directory(rel, job.baseline))
-                            } else {
-                                let full = job.mode == ViewMode::FullDiff;
-                                job.rel
-                                    .as_deref()
-                                    .map(|rel| git.diff(rel, job.baseline, full))
-                            }
+                    let raw_diff = if matches!(job.mode, ViewMode::Diff | ViewMode::FullDiff)
+                        && job.is_git
+                    {
+                        if job.directory_diff {
+                            // Status mode on a directory: pathspec-scoped working-tree/baseline
+                            // diff (rel is empty for the tree root).
+                            let rel = job.rel.as_deref().unwrap_or_else(|| Path::new(""));
+                            Some(git.diff_directory_unless(rel, job.baseline, &superseded)?)
                         } else {
-                            None
-                        };
-                    content.render_at_width(
+                            let full = job.mode == ViewMode::FullDiff;
+                            match job.rel.as_deref() {
+                                Some(rel) => {
+                                    Some(git.diff_unless(rel, job.baseline, full, &superseded)?)
+                                }
+                                None => None,
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    Some(content.render_at_width(
                         &job.path,
                         job.mode,
                         raw_diff.as_deref(),
                         job.wrap_width,
                         job.pane_width,
                         job.diff_render_mode,
-                    )
+                    ))
                 }))
-                .unwrap_or_else(|_| RenderResult {
-                    content: Text::raw("[content unavailable: renderer error]"),
-                    notices: vec!["the renderer failed unexpectedly; showing a placeholder".into()],
-                    source: None,
+                .unwrap_or_else(|_| {
+                    Some(RenderResult {
+                        content: Text::raw("[content unavailable: renderer error]"),
+                        notices: vec![
+                            "the renderer failed unexpectedly; showing a placeholder".into(),
+                        ],
+                        source: None,
+                    })
                 });
+                let Some(result) = result else {
+                    continue; // superseded: the controller has already moved on
+                };
                 if result_tx.send(RenderCompletion { job, result }).is_err() {
                     break; // controller gone
                 }
@@ -1371,7 +1307,7 @@ impl Controller {
                 let partial = |output: &crate::repo_search::SearchOutput| {
                     let _ = result_tx.send(ProjectSearchCompletion {
                         seq,
-                        output: output.clone(),
+                        output: Some(output.clone()),
                         done: false,
                     });
                 };
@@ -1382,9 +1318,9 @@ impl Controller {
                 let output = match std::panic::catch_unwind(AssertUnwindSafe(|| {
                     searcher(&job.request, &control)
                 })) {
-                    Ok(Some(output)) => output,
+                    Ok(Some(output)) => Some(output),
                     Ok(None) => continue, // cancelled: a newer job (or a close) superseded it
-                    Err(_) => crate::repo_search::SearchOutput::default(),
+                    Err(_) => None,
                 };
                 if result_tx
                     .send(ProjectSearchCompletion {
@@ -1468,7 +1404,8 @@ impl Controller {
         // `job_tx` drops the old sender, so the old worker (holding the old git Arc + content)
         // exits; the new worker owns the new providers.
         let RootProviders { git, content } = (self.providers)(&resolved);
-        let (job_tx, result_rx) = Self::spawn_worker(Arc::clone(&git), content);
+        let (job_tx, result_rx) =
+            Self::spawn_worker(Arc::clone(&git), content, Arc::clone(&self.render_latest));
         self.git = git;
         self.job_tx = job_tx;
         self.result_rx = result_rx;
@@ -1501,9 +1438,8 @@ impl Controller {
         self.overrides.clear();
         // The old root's rendered content is invalid under the new root. The dispatch below
         // installs a typed loading state until the new root's first document lands.
-        self.active_display = ActiveDisplay::EmptyTree(Arc::new(Text::raw("")));
-        self.content_v_extent = None;
-        self.content_h_extent = None;
+        self.active_display = ActiveDisplay::EmptyTree(PreviewText::new(Text::raw("")));
+        *self.active_wrap_index.get_mut() = None;
         let cleared_annotations = self.annotations.clear();
         self.action_notice = (cleared_annotations > 0).then(|| {
             format!(
@@ -1571,11 +1507,7 @@ impl Controller {
             // render worker. On panic we simply don't send; `poll` already handles the resulting
             // `Disconnected`/empty channel (it drops the receiver), so the markers just don't fill
             // in for this switch rather than crashing.
-            let computed = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                let status = git.status();
-                let changed = git.changed_set(baseline);
-                (status, changed)
-            }));
+            let computed = std::panic::catch_unwind(AssertUnwindSafe(|| git.refresh(baseline)));
             if let Ok(result) = computed {
                 let _ = tx.send(result); // receiver may be gone if re-rooted again — fine
             }
@@ -1625,7 +1557,7 @@ impl Controller {
         &self.root
     }
     pub fn content(&self) -> &Text<'static> {
-        self.active_display.content()
+        self.active_display.text().text()
     }
 
     /// The complete settled active file preview, or `None` for loading, directory, and empty-tree
@@ -1635,7 +1567,7 @@ impl Controller {
     }
 
     fn active_lines(&self) -> &[Line<'static>] {
-        &self.active_display.content().lines
+        &self.active_display.text().text().lines
     }
 
     fn active_source(&self) -> Option<&[String]> {
@@ -1927,8 +1859,10 @@ impl Controller {
 
         if let Some(line) = target.goto_line() {
             // Mirror `:` confirm: a transformed view (diff / rendered md) has no 1:1 source row,
-            // so force SyntaxContent and queue the jump for when that render lands.
-            if self.selected_view_mode() != Some(ViewMode::SyntaxContent)
+            // so force SyntaxContent and queue the jump for when that render lands. The same while a
+            // git status is on its way: it could turn the view into a diff.
+            if (self.selected_view_mode() != Some(ViewMode::SyntaxContent)
+                || self.status_refresh_pending())
                 && let Some(path) = self
                     .tree
                     .selected()
@@ -2141,14 +2075,14 @@ impl Controller {
         &mut self.active_interaction
     }
 
-    /// How many times a vertical scroll recomputed the active or pinned preview's largest offset
-    /// instead of reusing the memo keyed on its document, viewport, wrap and overlay.
+    /// How many times the active or pinned preview's wrapped rows were laid out, instead of reusing
+    /// the layout already made for the same document, width and line-select marks.
     ///
     /// A test seam like [`crate::tree::TreeModel::walk_counts`]: take it before and after a burst of
-    /// scrolls and assert the delta, so "the memo avoids re-walking wrapped rows" is proved by a
+    /// scrolls or draws and assert the delta, so "wrapped rows are not re-walked" is proved by a
     /// count rather than a stopwatch. Monotonic.
     pub fn extent_recomputes(&self) -> usize {
-        self.extent_recomputes
+        self.extent_recomputes.get()
     }
 
     /// The most recently dispatched render's sequence number.
@@ -2177,11 +2111,10 @@ impl Controller {
         // scrolling stay in lockstep without rebuilding the rows on every scroll), and falls
         // back to the selected node while a render is still in flight or no file is loaded.
         let wrap = self.active_wrap_with(nodes.get(selected));
-        // The wrapped-aware content row total, so the content vertical scrollbar sizes/positions
-        // against the SAME extent the scroll clamp uses (raw `lines.len()` undercounts under wrap,
-        // mis-sizing the thumb / hiding the bar). Computed with the wrap we already have — no extra
-        // tree walk.
-        let content_rows = self.rendered_line_count_for(wrap);
+        // The wrapped-aware row layout, so the scrollbar is sized by the SAME rows the scroll clamp
+        // uses (raw `lines.len()` undercounts under wrap). Built with the wrap we already have — no
+        // extra tree walk.
+        let rows = self.active_rows_for(wrap);
         // Inset the transformed views (rendered markdown / diff) one column from the left border so
         // their delegate output — which starts at column 0 — doesn't hug it; syntax/plain files
         // already get that gap from bat's line-number gutter, so they stay flush (no double gap).
@@ -2249,7 +2182,8 @@ impl Controller {
             nodes,
             selected,
             active: PreviewProjection {
-                content: self.active_display.shared_content(),
+                content: self.active_display.text().shared(),
+                max_width: Some(self.active_display.text().max_width()),
                 notices: self.notices(),
                 flash: self.flash.as_ref().map(|f| crate::presenter::FlashLine {
                     text: f.text.clone(),
@@ -2259,8 +2193,9 @@ impl Controller {
                 rendering: self.active_display.is_loading(),
                 scroll: self.active_interaction.vertical_scroll,
                 hscroll: self.active_interaction.horizontal_scroll,
-                rows: content_rows,
+                rows: clamped_rows(&rows),
                 wrap,
+                wrap_index: rows.into_wrap_index(),
                 pad_left: content_pad_left,
                 search: self
                     .active_interaction
@@ -2651,7 +2586,7 @@ impl Controller {
         self.scroll_vertical(
             delta,
             before,
-            |this| this.content_v_max(),
+            |this| this.max_content_scroll(),
             |this, next| this.active_interaction.vertical_scroll = next,
         )
     }
@@ -2667,7 +2602,7 @@ impl Controller {
         self.scroll_vertical(
             delta,
             before,
-            |this| this.pinned_v_max(),
+            |this| this.max_pinned_scroll(),
             |this, next| {
                 if let Some(interaction) = this.pinned_interaction_mut() {
                     interaction.vertical_scroll = next;
@@ -2680,7 +2615,7 @@ impl Controller {
         &mut self,
         delta: isize,
         before: u16,
-        max_of: impl FnOnce(&mut Self) -> u16,
+        max_of: impl FnOnce(&Self) -> u16,
         set: impl FnOnce(&mut Self, u16),
     ) -> bool {
         if delta == 0 || (delta < 0 && before == 0) {
@@ -2695,57 +2630,6 @@ impl Controller {
         true
     }
 
-    fn content_v_max(&mut self) -> u16 {
-        let key = self.content_extent_key();
-        if let Some(hit) = &self.content_v_extent
-            && hit.key == key
-        {
-            return hit.max;
-        }
-        self.extent_recomputes += 1;
-        let max = self
-            .rendered_line_count_for(key.wrap)
-            .saturating_sub(self.active_interaction.viewport_height);
-        self.content_v_extent = Some(VerticalExtent { key, max });
-        max
-    }
-
-    fn content_extent_key(&self) -> VerticalExtentKey {
-        VerticalExtentKey {
-            content: Arc::downgrade(&self.active_display.shared_content()),
-            width: self.active_interaction.viewport_width,
-            height: self.active_interaction.viewport_height,
-            overlay: self.content_overlay_glyph_cols(),
-            wrap: self.active_wrap(),
-        }
-    }
-
-    fn pinned_v_max(&mut self) -> u16 {
-        let Some(key) = self.pinned_extent_key() else {
-            return 0;
-        };
-        if let Some(hit) = &self.pinned_v_extent
-            && hit.key == key
-        {
-            return hit.max;
-        }
-        self.extent_recomputes += 1;
-        let max = self.max_pinned_scroll();
-        self.pinned_v_extent = Some(PinnedExtent { key, max });
-        max
-    }
-
-    fn pinned_extent_key(&self) -> Option<PinnedExtentKey> {
-        let document = self.pinned_document()?;
-        let interaction = self.pinned_interaction()?;
-        Some(PinnedExtentKey {
-            content: Arc::downgrade(&document.shared_content()),
-            width: interaction.viewport_width,
-            height: interaction.viewport_height,
-            wrap: document.presentation().wrap(),
-        })
-    }
-
     fn pinned_viewport_height(&self) -> u16 {
         self.pinned_interaction()
             .map_or(0, |state| state.viewport_height)
@@ -2754,122 +2638,88 @@ impl Controller {
     /// The frozen preview's largest valid vertical offset, computed only from its own immutable
     /// document and independently measured viewport.
     fn max_pinned_scroll(&self) -> u16 {
-        let Some(document) = self.pinned_document() else {
-            return 0;
-        };
-        let Some(interaction) = self.pinned_interaction() else {
-            return 0;
-        };
-        rendered_rows(
-            interaction,
-            &document.content().lines,
-            document.presentation().wrap(),
-            0,
-        )
-        .saturating_sub(interaction.viewport_height)
+        self.pinned_snapshot.as_ref().map_or(0, |pin| {
+            max_scroll(&pin.interaction, &self.pinned_rows(pin))
+        })
     }
 
     fn scroll_pinned_to_line(&mut self, line_1based: usize) {
-        let Some(pin) = self.pinned_snapshot.as_mut() else {
+        let Some(pin) = self.pinned_snapshot.as_ref() else {
             return;
         };
-        let lines = &pin.document.content().lines;
-        let wrap = pin.document.presentation().wrap();
-        let interaction = &mut pin.interaction;
-        let line = line_1based.max(1).min(lines.len().max(1));
-        let offset = if wrap {
-            wrapped_rows_before(interaction, lines, line - 1, 0)
-        } else {
-            line - 1
-        };
-        let max =
-            rendered_rows(interaction, lines, wrap, 0).saturating_sub(interaction.viewport_height);
-        interaction.vertical_scroll = (offset.min(u16::MAX as usize) as u16).min(max);
+        let line = line_1based.clamp(1, pin.document.content().lines.len().max(1));
+        let rows = self.pinned_rows(pin);
+        let offset = rows.row_of(line - 1).min(u16::MAX as usize) as u16;
+        let max = max_scroll(&pin.interaction, &rows);
+        if let Some(interaction) = self.pinned_interaction_mut() {
+            interaction.vertical_scroll = offset.min(max);
+        }
     }
 
-    /// The largest valid scroll offset: total rendered lines minus the viewport height.
+    /// The largest valid scroll offset: total rendered rows minus the viewport height.
     fn max_content_scroll(&self) -> u16 {
-        self.rendered_line_count()
-            .saturating_sub(self.active_interaction.viewport_height)
+        max_scroll(&self.active_interaction, &self.active_rows())
     }
 
     /// Clamp the active interaction's two viewport offsets against the currently displayed lines.
     fn clamp_active_interaction(&mut self) {
         let wrap = self.active_wrap();
-        let overlay_columns = self.content_overlay_glyph_cols();
-        let lines = &self.active_display.content().lines;
-        clamp_offsets(&mut self.active_interaction, lines, wrap, overlay_columns);
+        let rows = self.active_rows_for(wrap);
+        let text = self.active_display.text();
+        clamp_offsets(&mut self.active_interaction, &rows, text, wrap);
     }
 
-    /// How many rows the content occupies once laid out, so the vertical scroll clamps to the
-    /// real last row. Without wrapping each source line is one (truncated) row. With wrapping a
-    /// line spans multiple rows: ratatui's exact `line_count` is private, and an arithmetic
-    /// `ceil`/`floor` undercounts word wrapping (words don't pack to the column), which would
-    /// leave the bottom of wrapped prose unreachable — so [`crate::text_layout::wrapped_rows`]
-    /// simulates the word packing, floored by the all-columns char-wrap count so leading/interior
-    /// spaces can't
-    /// make it undershoot. Off the per-frame path: only scroll / resize / wrap-toggle keypaths
-    /// reach it (`set_content_viewport` early-returns on an unchanged size).
-    fn rendered_line_count(&self) -> u16 {
-        self.rendered_line_count_for(self.active_wrap())
+    /// The rows the active content is drawn on: one per source line, or as many as ratatui wraps
+    /// each to. The scroll clamp, a jump to a line, the line-select marker and the mouse all map
+    /// through this one layout, so they always agree (AC-3/AC-4).
+    fn active_rows(&self) -> RowMap {
+        self.active_rows_for(self.active_wrap())
     }
 
-    /// Like [`rendered_line_count`] but takes the wrap flag, so a caller that already knows it
-    /// (e.g. `view_state`, which computes wrap from the visible nodes it just built) avoids the
-    /// extra tree walk `effective_wrap` would do. This is the wrapped-aware row total the content
-    /// vertical scrollbar must size/position against — raw `lines.len()` undercounts under wrap.
-    fn rendered_line_count_for(&self, wrap: bool) -> u16 {
-        rendered_rows(
-            &self.active_interaction,
-            self.active_lines(),
-            wrap,
-            self.content_overlay_glyph_cols(),
-        )
-    }
-
-    /// Cumulative display rows the first `n` content (source) lines occupy at the current content
-    /// width when wrapping is on (each line is ≥ 1 row). Shared by [`rendered_line_count_for`] (with
-    /// `n` = the whole line count → the wrapped-row total) and [`scroll_to_line`] (with `n` = line-1 →
-    /// the display-row offset of a source line), so the scroll clamp and the go-to-line target are
-    /// computed by the SAME wrapping logic and therefore always agree (AC-3/AC-4).
-    fn wrapped_rows_before(&self, n: usize) -> usize {
-        wrapped_rows_before(
-            &self.active_interaction,
-            self.active_lines(),
-            n,
-            self.content_overlay_glyph_cols(),
-        )
-    }
-
-    /// The 0-based display-row offset at which 1-based source `line` begins. Without wrap a source
-    /// line maps 1:1 to a row (`line - 1`); with the `w` override wrapping every mode, earlier long
-    /// lines occupy several rows, so the offset is the cumulative wrapped-row count of the lines
-    /// BEFORE it — the same mapping [`scroll_to_line`](Self::scroll_to_line) uses, so line-select's
-    /// keep-marker-visible math agrees with the actual layout under wrap (the copy-line-reference
-    /// wrap fix). Shared by the line-select handlers in the `lineselect`/`mouse` submodules.
-    fn content_row_of_line(&self, line: usize) -> usize {
-        if self.active_wrap() {
-            self.wrapped_rows_before(line.saturating_sub(1))
-        } else {
-            line.saturating_sub(1)
+    /// [`active_rows`](Self::active_rows) for a caller that already knows the wrap flag
+    /// (`view_state`, which has just built the visible nodes), sparing it the extra tree walk.
+    ///
+    /// The wrapped layout is kept and reused while the content, its width and the line-select marks
+    /// stay the same, so scrolling and drawing never re-wrap the file.
+    fn active_rows_for(&self, wrap: bool) -> RowMap {
+        let text = self.active_display.text();
+        if !wrap {
+            return RowMap::PerLine(text.text().lines.len());
         }
+        let width = self.active_interaction.viewport_width;
+        let marked = self.marked_lines();
+        let content = Arc::downgrade(&text.shared());
+        let mut kept = self.active_wrap_index.borrow_mut();
+        if let Some(kept) = kept.as_ref()
+            && Weak::ptr_eq(&kept.content, &content)
+            && kept.index.fits(width, marked)
+        {
+            return RowMap::Wrapped(Arc::clone(&kept.index));
+        }
+        self.extent_recomputes.set(self.extent_recomputes.get() + 1);
+        let index = Arc::new(WrapIndex::new(&text.text().lines, width, marked));
+        *kept = Some(ActiveWrap {
+            content,
+            index: Arc::clone(&index),
+        });
+        RowMap::Wrapped(index)
+    }
+
+    /// The 0-based display-row offset at which 1-based source `line` begins: `line - 1` without
+    /// wrap, or the rows every earlier line wraps to.
+    fn content_row_of_line(&self, line: usize) -> usize {
+        self.active_rows().row_of(line.saturating_sub(1))
     }
 
     /// The inverse of [`content_row_of_line`]: the 1-based source line displayed at 0-based
-    /// display-row offset `row`. Without wrap that is simply `row + 1`; with wrap on, a source line
-    /// spans multiple rows, so walk the cumulative wrapped-row counts until `row` falls inside a
-    /// line. Used to place the line-select marker at the top visible source line on entry and to map
-    /// a mouse click's screen row back to a source line, so both are correct under the `w` wrap
-    /// override (the copy-line-reference wrap fix). Returns at least 1; the last source line for a
-    /// `row` past the end. `active_lines()` empty ⇒ 1 (callers guard the empty case separately).
+    /// display-row offset `row`. Used to place the line-select marker at the top visible source line
+    /// on entry and to map a mouse click's screen row back to a source line. Under wrap, a `row` past
+    /// the end gives the last line.
     fn line_at_content_row(&self, row: usize) -> usize {
-        line_at_row(
-            &self.active_interaction,
-            self.active_lines(),
-            row,
-            self.active_wrap(),
-            self.content_overlay_glyph_cols(),
-        )
+        match self.active_rows() {
+            RowMap::PerLine(_) => row + 1,
+            rows => (rows.locate(row).0 + 1).min(self.active_lines().len().max(1)),
+        }
     }
 
     /// Scroll the content pane horizontally by `delta` columns, clamped to `[0, max]`.
@@ -2880,7 +2730,7 @@ impl Controller {
             delta,
             before,
             wrap,
-            |this| this.content_h_max(),
+            |this| this.max_content_hscroll(),
             |this, next| this.active_interaction.horizontal_scroll = next,
         ))
     }
@@ -2895,7 +2745,7 @@ impl Controller {
             delta,
             before,
             wrap,
-            |this| this.pinned_h_max(),
+            |this| this.max_pinned_hscroll(),
             |this, next| {
                 if let Some(interaction) = this.pinned_interaction_mut() {
                     interaction.horizontal_scroll = next;
@@ -2909,7 +2759,7 @@ impl Controller {
         delta: i32,
         before: u16,
         wrap: bool,
-        max_of: impl FnOnce(&mut Self) -> u16,
+        max_of: impl FnOnce(&Self) -> u16,
         set: impl FnOnce(&mut Self, u16),
     ) -> bool {
         if delta == 0 || (delta < 0 && before == 0) || (wrap && before == 0) {
@@ -2924,68 +2774,25 @@ impl Controller {
         true
     }
 
-    fn content_h_max(&mut self) -> u16 {
-        let content = Arc::downgrade(&self.active_display.shared_content());
-        let width = if let Some(hit) = &self.content_h_extent
-            && Weak::ptr_eq(&hit.content, &content)
-        {
-            hit.max_width
-        } else {
-            self.extent_recomputes += 1;
-            let max_width = max_line_width(self.active_lines());
-            self.content_h_extent = Some(HorizontalExtent { content, max_width });
-            max_width
-        };
-        width.saturating_sub(self.active_interaction.viewport_width)
-    }
-
-    fn pinned_h_max(&mut self) -> u16 {
-        let Some(pin) = self.pinned_snapshot.as_ref() else {
-            return 0;
-        };
-        let viewport_width = pin.interaction.viewport_width;
-        let content = Arc::downgrade(&pin.document.shared_content());
-        let cached = self
-            .pinned_h_extent
-            .as_ref()
-            .filter(|hit| Weak::ptr_eq(&hit.content, &content))
-            .map(|hit| hit.max_width);
-        let width = if let Some(width) = cached {
-            width
-        } else {
-            let max_width = max_line_width(&pin.document.content().lines);
-            self.extent_recomputes += 1;
-            self.pinned_h_extent = Some(HorizontalExtent { content, max_width });
-            max_width
-        };
-        width.saturating_sub(viewport_width)
-    }
-
     /// The frozen preview's largest valid horizontal offset. Wrapping and viewport width belong
     /// solely to the snapshot interaction state, so this cannot affect active horizontal scroll.
     fn max_pinned_hscroll(&self) -> u16 {
-        let Some(document) = self.pinned_document() else {
-            return 0;
-        };
-        let Some(interaction) = self.pinned_interaction() else {
-            return 0;
-        };
-        if document.presentation().wrap() {
-            0
-        } else {
-            max_line_width(&document.content().lines).saturating_sub(interaction.viewport_width)
-        }
+        self.pinned_snapshot.as_ref().map_or(0, |pin| {
+            max_hscroll(
+                &pin.interaction,
+                pin.document.preview_text(),
+                pin.document.presentation().wrap(),
+            )
+        })
     }
 
-    /// The largest valid horizontal offset: the widest content line minus the viewport width.
-    /// Zero while wrapping (no line overflows the pane, so there is nothing to scroll past).
+    /// The active content's largest valid horizontal offset.
     fn max_content_hscroll(&self) -> u16 {
-        if self.active_wrap() {
-            0
-        } else {
-            max_line_width(self.active_lines())
-                .saturating_sub(self.active_interaction.viewport_width)
-        }
+        max_hscroll(
+            &self.active_interaction,
+            self.active_display.text(),
+            self.active_wrap(),
+        )
     }
 
     /// Right (→/l): expand the selected directory when the tree is focused, or scroll the
@@ -3228,14 +3035,16 @@ impl Controller {
             Baseline::Head => Baseline::Base,
             Baseline::Base => Baseline::Head,
         };
-        // Recompute the changed-set against the new baseline (AC-16) and keep the changed-only
-        // filter consistent with it.
-        self.set_changed(self.git.changed_set(self.baseline));
-        // Drop any pending re-root async status fetch: this synchronous
-        // recompute is now authoritative, so a stale in-flight async result must not clobber
-        // it in `poll`. Invariant: every synchronous git-state recompute invalidates a pending
-        // re-root async fetch. Mirrors `refresh_git_state` → `drop_pending_status`.
-        self.drop_pending_status();
+        if self.status_refresh_pending() {
+            // The new root's first status is still on its way, taken against the old baseline. It
+            // carries the working-tree status too, which nothing else would supply, so replace the
+            // whole of it here (this drops the pending fetch).
+            self.refresh_git_state();
+        } else {
+            // Recompute the changed-set against the new baseline (AC-16) and keep the changed-only
+            // filter consistent with it.
+            self.set_changed(self.git.changed_set(self.baseline));
+        }
         self.dispatch_render(); // a diff is relative to the baseline, so it must re-render
         Effects::redraw()
     }
@@ -3360,8 +3169,7 @@ impl Controller {
                 // The editor took the terminal and may have changed the file: re-query git so
                 // status markers and the changed-set reflect the edit, re-render the pane, and
                 // force a full repaint (the external program drew over the screen).
-                self.refresh_git_state();
-                self.dispatch_render();
+                self.refresh_git(GitRefresh::Fresh);
                 Effects {
                     redraw: true,
                     clear: true,
@@ -3386,8 +3194,7 @@ impl Controller {
                 // this is not a launch failure, so the notice says so (and stays silent-free
                 // for callers that treat a non-zero exit as benign by returning TookOver).
                 self.action_notice = Some(format!("Editor exited with {detail}"));
-                self.refresh_git_state();
-                self.dispatch_render();
+                self.refresh_git(GitRefresh::Fresh);
                 Effects {
                     redraw: true,
                     clear: true,
@@ -3741,8 +3548,7 @@ impl Controller {
     /// picks up changes made outside it (a merge, pull, or commit in another pane). A full
     /// refresh: it re-renders the content (resetting its scroll), since the user asked for it.
     fn refresh(&mut self) -> Effects {
-        self.refresh_git_state();
-        self.dispatch_render();
+        self.refresh_git(GitRefresh::Fresh);
         Effects::redraw()
     }
 
@@ -3796,6 +3602,21 @@ impl Controller {
     /// Whether the open finder is still indexing or matching its current query.
     pub fn finder_busy(&self) -> bool {
         self.modal.finder().is_some_and(FinderState::busy)
+    }
+
+    /// Whether a worker owes a result that will change the screen, so the run loop should check for
+    /// it soon. Every term must clear when its result lands or stops mattering, or the loop never
+    /// goes back to its idle interval. `latest_seq != applied_seq` would not do: selecting a folder
+    /// takes a sequence number without sending a job.
+    pub fn awaiting_worker(&self) -> bool {
+        self.finder_busy()
+            || self
+                .modal
+                .project_search()
+                .is_some_and(ProjectSearchState::searching)
+            || self.active_display.is_loading()
+            || self.reflow_seq == Some(self.latest_seq)
+            || self.status_refresh_pending()
     }
 
     /// Whether the help overlay is currently open.
@@ -3889,9 +3710,10 @@ impl Controller {
     /// fit; `None` when unwrapped (the `w` horizontal-scroll view) so glow keeps its base `-w 0`
     /// natural-width layout and the pane scrolls to reveal the whole table, and `None` before the
     /// first draw has measured the pane (`content_width == 0`). Only the markdown delegate uses it.
-    fn md_wrap_width(&self) -> Option<u16> {
-        (self.active_interaction.viewport_width > 0 && self.effective_wrap())
-            .then_some(self.active_interaction.viewport_width)
+    fn md_wrap_width(&self, mode: ViewMode) -> Option<u16> {
+        // `mode` is the job's own: looking it up from the tree would rebuild every row of it.
+        let fit = mode == ViewMode::RenderedMarkdown && self.wrap_override.unwrap_or(true);
+        self.pane_width().filter(|_| fit)
     }
 
     /// The content pane's drawable text width, unconditional (unlike
@@ -3943,6 +3765,15 @@ impl Controller {
         }
     }
 
+    /// Take the next render's sequence number, telling the worker that any earlier job is no longer
+    /// wanted. The number is published before the job is sent, so the worker can never see a newer
+    /// one without a newer dispatch behind it.
+    fn next_render_seq(&mut self) -> u64 {
+        self.latest_seq += 1;
+        self.render_latest.store(self.latest_seq, Ordering::Release);
+        self.latest_seq
+    }
+
     /// Re-render `path` at `mode` **without** the view-state reset [`dispatch_render`] performs
     /// — shared core for [`rerender_after_wrap_toggle`](Self::rerender_after_wrap_toggle) and
     /// [`rerender_after_resize`](Self::rerender_after_resize), neither of which is a selection
@@ -3961,8 +3792,7 @@ impl Controller {
         if self.tree.drop_vanished_selection() {
             return self.dispatch_render();
         }
-        self.latest_seq += 1;
-        let seq = self.latest_seq;
+        let seq = self.next_render_seq();
         self.reflow_seq = Some(seq);
         self.stamp_preview(&path, mode);
         let rel = self.rel(&path);
@@ -3977,9 +3807,9 @@ impl Controller {
         } else {
             self.baseline
         };
-        // Ignore a send error: if the worker is gone the current content simply stays; `poll` will
-        // never receive a result for this seq, which is fine (nothing was cleared).
-        let _ = self.job_tx.send(RenderJob {
+        // On a send error the worker is gone: the current content simply stays (nothing was cleared),
+        // and no reflow is recorded as due.
+        let sent = self.job_tx.send(RenderJob {
             seq,
             root: self.root.clone(),
             branch: self.captured_branch(),
@@ -3990,10 +3820,13 @@ impl Controller {
             baseline,
             is_git: self.is_git_repo,
             directory_diff: false,
-            wrap_width: self.md_wrap_width(),
+            wrap_width: self.md_wrap_width(mode),
             pane_width: self.pane_width(),
             diff_render_mode: self.diff_render_mode,
         });
+        if sent.is_err() {
+            self.reflow_seq = None;
+        }
     }
 
     /// Dispatch a render of the current selection to the worker thread (AC-23) — never
@@ -4002,8 +3835,7 @@ impl Controller {
     /// the pane synchronously (no job). Every call bumps `latest_seq`, so any still-in-flight
     /// render for the previous selection is superseded and dropped by [`poll`].
     fn dispatch_render(&mut self) {
-        self.latest_seq += 1;
-        let seq = self.latest_seq;
+        let seq = self.next_render_seq();
         // A fresh render means new content — start it at the top-left, never inheriting the
         // previous file's scroll offsets.
         self.active_interaction.vertical_scroll = 0;
@@ -4083,7 +3915,7 @@ impl Controller {
                 baseline,
                 is_git: self.is_git_repo,
                 directory_diff,
-                wrap_width: self.md_wrap_width(),
+                wrap_width: self.md_wrap_width(mode),
                 pane_width: self.pane_width(),
                 diff_render_mode: self.diff_render_mode,
             })
@@ -4093,7 +3925,7 @@ impl Controller {
             let previous_presentation = self.active_display.presentation().copied();
             let previous_origin = self.active_display.displayed_origin().cloned();
             self.active_display = ActiveDisplay::Loading {
-                content: Arc::new(Text::raw("Rendering\u{2026}")),
+                content: PreviewText::new(Text::raw("Rendering\u{2026}")),
                 previous_title,
                 previous_presentation,
                 previous_origin,
@@ -4108,11 +3940,13 @@ impl Controller {
     fn clear_content(&mut self, reason: EmptyReason) {
         self.active_display = match reason {
             EmptyReason::Directory => ActiveDisplay::Directory {
-                content: Arc::new(Text::raw(reason.label())),
+                content: PreviewText::new(Text::raw(reason.label())),
                 notices: Vec::new(),
                 presentation: PreviewPresentation::new(ViewMode::SyntaxContent, false, false),
             },
-            EmptyReason::NoFiles => ActiveDisplay::EmptyTree(Arc::new(Text::raw(reason.label()))),
+            EmptyReason::NoFiles => {
+                ActiveDisplay::EmptyTree(PreviewText::new(Text::raw(reason.label())))
+            }
         };
     }
 
@@ -4147,7 +3981,7 @@ impl Controller {
                 );
                 let display = if job.directory_diff {
                     ActiveDisplay::Directory {
-                        content: Arc::new(result.content),
+                        content: PreviewText::new(result.content),
                         notices: result.notices,
                         presentation,
                     }
@@ -4196,11 +4030,13 @@ impl Controller {
                 // correct even if the `w` wrap override is on. A render that landed EMPTY (a zero-line
                 // body) opens nothing: the marker would otherwise fabricate a `path:1` reference to a
                 // line that does not exist — the same guard the synchronous `L` entry has (its
-                // `active_lines().is_empty()` inert branch). The pending entry is cleared either way.
+                // `active_lines().is_empty()` inert branch). Neither does one that finds a modal open:
+                // the user opened it after `L`, and replacing it would lose what they typed into it.
+                // The pending entry is cleared either way.
                 if let Some(pseq) = self.pending_line_select
                     && pseq == seq
                 {
-                    if !self.active_lines().is_empty() {
+                    if matches!(self.modal, Modal::None) && !self.active_lines().is_empty() {
                         let last = self.active_lines().len();
                         let top = self
                             .line_at_content_row(self.active_interaction.vertical_scroll as usize)
@@ -4247,7 +4083,10 @@ impl Controller {
             if completion.seq == self.project_search_seq
                 && let Some(state) = self.modal.project_search_mut()
             {
-                state.apply(completion.output, completion.done);
+                match completion.output {
+                    Some(output) => state.apply(output, completion.done),
+                    None => state.fail(),
+                }
                 confirm_project_search |= state.take_pending_confirm() == Some(true);
                 applied = true;
             }
@@ -4262,13 +4101,15 @@ impl Controller {
         if let Some(rx) = &self.status_rx {
             match rx.try_recv() {
                 Ok((status, changed)) => {
+                    let before = self.selected_row();
                     self.apply_git_state(&status, changed);
                     self.status_rx = None;
                     // The synchronous `re_root` dispatched the first render against the *empty*
                     // changed-set, so a changed file rendered in content/markdown mode, not Diff.
-                    // Now that the real changed-set has landed, re-dispatch so the current
-                    // selection re-renders in the correct view mode (changed → Diff, AC-9).
-                    self.dispatch_render();
+                    // Now that the real changed-set has landed, the current selection re-renders
+                    // in the correct view mode (changed → Diff, AC-9). A file it says nothing
+                    // about keeps its document, scroll and search.
+                    self.follow_git_state(GitRefresh::Late, before);
                     applied = true;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => self.status_rx = None,
@@ -4588,6 +4429,7 @@ mod tests {
                 viewport_height: 2,
                 ..PreviewInteractionState::default()
             },
+            wrap_index: RefCell::new(None),
         });
 
         ctrl.scroll_pinned_to_line(3);
@@ -4868,7 +4710,7 @@ mod tests {
         }
         ctrl.active_interaction.viewport_width = 30;
         ctrl.active_interaction.viewport_height = 12;
-        let extent = ctrl.content_v_max();
+        let extent = ctrl.max_content_scroll();
         assert!(ctrl.view_state().active.wrap);
 
         std::fs::remove_file(root.join(initial)).unwrap();
@@ -4882,7 +4724,7 @@ mod tests {
 
         assert!(ctrl.view_state().active.wrap, "drawn wrap");
         assert!(ctrl.active_wrap(), "scroll wrap");
-        assert_eq!(ctrl.content_v_max(), extent, "scroll extent");
+        assert_eq!(ctrl.max_content_scroll(), extent, "scroll extent");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -5405,5 +5247,77 @@ mod tests {
             ctrl.help_state().is_some(),
             "off Windows, Ctrl+Alt+? must not close the help overlay"
         );
+    }
+
+    /// Finding the widest line reads the whole file, so it happens once, when the text arrives. This
+    /// document claims a width its text does not have: whatever measured it again would show.
+    #[test]
+    fn nothing_measures_a_preview_again_after_it_arrived() {
+        let mut ctrl = diff_cycle_controller(false);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while ctrl.active_display.document().is_none() {
+            ctrl.poll();
+            assert!(Instant::now() < deadline, "the preview never arrived");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let document = ctrl.active_display.document().unwrap().clone();
+        ctrl.active_display = ActiveDisplay::Document(document.claiming_width(500));
+        ctrl.handle(Intent::PinPreview);
+        let area = ratatui::layout::Rect::new(0, 0, 160, 20);
+        ctrl.set_pane_geometry(crate::presenter::geometry(area, &ctrl.view_state()));
+        let widths = |ctrl: &Controller| {
+            let state = ctrl.view_state();
+            let inner = |rect: Option<ratatui::layout::Rect>| rect.expect("drawn").width;
+            (
+                state.active.max_width,
+                state.pinned.expect("pinned").max_width,
+                inner(ctrl.geom.content_inner),
+                inner(ctrl.geom.pinned_inner),
+            )
+        };
+        let (active, pinned, active_columns, pinned_columns) = widths(&ctrl);
+        assert_eq!((active, pinned), (Some(500), Some(500)));
+
+        ctrl.set_content_viewport(active_columns, 10);
+        ctrl.set_pinned_viewport(Some((pinned_columns, 10)));
+        for (focus, columns) in [
+            (Focus::Content, active_columns),
+            (Focus::Pinned, pinned_columns),
+        ] {
+            ctrl.focus = focus;
+            for _ in 0..500 {
+                ctrl.handle(Intent::Expand); // does nothing once at the edge
+            }
+            let state = ctrl.view_state();
+            let at = match focus {
+                Focus::Content => state.active.hscroll,
+                _ => state.pinned.expect("pinned").hscroll,
+            };
+            assert_eq!(at, 500 - columns, "{focus:?}");
+        }
+    }
+
+    /// The states the loop test in `app` does not reach: a switched worktree's status, the file
+    /// finder's index, and a render worker that takes no more jobs.
+    #[test]
+    fn a_pending_status_or_index_is_awaited_and_a_refused_reflow_is_not() {
+        let mut ctrl = wiring_controller();
+        assert!(!ctrl.awaiting_worker(), "an empty tree owes nothing");
+
+        let (tx, rx) = mpsc::channel();
+        ctrl.status_rx = Some(rx);
+        assert!(ctrl.awaiting_worker(), "the status is on its way");
+        drop(tx); // its worker ended without an answer
+        ctrl.poll();
+        assert!(!ctrl.awaiting_worker(), "nothing will come any more");
+
+        ctrl.handle(Intent::OpenFinder);
+        assert!(ctrl.awaiting_worker(), "the index is being built");
+        ctrl.handle_finder_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!ctrl.awaiting_worker(), "the finder is closed");
+
+        ctrl.job_tx = mpsc::channel().0;
+        ctrl.dispatch_reflow(ctrl.root.join("doc.md"), ViewMode::RenderedMarkdown);
+        assert!(!ctrl.awaiting_worker(), "no worker took the job");
     }
 }

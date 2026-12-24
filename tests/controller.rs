@@ -3747,7 +3747,7 @@ fn toggle_wrap_while_code_render_is_in_flight_survives_render_landing() {
 fn line_select_overlay_invalidates_cached_wrapped_scroll_extent() {
     let dir = TempDir::new();
     // Source-mapped `.rs` with `w` (wrap ON) enters line-select synchronously on the SAME `Arc`,
-    // so only `overlay` (0 -> 1) changes in `VerticalExtentKey`.
+    // so only the marked lines change the rows.
     std::fs::write(dir.path().join("a.rs"), "code\n").unwrap();
     let components = Components {
         providers: Box::new(|_resolved| RootProviders {
@@ -3866,12 +3866,166 @@ fn switching_files_invalidates_vertical_and_horizontal_extent_caches() {
     ctrl.handle_mouse(mouse(MouseEventKind::ScrollRight, 50, 5));
     assert!(
         ctrl.view_state().active.hscroll > short_h + 40,
-        "new document identity must invalidate horizontal extent cache"
+        "a new document brings its own width"
+    );
+}
+
+/// Forty numbered lines of mixed Latin and CJK prose, each wrapping at a narrow width.
+struct CjkProse;
+impl ContentProvider for CjkProse {
+    fn render(&self, _path: &Path, _mode: ViewMode, _raw_diff: Option<&str>) -> RenderResult {
+        let body: Vec<String> = (1..=40)
+            .map(|n| format!("L{n} 终端查看器 a 只读浏览 bc 文件内容"))
+            .collect();
+        RenderResult {
+            content: Text::raw(body.join("\n")),
+            notices: Vec::new(),
+            source: None,
+        }
+    }
+}
+
+#[test]
+fn a_jump_in_wrapped_wide_text_lands_on_the_line_that_is_drawn() {
+    // Wide glyphs do not pack flush to an odd width, and ratatui lets one overhang the last column.
+    // A row count that wraps it instead drifts a little further off with every line above the target.
+    let dir = TempDir::new();
+    std::fs::write(dir.path().join("a.md"), "prose\n").unwrap();
+    let components = Components {
+        providers: Box::new(move |_resolved| RootProviders {
+            git: Arc::new(StubGit::default()),
+            content: Box::new(CjkProse),
+        }),
+        editor: Box::new(StubEditor {
+            fail: false,
+            opened: Arc::new(Mutex::new(Vec::new())),
+            ..Default::default()
+        }),
+        clipboard: Box::new(common::RecordingClipboard::default()),
+        renderers: None,
+    };
+    let mut ctrl = Controller::new(
+        common::resolved(dir.path().to_path_buf(), false),
+        Baseline::Head,
+        components,
+    );
+    await_marker(&mut ctrl, "L40");
+    ctrl.handle(Intent::ToggleZoom);
+
+    for columns in 14..24 {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(columns, 12)).unwrap();
+        let mut draw = |ctrl: &mut Controller| {
+            let state = ctrl.view_state();
+            let mut viewports = Default::default();
+            terminal
+                .draw(|frame| viewports = herdr_file_viewer::presenter::draw(frame, &state))
+                .unwrap();
+            ctrl.set_preview_viewports(viewports);
+            let buffer = terminal.backend().buffer();
+            (1..columns - 1)
+                .map(|x| buffer[(x, 1)].symbol())
+                .collect::<String>()
+        };
+        draw(&mut ctrl);
+        for line in [2, 9, 25, 30] {
+            ctrl.scroll_to_line(line);
+            let top = draw(&mut ctrl);
+            assert!(
+                top.trim_start().starts_with(&format!("L{line} ")),
+                "line {line} at {columns} columns: the top row shows {top:?}"
+            );
+        }
+        let laid_out = ctrl.extent_recomputes();
+        for _ in 0..5 {
+            draw(&mut ctrl);
+            ctrl.handle(Intent::PageDown);
+        }
+        assert_eq!(
+            ctrl.extent_recomputes(),
+            laid_out,
+            "drawing and scrolling must reuse the wrapped rows"
+        );
+    }
+}
+
+/// Everything that changes what a wrapped preview draws gives it other rows: another file, another
+/// width, line-select and each move of its marker. Nothing else does.
+#[test]
+fn wrapped_rows_follow_the_file_the_width_and_the_marked_lines() {
+    struct IndentedLines;
+    impl ContentProvider for IndentedLines {
+        fn render(&self, path: &Path, _mode: ViewMode, _diff: Option<&str>) -> RenderResult {
+            let lines = if path.ends_with("a.rs") { 4 } else { 40 };
+            RenderResult {
+                content: Text::raw(vec!["  abcdefghijkl"; lines].join("\n")),
+                notices: Vec::new(),
+                source: None,
+            }
+        }
+    }
+    let dir = TempDir::new();
+    std::fs::write(dir.path().join("a.rs"), "a\n").unwrap();
+    std::fs::write(dir.path().join("b.rs"), "b\n").unwrap();
+    let components = Components {
+        providers: Box::new(|_resolved| RootProviders {
+            git: Arc::new(StubGit::default()),
+            content: Box::new(IndentedLines),
+        }),
+        editor: Box::new(StubEditor {
+            fail: false,
+            opened: Arc::new(Mutex::new(Vec::new())),
+            ..Default::default()
+        }),
+        clipboard: Box::new(common::RecordingClipboard::default()),
+        renderers: None,
+    };
+    let mut ctrl = Controller::new(
+        common::resolved(dir.path().to_path_buf(), false),
+        Baseline::Head,
+        components,
+    );
+    await_marker(&mut ctrl, "abcdefghijkl");
+    ctrl.handle(Intent::ToggleWrap);
+    ctrl.set_content_viewport(10, 6);
+    let check = |ctrl: &Controller, width: u16, context: &str| {
+        let laid_out = ctrl.extent_recomputes();
+        let shown = ctrl.view_state().active;
+        common::assert_rows_are_current(&shown, width, context);
+        ctrl.view_state();
+        assert!(ctrl.extent_recomputes() <= laid_out + 1, "{context}");
+        shown.content.lines.len()
+    };
+    assert_eq!(check(&ctrl, 10, "a.rs"), 4);
+
+    ctrl.handle(Intent::NavDown);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while check(&ctrl, 10, "b.rs, or a.rs until it is in") != 40 {
+        assert!(std::time::Instant::now() < deadline, "b.rs never came");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        ctrl.poll();
+    }
+    ctrl.set_content_viewport(12, 6);
+    check(&ctrl, 12, "after a resize");
+    ctrl.set_content_viewport(10, 6);
+    check(&ctrl, 10, "after a resize back");
+
+    ctrl.handle(Intent::ToggleFocus);
+    ctrl.handle(Intent::TreeScrollRight);
+    assert!(ctrl.line_select_active());
+    let with_marker = ctrl.view_state().active;
+    check(&ctrl, 10, "in line-select");
+    ctrl.handle_line_select_key(key(KeyCode::Down));
+    check(&ctrl, 10, "after moving the marker");
+    assert_ne!(
+        ctrl.view_state().active.wrap_index,
+        with_marker.wrap_index,
+        "the rows of an indented line depend on whether it is marked"
     );
 }
 
 #[test]
-fn horizontal_edge_burst_reuses_cached_width_and_skips_scans() {
+fn horizontal_edge_burst_reuses_the_measured_width_and_skips_scans() {
     let dir = TempDir::new();
     std::fs::write(dir.path().join("a.rs"), "code\n").unwrap();
     let components = Components {
@@ -3926,6 +4080,11 @@ fn horizontal_edge_burst_reuses_cached_width_and_skips_scans() {
     }
     assert_eq!(ctrl.extent_recomputes(), recomputes_r);
     assert_eq!(ctrl.tree().walk_counts(), walks_r);
+    assert_eq!(
+        ctrl.view_state().active.max_width,
+        Some(ctrl.content().width()),
+        "a frame gets the measured width too"
+    );
 }
 
 #[test]
@@ -4651,6 +4810,51 @@ fn focus_gained_re_queries_git_but_preserves_content_scroll() {
         2,
         "focus-gain does NOT reset the content scroll"
     );
+}
+
+/// Unlike a focus-gain, `r` and coming back from the editor show the file afresh, whatever git says.
+#[test]
+fn refresh_and_editor_return_show_the_file_from_the_top() {
+    for (what, intent, outcome) in [
+        ("r", Intent::Refresh, None),
+        (
+            "editor",
+            Intent::OpenInEditor,
+            Some(EditorOutcome::TookOver),
+        ),
+        (
+            "failed editor",
+            Intent::OpenInEditor,
+            Some(EditorOutcome::NonZeroExit("exit status: 1".into())),
+        ),
+    ] {
+        let dir = TempDir::new();
+        std::fs::write(dir.path().join("a.txt"), "x\n").unwrap();
+        let mut ctrl = Controller::new(
+            common::resolved(dir.path().to_path_buf(), true),
+            Baseline::Head,
+            Components {
+                providers: Box::new(|_resolved| RootProviders {
+                    git: Arc::new(StubGit::default()),
+                    content: Box::new(LinesContent { n: 50 }),
+                }),
+                editor: Box::new(StubEditor {
+                    outcome,
+                    ..Default::default()
+                }),
+                clipboard: Box::new(common::RecordingClipboard::default()),
+                renderers: None,
+            },
+        );
+        await_marker(&mut ctrl, "L0");
+        ctrl.set_content_viewport(40, 10);
+        ctrl.handle(Intent::ToggleFocus);
+        ctrl.handle(Intent::NavDown);
+        assert_eq!(ctrl.view_state().active.scroll, 1);
+
+        ctrl.handle(intent);
+        assert_eq!(ctrl.view_state().active.scroll, 0, "{what}");
+    }
 }
 
 #[test]

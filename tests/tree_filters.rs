@@ -5,10 +5,13 @@ mod common;
 
 use common::{TempDir, init_repo_with_commit};
 use herdr_file_viewer::git::Status;
-use herdr_file_viewer::tree::TreeModel;
+use herdr_file_viewer::tree::{Node, NodeKind, TreeModel};
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fs;
-use std::path::PathBuf;
+#[cfg(unix)]
+use std::os::unix::ffi::OsStringExt;
+use std::path::{Path, PathBuf};
 
 fn names(model: &TreeModel) -> Vec<String> {
     model
@@ -307,4 +310,189 @@ fn status_markers_attach_to_nodes() {
         .find(|n| n.path.ends_with("m.txt"))
         .unwrap();
     assert_eq!(node.status, Some(Status::Modified)); // AC-7 (tree side)
+}
+
+/// A small deterministic generator, so a failure names a seed that reproduces it.
+struct Rng(u64);
+impl Rng {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        ((self.0 >> 33) as usize) % n
+    }
+    /// Names that sort next to each other, so a prefix (`a`, `a-b`, `a.b`, `ab`) is never mistaken
+    /// for a parent, and few enough that one path is often both a file and a directory.
+    fn path(&mut self, max_depth: usize) -> PathBuf {
+        // Two names that read the same as text, and are not.
+        #[cfg(unix)]
+        let raw = [b"\xfe", b"\xff"].map(|raw| OsString::from_vec(raw.to_vec()));
+        #[cfg(not(unix))]
+        let raw = [OsString::from("y"), OsString::from("z")];
+        let text = ["a", "a-b", "a.b", "ab", "B", "é"].map(OsString::from);
+        let names = [&text[..], &raw[..]].concat();
+        (0..=self.below(max_depth))
+            .map(|_| names[self.below(names.len())].clone())
+            .collect()
+    }
+    fn changes(&mut self, max: usize, depth: usize) -> BTreeMap<PathBuf, Status> {
+        const ALL: [Status; 4] = [
+            Status::Modified,
+            Status::Added,
+            Status::Deleted,
+            Status::Untracked,
+        ];
+        (0..self.below(max + 1))
+            .map(|_| (self.path(depth), ALL[self.below(4)]))
+            .collect()
+    }
+}
+
+/// What a row is, without the row type's own methods.
+type Row = (
+    PathBuf,
+    NodeKind,
+    usize,
+    bool,
+    Option<Status>,
+    bool,
+    Option<String>,
+);
+
+fn row(n: &Node) -> Row {
+    (
+        n.path.clone(),
+        n.kind,
+        n.depth,
+        n.expanded,
+        n.status,
+        n.dir_dirty,
+        n.label.clone(),
+    )
+}
+
+/// The changed-only tree from its definition, looking at every path for every question.
+struct Model<'a> {
+    root: &'a Path,
+    changed: &'a BTreeMap<PathBuf, Status>,
+    markers: &'a BTreeMap<PathBuf, Status>,
+    compact: bool,
+}
+
+impl Model<'_> {
+    fn holds_change(&self, dir: &Path) -> bool {
+        let mut all = self.markers.keys().chain(self.changed.keys());
+        all.any(|p| p != dir && p.starts_with(dir))
+    }
+
+    /// The immediate children of `dir`: folders by name, then files by name.
+    fn children(&self, dir: &Path) -> Vec<(PathBuf, NodeKind)> {
+        let level = dir.components().count() + 1;
+        let mut dirs = std::collections::BTreeSet::new();
+        let mut files = std::collections::BTreeSet::new();
+        for path in self
+            .changed
+            .keys()
+            .filter(|p| *p != dir && p.starts_with(dir))
+        {
+            let child: PathBuf = path.components().take(level).collect();
+            if path.components().count() > level {
+                dirs.insert(child);
+            } else {
+                files.insert(child);
+            }
+        }
+        let dirs = dirs.into_iter().map(|p| (p, NodeKind::Dir));
+        dirs.chain(files.into_iter().map(|p| (p, NodeKind::File)))
+            .collect()
+    }
+
+    fn rows(&self, dir: &Path, depth: usize, out: &mut Vec<Row>) {
+        for (mut path, kind) in self.children(dir) {
+            let mut label = None;
+            let folds = self.compact && kind == NodeKind::Dir;
+            while folds && let [(only, NodeKind::Dir)] = &self.children(&path)[..] {
+                let name = |p: &Path| p.file_name().unwrap().to_string_lossy().into_owned();
+                let so_far = label.unwrap_or_else(|| name(&path));
+                label = Some(format!("{so_far}/{}", name(only)));
+                path = only.clone();
+            }
+            let status = self.markers.get(&path).or_else(|| self.changed.get(&path));
+            let is_dir = kind == NodeKind::Dir;
+            out.push((
+                self.root.join(&path),
+                kind,
+                depth,
+                is_dir,
+                status.copied(),
+                is_dir && self.holds_change(&path),
+                label,
+            ));
+            if is_dir {
+                self.rows(&path, depth + 1, out);
+            }
+        }
+    }
+}
+
+/// However the changed-only tree finds a folder's children, it must list the rows its definition
+/// gives: same order, labels, depths, markers and dots, folded or not.
+#[test]
+fn changed_only_rows_match_their_definition_on_generated_change_sets() {
+    let root = Path::new("root");
+    for seed in 0..2_000u64 {
+        let mut rng = Rng(seed);
+        let (changed, markers) = (rng.changes(14, 5), rng.changes(6, 5));
+        for compact in [false, true] {
+            let mut expected = Vec::new();
+            Model {
+                root,
+                changed: &changed,
+                markers: &markers,
+                compact,
+            }
+            .rows(Path::new(""), 0, &mut expected);
+
+            let mut model = TreeModel::new(root);
+            model.set_compact_dirs(compact);
+            // A second set replaces the first completely.
+            model.set_changed_only(true, &rng.changes(8, 3));
+            model.set_changed_only(true, &changed);
+            model.set_status(&markers);
+            let rows: Vec<Row> = model.visible_nodes().iter().map(row).collect();
+            assert_eq!(rows, expected, "seed {seed}, compact {compact}");
+        }
+    }
+}
+
+/// The full tree's folder dots, on real folders whose names are prefixes of one another.
+#[test]
+fn a_folder_is_dirty_exactly_when_a_change_lies_beneath_it() {
+    let dir = TempDir::new();
+    for seed in 0..200u64 {
+        // macOS refuses to create a folder whose name is not text.
+        let on_disk = (seed..)
+            .map(|s| Rng(s).path(3))
+            .find(|p| p.to_str().is_some());
+        fs::create_dir_all(dir.path().join(on_disk.unwrap())).unwrap();
+    }
+    let mut model = TreeModel::new(dir.path());
+    let mut next = 0;
+    while let Some(node) = model.visible_nodes().get(next).cloned() {
+        model.expand(&node.path);
+        next += 1;
+    }
+    for seed in 0..300u64 {
+        let mut rng = Rng(seed);
+        let (changed, markers) = (rng.changes(3, 4), rng.changes(3, 4));
+        model.set_changed_only(false, &changed);
+        model.set_status(&markers);
+        for node in model.visible_nodes() {
+            let rel = node.path.strip_prefix(dir.path()).unwrap();
+            let mut all = markers.keys().chain(changed.keys());
+            let expected = all.any(|p| p != rel && p.starts_with(rel));
+            assert_eq!(node.dir_dirty, expected, "seed {seed}: {rel:?}");
+        }
+    }
 }

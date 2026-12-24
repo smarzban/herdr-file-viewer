@@ -13,6 +13,7 @@
 
 use crate::herdr::HerdrCli;
 use crate::prompt::PromptInput;
+use crate::text_layout::sanitize_control;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -596,7 +597,7 @@ pub fn drive(
 pub fn run() -> io::Result<()> {
     let mut terminal = ratatui::try_init()?;
     let mut picker = RootPicker::new();
-    let herdr = crate::herdr::LiveHerdr::from_env();
+    let herdr = crate::herdr::LiveHerdr::patient_from_env();
     // The split direction is the same `open_direction` the split launcher honours; the popup gets
     // the plugin's HERDR_PLUGIN_CONFIG_DIR, so the config resolves exactly as it does there.
     let (config, _) = crate::config::load_config_from_env();
@@ -635,26 +636,41 @@ pub fn draw(frame: &mut Frame, picker: &RootPicker, placement: Placement) {
         return;
     }
 
-    // The prompt row, scrolled so the cursor stays visible in a narrow popup.
+    let (prompt, cursor) = prompt_line(picker, inner.width);
+    frame.render_widget(Paragraph::new(prompt), Rect { height: 1, ..inner });
+    let cursor_x = inner.x + cursor;
+    frame.set_cursor_position((cursor_x.min(inner.right().saturating_sub(1)), inner.y));
+
+    if inner.height > 1 {
+        let rest = Rect {
+            y: inner.y + 1,
+            height: inner.height - 1,
+            ..inner
+        };
+        frame.render_widget(Paragraph::new(rows_below(picker, inner.height)), rest);
+    }
+}
+
+/// The prompt row, scrolled so the cursor stays visible in a narrow popup, and the cursor's column.
+fn prompt_line(picker: &RootPicker, width: u16) -> (Line<'static>, u16) {
     let marker = "> ";
-    let avail = (inner.width as usize)
-        .saturating_sub(marker.len() + 1)
-        .max(1);
+    let avail = (width as usize).saturating_sub(marker.len() + 1).max(1);
     let before: Vec<char> = picker.input()[..picker.cursor()].chars().collect();
     let skip = before.len().saturating_sub(avail);
     let shown: String = picker.input().chars().skip(skip).take(avail + 1).collect();
     let prompt = Line::from(vec![
         Span::styled(marker, Style::default().add_modifier(Modifier::BOLD)),
-        Span::raw(shown),
+        Span::raw(sanitize_control(&shown)),
     ]);
-    frame.render_widget(Paragraph::new(prompt), Rect { height: 1, ..inner });
-    let cursor_x = inner.x + (marker.len() + before.len() - skip) as u16;
-    frame.set_cursor_position((cursor_x.min(inner.right().saturating_sub(1)), inner.y));
+    (prompt, (marker.len() + before.len() - skip) as u16)
+}
 
+/// The status line and the candidates, for a popup whose inside is `height` rows.
+fn rows_below(picker: &RootPicker, height: u16) -> Vec<Line<'static>> {
     let mut rows: Vec<Line> = Vec::new();
     rows.push(match picker.error() {
         Some(e) => Line::styled(
-            e.to_string(),
+            sanitize_control(e),
             Style::default().fg(ratatui::style::Color::Red),
         ),
         None => Line::styled(
@@ -664,7 +680,7 @@ pub fn draw(frame: &mut Frame, picker: &RootPicker, placement: Placement) {
     });
     let (matches, current) = picker.matches();
     // Scroll the list so the highlighted match stays visible (row 0 is the status line).
-    let list_rows = (inner.height as usize).saturating_sub(2).max(1);
+    let list_rows = (height as usize).saturating_sub(2).max(1);
     let offset = current.map_or(0, |c| (c + 1).saturating_sub(list_rows));
     for (i, m) in matches.iter().enumerate().skip(offset) {
         let style = if Some(i) == current {
@@ -672,16 +688,9 @@ pub fn draw(frame: &mut Frame, picker: &RootPicker, placement: Placement) {
         } else {
             Style::default()
         };
-        rows.push(Line::styled(format!("  {m}"), style));
+        rows.push(Line::styled(format!("  {}", sanitize_control(m)), style));
     }
-    if inner.height > 1 {
-        let rest = Rect {
-            y: inner.y + 1,
-            height: inner.height - 1,
-            ..inner
-        };
-        frame.render_widget(Paragraph::new(rows), rest);
-    }
+    rows
 }
 
 #[cfg(test)]
@@ -838,6 +847,61 @@ mod tests {
         // Editing clears the error.
         p.handle_key(key(KeyCode::Backspace), &fs);
         assert_eq!(p.error(), None);
+    }
+
+    /// A folder name comes from the disk, so it can hold a terminal command. ratatui drops control
+    /// characters when it draws, so the lines are checked before that.
+    #[test]
+    fn no_control_character_of_a_name_reaches_the_prompt_the_list_or_the_error() {
+        const HOSTILE: &str = "na\x1b]52;c;QQ\x07me";
+        let mut fs = FakeFs::new();
+        fs.dirs
+            .insert(PathBuf::from("/bad"), vec![HOSTILE, "nz\u{9b}2J"]);
+        let mut p = RootPicker::new();
+        p.handle_key(ctrl('u'), &fs);
+        typed(&mut p, &fs, "/bad/n");
+        let clean = |line: &Line| {
+            let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+            assert!(!text.contains(char::is_control), "{text:?}");
+            text
+        };
+
+        p.handle_key(key(KeyCode::Tab), &fs); // lists both
+        let rows = rows_below(&p, 10);
+        let shown: Vec<String> = rows.iter().map(clean).collect();
+        assert!(
+            shown.iter().any(|r| r.contains("na]52;c;QQme")),
+            "{shown:?}"
+        );
+
+        p.handle_key(key(KeyCode::Tab), &fs); // puts the first in the input
+        assert!(p.input().contains('\x1b'), "precondition: {:?}", p.input());
+        assert!(clean(&prompt_line(&p, 60).0).contains("na]52;c;QQme"));
+
+        typed(&mut p, &fs, "x");
+        assert_eq!(p.handle_key(key(KeyCode::Enter), &fs), Outcome::Continue);
+        assert!(p.error().is_some_and(|e| e.contains('\x1b')));
+        assert!(clean(&rows_below(&p, 10)[0]).starts_with("not found:"));
+    }
+
+    #[test]
+    fn the_prompt_shows_the_input_with_the_cursor_behind_it() {
+        let fs = FakeFs::new();
+        let mut p = RootPicker::new();
+        typed(&mut p, &fs, "Workspace/patch");
+        for (width, shown) in [(40, "> ~/Workspace/patch"), (12, "> e/patch")] {
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 6)).unwrap();
+            terminal
+                .draw(|f| draw(f, &p, Placement::Tab))
+                .expect("the popup draws");
+            let row = terminal.backend().to_string();
+            let row = row.lines().nth(1).expect("the prompt row").to_string();
+            assert!(row.contains(shown), "width {width}: {row}");
+            let cursor = terminal.get_cursor_position().unwrap();
+            // Behind the left border and the text shown.
+            assert_eq!((cursor.x, cursor.y), (1 + shown.len() as u16, 1), "{width}");
+        }
     }
 
     #[test]

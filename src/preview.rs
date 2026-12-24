@@ -142,6 +142,40 @@ impl PreviewPresentation {
     }
 }
 
+/// Display-ready lines and the width of the widest one.
+///
+/// Every frame needs that width for the horizontal scrollbar, and finding it means reading the whole
+/// preview, so it is measured once, when the lines arrive. Shared, not owned: projections and pins
+/// clone the handle, never the styled lines.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreviewText {
+    lines: Arc<Text<'static>>,
+    max_width: usize,
+}
+
+impl PreviewText {
+    pub fn new(text: Text<'static>) -> Self {
+        Self {
+            max_width: text.width(),
+            lines: Arc::new(text),
+        }
+    }
+
+    pub fn text(&self) -> &Text<'static> {
+        &self.lines
+    }
+
+    /// A cheap shared handle to the lines, for per-frame projections.
+    pub fn shared(&self) -> Arc<Text<'static>> {
+        Arc::clone(&self.lines)
+    }
+
+    /// The widest line, in display columns.
+    pub fn max_width(&self) -> usize {
+        self.max_width
+    }
+}
+
 /// An immutable, display-ready file preview.
 ///
 /// This value contains only applied file-preview data. Loading placeholders, selection state,
@@ -149,13 +183,13 @@ impl PreviewPresentation {
 /// document is safe to freeze as a pin.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreviewDocument {
-    /// Bounded, sanitized display content, including its renderer-provided styling. Shared, not
-    /// owned: projections and pins clone the handle, never the styled lines.
-    content: Arc<Text<'static>>,
+    /// Bounded, sanitized display content, including its renderer-provided styling.
+    content: PreviewText,
     /// Notices specific to this rendered content, such as truncation or a renderer fallback.
     notices: Vec<String>,
-    /// Source lines retained for source-mapped views; absent for transformed views.
-    source: Option<Vec<String>>,
+    /// Source lines retained for source-mapped views; absent for transformed views. Shared like the
+    /// content, so wrapping or pinning a file never copies it.
+    source: Option<Arc<Vec<String>>>,
     /// The display mode and projection details captured with the content.
     presentation: PreviewPresentation,
     /// The original file location and branch metadata.
@@ -172,9 +206,9 @@ impl PreviewDocument {
         origin: PreviewOrigin,
     ) -> Self {
         Self {
-            content: Arc::new(content),
+            content: PreviewText::new(content),
             notices,
-            source,
+            source: source.map(Arc::new),
             presentation,
             origin,
         }
@@ -182,19 +216,26 @@ impl PreviewDocument {
 
     /// Return the bounded, sanitized display content.
     pub fn content(&self) -> &Text<'static> {
+        self.content.text()
+    }
+
+    /// Return the display content with its measured width.
+    pub fn preview_text(&self) -> &PreviewText {
         &self.content
     }
 
-    /// Return a cheap shared handle to the display content, for per-frame projections.
-    pub fn shared_content(&self) -> Arc<Text<'static>> {
-        Arc::clone(&self.content)
+    /// This document with a wrong width on purpose, to show any place that measures its text again.
+    #[cfg(test)]
+    pub(crate) fn claiming_width(mut self, max_width: usize) -> Self {
+        self.content.max_width = max_width;
+        self
     }
 
     /// A copy of this document under a different projection presentation, sharing the same
     /// content. The document stays immutable; a presentation change never re-copies the lines.
     pub fn with_presentation(&self, presentation: PreviewPresentation) -> Self {
         Self {
-            content: Arc::clone(&self.content),
+            content: self.content.clone(),
             notices: self.notices.clone(),
             source: self.source.clone(),
             presentation,
@@ -209,7 +250,7 @@ impl PreviewDocument {
 
     /// Return source lines for source-mapped views, when retained.
     pub fn source(&self) -> Option<&[String]> {
-        self.source.as_deref()
+        self.source.as_deref().map(Vec::as_slice)
     }
 
     /// Return the display mode and projection details captured with the content.
@@ -338,6 +379,7 @@ pub struct PreviewInteractionState {
 mod tests {
     use super::{
         BranchState, PreviewDocument, PreviewInteractionState, PreviewOrigin, PreviewPresentation,
+        PreviewText,
     };
     use crate::infile::SearchState;
     use crate::search::Match;
@@ -358,12 +400,12 @@ mod tests {
 
     fn document() -> PreviewDocument {
         PreviewDocument {
-            content: Arc::new(Text::from(Line::from(Span::styled(
+            content: PreviewText::new(Text::from(Line::from(Span::styled(
                 "pub fn run() {}",
                 Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
             )))),
             notices: vec!["renderer fallback: plain text".into()],
-            source: Some(vec!["pub fn run() {}".into()]),
+            source: Some(Arc::new(vec!["pub fn run() {}".into()])),
             presentation: PreviewPresentation {
                 view_mode: ViewMode::SyntaxContent,
                 wrap: false,
@@ -381,7 +423,7 @@ mod tests {
         assert_ne!(
             document,
             PreviewDocument {
-                content: Arc::new(Text::from(Line::from(Span::styled(
+                content: PreviewText::new(Text::from(Line::from(Span::styled(
                     "pub fn run() {}",
                     Style::new().fg(Color::Green).add_modifier(Modifier::BOLD),
                 )))),
@@ -528,5 +570,32 @@ mod tests {
         assert_eq!(interaction.vertical_scroll, 12);
         assert_eq!(interaction.search.as_ref().unwrap().query, "needle");
         assert_ne!(copied, interaction);
+    }
+
+    #[test]
+    fn the_width_is_counted_in_columns() {
+        for (text, columns) in [("", 0), ("ab\n漢字\nabc", 4), ("🦀e\u{301}", 3)] {
+            assert_eq!(PreviewText::new(Text::raw(text)).max_width(), columns);
+        }
+    }
+
+    #[test]
+    fn wrapping_or_pinning_a_document_shares_its_lines() {
+        let document = document();
+        let wrapped = document.with_presentation(PreviewPresentation::new(
+            ViewMode::SyntaxContent,
+            true,
+            false,
+        ));
+        for copy in [document.clone(), wrapped] {
+            assert!(Arc::ptr_eq(
+                &copy.preview_text().shared(),
+                &document.preview_text().shared()
+            ));
+            assert!(std::ptr::eq(
+                copy.source().unwrap(),
+                document.source().unwrap()
+            ));
+        }
     }
 }

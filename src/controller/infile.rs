@@ -82,11 +82,7 @@ impl Controller {
     pub fn scroll_to_line(&mut self, line_1based: usize) {
         let source_lines = self.active_lines().len();
         let line = line_1based.max(1).min(source_lines.max(1));
-        let offset = if self.active_wrap() {
-            self.wrapped_rows_before(line - 1)
-        } else {
-            line - 1
-        };
+        let offset = self.content_row_of_line(line);
         self.active_interaction.vertical_scroll =
             (offset.min(u16::MAX as usize) as u16).min(self.max_content_scroll());
     }
@@ -242,6 +238,10 @@ impl Controller {
                             || self.reflow_seq == Some(self.latest_seq))
                         {
                             return Effects::redraw();
+                        } else if self.status_refresh_pending() {
+                            // The status on its way may call for a diff. The user asked for a line
+                            // of the source, so the file stays in that view, as it does above.
+                            self.overrides.insert(path, ViewMode::SyntaxContent);
                         }
                         self.pending_goto = Some((self.latest_seq, n));
                     }
@@ -380,7 +380,7 @@ impl Controller {
         let first_line = match target {
             PreviewTarget::Active => refresh_search(
                 &mut self.active_interaction,
-                &self.active_display.content().lines,
+                &self.active_display.text().text().lines,
                 q,
             ),
             PreviewTarget::Pinned => self.pinned_snapshot.as_mut().and_then(|pin| {
@@ -405,7 +405,7 @@ impl Controller {
     ///
     /// [`refresh_search`]: Self::refresh_search
     pub(super) fn recompute_committed_search(&mut self) {
-        let lines = &self.active_display.content().lines;
+        let lines = &self.active_display.text().text().lines;
         recompute_search(&mut self.active_interaction, lines);
     }
 

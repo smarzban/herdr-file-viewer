@@ -1,159 +1,367 @@
 //! Shared text helpers, neutral to the view/controller split.
 //!
-//! `wrapped_rows` lives here (not on the Session Controller) so the Presenter can measure wrapped
-//! body heights without importing from the controller — the view layer must not depend on the
-//! orchestration layer. Both the content-pane scroll clamp (controller) and the help-overlay body
-//! measurement (presenter) call this single helper, so their wrapped-row counts can never drift.
+//! Row layout lives here (not on the Session Controller) so the Presenter can use it without
+//! importing from the controller — the view layer must not depend on the orchestration layer. The
+//! content pane's scroll clamp and mouse mapping (controller), its scrollbar and the help-overlay body
+//! measurement (presenter) all go through [`RowMap`] / [`line_wrapped_rows`], so their wrapped-row
+//! counts can never drift.
 //! `sanitize_control` lives here for the same reason: the Presenter (every displayed string) and
 //! the controller (the clipboard path) share one AC-27 neutralizer rather than two copies.
 
 use ratatui::buffer::CellWidth;
-use ratatui::text::Line;
+use ratatui::style::Style;
+use ratatui::text::{Line, Span};
 use std::collections::VecDeque;
+use std::ops::Range;
+use std::sync::Arc;
 
-/// The 0-based char index at which each wrapped display row of `text` begins under ratatui's
-/// word wrapper (`Wrap{trim:false}`). Row 0 always starts at char 0, so the result is never
-/// empty and its `len()` IS the wrapped row count ([`wrapped_rows`] is defined as exactly that,
-/// so the two can never drift).
-///
-/// This is a faithful char-unit port of ratatui's `WordWrapper::process_input` (the `reflow`
-/// module is private, so it cannot be called directly): whitespace runs are breakable and
-/// OCCUPY row space (`trim: false` — leading/interior spaces pack into the row, which a naive
-/// space-split simulation gets wrong on gutter/indented code lines), whitespace at a break is
-/// dropped only up to the finished row's remaining width (the excess carries to the next row),
-/// and a word wider than a row breaks at full-row boundaries. The
-/// `wrap_row_starts_match_a_real_ratatui_render` test cross-checks this port against an actual
-/// `Paragraph` render, so it cannot silently drift from the widget.
-///
-/// This is what lets a mouse position be mapped to a character under wrap: display row *r* of
-/// the line covers chars `[starts[r], starts[r+1])` (the last row runs to the line's end). The
-/// starts remain char indices because selection and span patching are char-indexed, while every
-/// wrapping decision is made in the terminal cells ratatui actually draws.
-pub(crate) fn wrap_row_starts(text: &str, width: usize) -> Vec<usize> {
-    if width == 0 {
-        return vec![0];
+/// The lines the line-select overlay marks (1-based, `start..=end` plus the marker). The overlay puts
+/// one column before EVERY line: a glyph on these, a blank on the rest. ratatui breaks a row at a
+/// blank and never at a glyph, so the same text can take a different number of rows in each case.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MarkedLines {
+    pub marker: usize,
+    pub start: usize,
+    pub end: usize,
+}
+
+impl MarkedLines {
+    fn lead(&self, line: usize) -> Lead {
+        if line == self.marker || (self.start..=self.end).contains(&line) {
+            Lead::Glyph
+        } else {
+            Lead::Blank
+        }
     }
-    let max = width;
-    let mut starts = vec![0usize];
-    let mut committed = 0usize;
-    let mut word = 0usize;
-    let mut word_start = None;
-    let mut ws = 0usize;
-    let mut whitespace = VecDeque::<(usize, usize)>::new();
-    let mut prev_non_ws = false;
+}
 
-    for (pos, c) in text.chars().enumerate() {
-        let is_ws = c.is_whitespace();
-        let mut buf = [0; 4];
-        let cell_width = c.encode_utf8(&mut buf).cell_width() as usize;
-        // Ratatui drops a grapheme wider than the available line. Keeping its selection mapping
-        // out of a row it cannot render is the closest char-level equivalent.
-        if cell_width > max {
-            continue;
+/// The overlay column drawn before a line's own text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lead {
+    None,
+    Blank,
+    Glyph,
+}
+
+/// ratatui's `WordWrapper::process_input` for `Wrap{trim:false}`, reduced to where its rows break.
+///
+/// The `reflow` module is private, so it cannot be called. This keeps its state machine step for step
+/// (including the parts that look odd, such as a wide glyph being allowed to overhang the last
+/// column), because everything that has to find a row goes by it, and a count that differs from the
+/// widget's by one lands on the wrong line.
+/// `wrapped_rows_match_the_widget_for_any_mix_of_graphemes` holds it to the real widget.
+struct RowBreaker {
+    max: usize,
+    /// Breaks made so far in the current line.
+    breaks: usize,
+    /// Whether anything is committed to the current row, which a zero-width grapheme can be.
+    row_open: bool,
+    row_width: usize,
+    word_start: Option<usize>,
+    word_width: usize,
+    /// Whitespace waiting for the word after it, as `(char index, width)`.
+    blanks: VecDeque<(usize, usize)>,
+    blank_width: usize,
+    after_word: bool,
+}
+
+impl RowBreaker {
+    fn new(width: usize) -> Self {
+        Self {
+            max: width.max(1),
+            breaks: 0,
+            row_open: false,
+            row_width: 0,
+            word_start: None,
+            word_width: 0,
+            blanks: VecDeque::new(),
+            blank_width: 0,
+            after_word: false,
         }
-        if (prev_non_ws && is_ws) || (committed == 0 && word + ws + cell_width > max) {
-            committed += ws + word;
-            ws = 0;
-            word = 0;
-            word_start = None;
-            whitespace.clear();
+    }
+
+    /// Take the grapheme that starts at char `pos` and is `chars` long. Returns the char the next row
+    /// starts at when this grapheme ends a row.
+    fn push(&mut self, pos: usize, chars: usize, width: usize, blank: bool) -> Option<usize> {
+        if width > self.max {
+            return None;
         }
-        // A wide current glyph can straddle the remaining row cells even when the already
-        // committed segment is short of `max`, so include its display width in the overflow test.
-        if committed >= max || (cell_width > 0 && committed + ws + word + cell_width > max) {
-            let mut remaining = max.saturating_sub(committed);
-            while let Some((_, w)) = whitespace.front() {
-                if *w > remaining {
-                    break;
-                }
-                remaining -= *w;
-                ws -= *w;
-                whitespace.pop_front();
+        let overflows = !self.row_open && self.word_width + self.blank_width + width > self.max;
+        if (self.after_word && blank) || overflows {
+            self.row_open |= !self.blanks.is_empty() || self.word_start.is_some();
+            self.row_width += self.blank_width + self.word_width;
+            self.blanks.clear();
+            self.blank_width = 0;
+            self.word_start = None;
+            self.word_width = 0;
+        }
+        let mut next_row = None;
+        let full = self.row_width >= self.max;
+        if full || (width > 0 && self.row_width + self.blank_width + self.word_width >= self.max) {
+            let mut remaining = self.max.saturating_sub(self.row_width);
+            while let Some(&(_, w)) = self.blanks.front()
+                && w <= remaining
+            {
+                remaining -= w;
+                self.blank_width -= w;
+                self.blanks.pop_front();
             }
-            committed = 0;
-            let skip_current = is_ws && whitespace.is_empty();
-            let next_start = whitespace
-                .front()
-                .map(|(index, _)| *index)
-                .or(word_start)
-                .unwrap_or(pos + usize::from(skip_current));
-            starts.push(next_start);
-            if skip_current {
-                prev_non_ws = false;
+            self.breaks += 1;
+            self.row_open = false;
+            self.row_width = 0;
+            let dropped = blank && self.blanks.is_empty();
+            next_row = Some(
+                self.blanks
+                    .front()
+                    .map(|&(at, _)| at)
+                    .or(self.word_start)
+                    .unwrap_or(if dropped { pos + chars } else { pos }),
+            );
+            if dropped {
+                return next_row;
+            }
+        }
+        if blank {
+            self.blank_width += width;
+            self.blanks.push_back((pos, width));
+        } else {
+            self.word_start.get_or_insert(pos);
+            self.word_width += width;
+        }
+        self.after_word = !blank;
+        next_row
+    }
+
+    /// Finish the line: how many rows it took. Leaves the breaker ready for the next line.
+    fn finish(&mut self) -> usize {
+        let open = self.row_open || !self.blanks.is_empty() || self.word_start.is_some();
+        let rows = (self.breaks + usize::from(open)).max(1);
+        self.breaks = 0;
+        self.row_open = false;
+        self.row_width = 0;
+        self.word_start = None;
+        self.word_width = 0;
+        self.blanks.clear();
+        self.blank_width = 0;
+        self.after_word = false;
+        rows
+    }
+
+    /// Run a whole line through the breaker, reporting the char each row after the first starts at.
+    ///
+    /// Char indices are those of the line with its control characters dropped but its tabs kept,
+    /// which is the text a selection is mapped onto. ratatui draws neither.
+    fn line(&mut self, line: &Line<'_>, lead: Lead, mut on_break: impl FnMut(usize)) -> usize {
+        if lead != Lead::None
+            && let Some(at) = self.push(0, 0, 1, lead == Lead::Blank)
+        {
+            on_break(at);
+        }
+        let mut pos = 0;
+        for span in &line.spans {
+            let text = span.content.as_ref();
+            if text.is_ascii() {
+                for byte in text.bytes() {
+                    if !byte.is_ascii_control() {
+                        if let Some(at) = self.push(pos, 1, 1, byte == b' ') {
+                            on_break(at);
+                        }
+                        pos += 1;
+                    } else if byte == b'\t' {
+                        pos += 1;
+                    }
+                }
                 continue;
             }
+            for (index, part) in text.split('\t').enumerate() {
+                pos += usize::from(index > 0);
+                // Graphemes are taken per span, as ratatui takes them.
+                for grapheme in Span::raw(part).styled_graphemes(Style::new()) {
+                    let chars = grapheme.symbol.chars().count();
+                    let width = grapheme.symbol.cell_width() as usize;
+                    if let Some(at) = self.push(pos, chars, width, grapheme.is_whitespace()) {
+                        on_break(at);
+                    }
+                    pos += chars;
+                }
+            }
         }
-        if is_ws {
-            ws += cell_width;
-            whitespace.push_back((pos, cell_width));
-        } else {
-            word_start.get_or_insert(pos);
-            word += cell_width;
+        self.finish()
+    }
+
+    /// The rows `line` takes. A line of ASCII that fits needs no walk, and most lines are one.
+    fn rows(&mut self, line: &Line<'_>, lead: Lead) -> usize {
+        let mut room = self.max.checked_sub(usize::from(lead != Lead::None));
+        for span in &line.spans {
+            room = room
+                .filter(|_| span.content.is_ascii())
+                .and_then(|left| left.checked_sub(span.content.len()));
         }
-        prev_non_ws = !is_ws;
+        if room.is_some() {
+            return 1;
+        }
+        self.line(line, lead, |_| {})
     }
-    if committed + ws + word == 0 && starts.len() > 1 {
-        starts.pop();
+}
+
+/// Widen each of `ranges` (byte ranges of a line's text) to whole graphemes, as ratatui divides the
+/// line's `spans` into them. An empty range marks nothing and stays empty.
+///
+/// An overlay splits a span where its range begins and ends, and ratatui divides every span on its
+/// own. A cut inside an emoji that is made of several characters (a skin tone, a joined family) would
+/// draw its parts side by side, wider than the whole, and the row would then break elsewhere than the
+/// [`WrapIndex`] of the untouched line says.
+pub(crate) fn widen_to_graphemes(spans: &[Span<'_>], ranges: &mut [Range<usize>]) {
+    if spans.iter().all(|span| span.content.is_ascii()) {
+        return;
     }
+    let mut cuts: Vec<usize> = ranges.iter().flat_map(|r| [r.start, r.end]).collect();
+    cuts.sort_unstable();
+    let mut cuts = cuts.into_iter().peekable();
+    // The graphemes that a cut would split, in order.
+    let mut split: Vec<Range<usize>> = Vec::new();
+    let mut span_start = 0;
+    for span in spans {
+        let text = span.content.as_ref();
+        let mut at = 0;
+        for grapheme in Span::raw(text).styled_graphemes(Style::new()) {
+            if cuts.peek().is_none() {
+                break;
+            }
+            // ratatui leaves control characters out, so the next grapheme can start further on.
+            at += text[at..].find(grapheme.symbol).unwrap_or(0);
+            let whole = span_start + at..span_start + at + grapheme.symbol.len();
+            at += grapheme.symbol.len();
+            while let Some(cut) = cuts.next_if(|&cut| cut < whole.end) {
+                if cut > whole.start && split.last() != Some(&whole) {
+                    split.push(whole.clone());
+                }
+            }
+        }
+        span_start += text.len();
+    }
+    let around = |cut: usize| {
+        let next = split.partition_point(|whole| whole.end <= cut);
+        split.get(next).filter(|whole| whole.start < cut)
+    };
+    for range in ranges.iter_mut().filter(|range| range.start < range.end) {
+        range.start = around(range.start).map_or(range.start, |whole| whole.start);
+        range.end = around(range.end).map_or(range.end, |whole| whole.end);
+    }
+}
+
+/// Wrapped rows a single rendered [`Line`] occupies at `width` columns (at least 1). A plain
+/// `ceil(width / columns)` is wrong both ways: words rarely pack flush to the column, and ratatui
+/// drops the whitespace a row breaks at.
+pub(crate) fn line_wrapped_rows(line: &Line, width: usize) -> usize {
+    RowBreaker::new(width).rows(line, Lead::None)
+}
+
+/// Where every source line starts once its preview is wrapped at one width.
+///
+/// The scroll limits, the scrollbar, jumps to a line and mouse mapping all read this one value, so
+/// they cannot disagree about where a row is.
+#[derive(Debug, PartialEq, Eq)]
+pub struct WrapIndex {
+    width: usize,
+    marked: Option<MarkedLines>,
+    /// The display row each line starts at, then the total.
+    starts: Vec<usize>,
+}
+
+impl WrapIndex {
+    /// Wrap `lines` at `width` columns, as the line-select overlay draws them when `marked` is given.
+    pub fn new(lines: &[Line<'_>], width: u16, marked: Option<MarkedLines>) -> Self {
+        let width = usize::from(width).max(1);
+        let mut breaker = RowBreaker::new(width);
+        let mut starts = Vec::with_capacity(lines.len() + 1);
+        let mut row = 0;
+        starts.push(row);
+        for (index, line) in lines.iter().enumerate() {
+            let lead = marked.map_or(Lead::None, |marked| marked.lead(index + 1));
+            row += breaker.rows(line, lead);
+            starts.push(row);
+        }
+        Self {
+            width,
+            marked,
+            starts,
+        }
+    }
+
+    /// Whether this is the layout for `width` columns under `marked`.
+    pub fn fits(&self, width: u16, marked: Option<MarkedLines>) -> bool {
+        self.width == usize::from(width).max(1) && self.marked == marked
+    }
+
+    /// The char each display row of `line` starts at, where `line` is the 0-based line `index` of the
+    /// preview. Row 0 starts at char 0, so the result is never empty.
+    pub fn row_starts(&self, index: usize, line: &Line<'_>) -> Vec<usize> {
+        let lead = self
+            .marked
+            .map_or(Lead::None, |marked| marked.lead(index + 1));
+        row_starts(line, self.width, lead)
+    }
+}
+
+fn row_starts(line: &Line<'_>, width: usize, lead: Lead) -> Vec<usize> {
+    let mut starts = vec![0];
+    let rows = RowBreaker::new(width).line(line, lead, |at| starts.push(at));
+    // A break the line ended on has no row after it.
+    starts.truncate(rows);
     starts
 }
 
-/// How many rows one rendered line occupies under ratatui's word wrapper (`Wrap{trim:false}`)
-/// at `width` columns. A plain `ceil(width/col)` undercounts this (words rarely pack flush to
-/// the column), which is what would make the bottom of wrapped prose unreachable via the scroll
-/// clamp. Defined as the row count of [`wrap_row_starts`] — one source of truth, so the scroll
-/// math and the mouse caret mapping can never disagree about where rows break. The caller floors
-/// with the all-columns char-wrap so it never undershoots.
-pub(crate) fn wrapped_rows(text: &str, width: usize) -> usize {
-    wrap_row_starts(text, width).len()
+/// The display rows of a preview: one per source line, or as many as each line wraps to.
+#[derive(Debug, Clone)]
+pub enum RowMap {
+    PerLine(usize),
+    Wrapped(Arc<WrapIndex>),
 }
 
-/// Wrapped rows a single rendered [`Line`] occupies at `width` columns: flatten its spans to text
-/// and run the [`wrapped_rows`] port. `width` is clamped to ≥ 1 so a zero width can't
-/// divide-by-zero. The content-pane scroll clamp, the mouse caret mapping, and the help-overlay
-/// body measurement all call this, so their per-line row counts can never drift.
-///
-/// No unconditional char-wrap floor: the port is exact for 1-column text (cross-checked against
-/// a real render), and ratatui DROPS whitespace at row breaks — a real line can occupy FEWER
-/// rows than `ceil(chars/width)` (e.g. two 40-char words joined by one space render as exactly
-/// two rows at width 40), so flooring by the char-wrap would overcount, shifting every line
-/// below it up by a row (mouse selections then landed on the line ABOVE). The cell-width port
-/// now handles wide glyphs too, so no compensating char-count floor is needed.
-pub(crate) fn line_wrapped_rows(line: &Line, width: usize) -> usize {
-    let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
-    wrapped_rows(&text, width.max(1))
-}
-
-/// [`wrap_row_starts`] for a line the Presenter renders behind a `prefix`-column overlay glyph on
-/// its FIRST display row — the L-mode ▶/│ gutter caret. That glyph is a printable column GLUED to
-/// the text (no separating space), so ratatui wraps it as part of the first word; continuation
-/// rows carry no glyph. We model that faithfully by prepending `prefix` printable placeholder
-/// chars (1 col each, glued), wrapping, then shifting the row starts back into text coordinates.
-/// The returned starts are indices into `text` (glyph excluded); `prefix == 0` is byte-identical
-/// to [`wrap_row_starts`], so every non-overlay caller is unaffected.
-pub(crate) fn wrap_row_starts_prefixed(text: &str, width: usize, prefix: usize) -> Vec<usize> {
-    if prefix == 0 {
-        return wrap_row_starts(text, width);
+impl RowMap {
+    /// How many rows the preview takes.
+    pub fn total(&self) -> usize {
+        match self {
+            Self::PerLine(lines) => *lines,
+            Self::Wrapped(index) => index.starts.last().copied().unwrap_or(0),
+        }
     }
-    let padded: String = "|".repeat(prefix) + text;
-    wrap_row_starts(&padded, width)
-        .into_iter()
-        .map(|s| s.saturating_sub(prefix))
-        .collect()
-}
 
-/// [`line_wrapped_rows`] for a line rendered behind a `prefix`-column overlay glyph on its first
-/// row (see [`wrap_row_starts_prefixed`]). The glyph adds `prefix` display columns and chars, so a
-/// line can wrap to more rows in L mode than bare; `prefix == 0` delegates unchanged. Used by the
-/// content scroll/marker math and the mouse caret mapping so they agree with the L-mode render.
-pub(crate) fn line_wrapped_rows_prefixed(line: &Line, width: usize, prefix: usize) -> usize {
-    if prefix == 0 {
-        return line_wrapped_rows(line, width);
+    /// The wrapped layout, for handing to the Presenter; `None` when no line wraps.
+    pub fn into_wrap_index(self) -> Option<Arc<WrapIndex>> {
+        match self {
+            Self::PerLine(_) => None,
+            Self::Wrapped(index) => Some(index),
+        }
     }
-    let width = width.max(1);
-    let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
-    let padded: String = "|".repeat(prefix) + &text;
-    wrapped_rows(&padded, width)
+
+    /// The row 0-based `line` starts at; a line past the end starts after the last row.
+    pub fn row_of(&self, line: usize) -> usize {
+        match self {
+            Self::PerLine(_) => line,
+            Self::Wrapped(index) => index
+                .starts
+                .get(line)
+                .copied()
+                .unwrap_or_else(|| self.total()),
+        }
+    }
+
+    /// The 0-based line shown at `row`, and which of its rows that is. A `row` past the end of a
+    /// wrapped preview gives the line count.
+    pub fn locate(&self, row: usize) -> (usize, usize) {
+        match self {
+            Self::PerLine(_) => (row, 0),
+            Self::Wrapped(index) => {
+                if row >= self.total() {
+                    return (index.starts.len() - 1, 0);
+                }
+                let line = index.starts.partition_point(|&start| start <= row) - 1;
+                (line, row - index.starts[line])
+            }
+        }
+    }
 }
 
 /// Neutralize a string for display (a label/title) or for the clipboard: drop control characters
@@ -166,9 +374,46 @@ pub(crate) fn sanitize_control(s: &str) -> String {
     s.chars().filter(|c| !c.is_control()).collect()
 }
 
+/// Lines whose emoji and marks are made of several characters, for tests of what cuts a line up.
+#[cfg(test)]
+pub(crate) fn clustered_lines() -> Vec<Line<'static>> {
+    [
+        "a👍🏽 bc 👍🏽",
+        "👩\u{200d}💻 ab👩\u{200d}💻",
+        "❤\u{fe0f}a ⚠\u{fe0f}",
+        "e\u{301}e\u{301} x",
+        "🇩🇪🇫🇷 1\u{fe0f}\u{20e3}",
+        "\t👍🏽\u{7}👍🏽",
+        "汉字 plain",
+    ]
+    .into_iter()
+    .flat_map(|text| {
+        // Once as one span, once with a span boundary inside, where ratatui divides it anyway.
+        let half = text.char_indices().nth(2).unwrap().0;
+        let split = [text[..half].to_string(), text[half..].to_string()];
+        [Line::raw(text), Line::from(split.map(Span::raw).to_vec())]
+    })
+    .collect()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{sanitize_control, wrap_row_starts, wrapped_rows};
+    use super::{
+        Lead, MarkedLines, RowMap, WrapIndex, line_wrapped_rows, row_starts, sanitize_control,
+    };
+    use ratatui::buffer::Buffer;
+    use ratatui::layout::Rect;
+    use ratatui::text::{Line, Span, Text};
+    use ratatui::widgets::{Paragraph, Widget, Wrap};
+    use std::sync::Arc;
+
+    fn wrap_row_starts(text: &str, width: usize) -> Vec<usize> {
+        row_starts(&Line::raw(text), width, Lead::None)
+    }
+
+    fn wrapped_rows(text: &str, width: usize) -> usize {
+        line_wrapped_rows(&Line::raw(text), width)
+    }
 
     #[test]
     fn sanitize_control_strips_control_bytes_keeps_printable() {
@@ -201,11 +446,10 @@ mod tests {
         );
         // A single over-long word breaks at full-row boundaries, like char wrapping.
         assert_eq!(wrap_row_starts(&"x".repeat(100), 25), vec![0, 25, 50, 75]);
-        // Words that pack flush share one row; short/empty/zero-width are a single row at 0.
+        // Words that pack flush share one row; short/empty are a single row at 0.
         assert_eq!(wrap_row_starts("ab cd ef", 8), vec![0]);
         assert_eq!(wrap_row_starts("hello", 80), vec![0]);
         assert_eq!(wrap_row_starts("", 80), vec![0]);
-        assert_eq!(wrap_row_starts("anything", 0), vec![0]);
         // A mixed line: a 50-char word, then a 40-char word at width 80 → the second word
         // doesn't fit (50+1+40 > 80) and starts row 1 at char 51 (index 50 is the space).
         let line = format!("{} {}", "a".repeat(50), "b".repeat(40));
@@ -263,8 +507,8 @@ mod tests {
         );
         assert_eq!(
             wrap_row_starts("汉字", 3),
-            vec![0, 1],
-            "a wide glyph that cannot fit in the remaining cell starts the next row"
+            vec![0],
+            "ratatui lets a wide glyph overhang the last column instead of wrapping it"
         );
 
         const W: u16 = 40; // a narrow pane exercises many breaks per line
@@ -334,9 +578,164 @@ mod tests {
         assert_eq!(wrapped_rows(&"x".repeat(100), 25), 4);
         // Words that pack flush share rows.
         assert_eq!(wrapped_rows("ab cd ef", 8), 1); // "ab cd ef" = 8 cols, fits exactly
-        // Short / empty / zero-width are one row.
+        // Short / empty are one row, and an unmeasured (zero) width is laid out as one column.
         assert_eq!(wrapped_rows("hello", 80), 1);
         assert_eq!(wrapped_rows("", 80), 1);
-        assert_eq!(wrapped_rows("anything", 0), 1);
+        assert_eq!(wrapped_rows("anything", 0), wrapped_rows("anything", 1));
+    }
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % n as u64) as usize
+        }
+    }
+
+    /// Wide, clustered, zero-width, breakable and control text, plus plain words.
+    const UNITS: [&str; 18] = [
+        "a",
+        "bc",
+        "word",
+        " ",
+        "   ",
+        "-",
+        "汉",
+        "字",
+        "e\u{301}",
+        "\u{301}",
+        "👩\u{200d}💻",
+        "🇩🇪",
+        "\u{200b}",
+        "\u{a0}",
+        "ｶﾞ",
+        "\t",
+        "\u{1b}",
+        "é",
+    ];
+
+    fn random_line(rng: &mut Rng) -> Line<'static> {
+        let spans = (0..rng.below(4)).map(|_| {
+            let text: String = (0..rng.below(7))
+                .map(|_| UNITS[rng.below(UNITS.len())])
+                .collect();
+            Span::raw(text)
+        });
+        Line::from(spans.collect::<Vec<_>>())
+    }
+
+    /// What the overlay draws: its own column, then the line.
+    fn with_lead(line: &Line<'static>, lead: Lead) -> Line<'static> {
+        let glyph = match lead {
+            Lead::None => return line.clone(),
+            Lead::Blank => " ",
+            Lead::Glyph => "▶",
+        };
+        let mut drawn = line.clone();
+        drawn.spans.insert(0, Span::raw(glyph));
+        drawn
+    }
+
+    /// Render through the real widget, one string of non-blank symbols per row.
+    fn drawn_rows(lines: Vec<Line<'static>>, width: u16, height: u16) -> Vec<String> {
+        // Wider than the drawn area, because the widget lets a row with a wide glyph overhang it.
+        let columns = width + 2;
+        let mut buffer = Buffer::empty(Rect::new(0, 0, columns, height));
+        Paragraph::new(Text::from(lines))
+            .wrap(Wrap { trim: false })
+            .render(Rect::new(0, 0, width, height), &mut buffer);
+        (0..height)
+            .map(|y| {
+                (0..columns)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .filter(|symbol| !symbol.trim().is_empty())
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Every row count and row start must be the widget's own, for any mix of graphemes, span
+    /// boundaries, widths and overlay columns.
+    #[test]
+    fn wrapped_rows_match_the_widget_for_any_mix_of_graphemes() {
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        for case in 0..20_000 {
+            let line = random_line(&mut rng);
+            let width = 1 + rng.below(12) as u16;
+            let lead = [Lead::None, Lead::Blank, Lead::Glyph][rng.below(3)];
+            let context = format!("case {case}: {line:?} at {width} behind {lead:?}");
+
+            let starts = row_starts(&line, width as usize, lead);
+            let drawn = drawn_rows(
+                vec![with_lead(&line, lead), Line::raw("█")],
+                width,
+                starts.len() as u16 + 3,
+            );
+            assert_eq!(
+                drawn.iter().position(|row| row.contains('█')),
+                Some(starts.len()),
+                "the next line must start where the count says: {context}"
+            );
+
+            let text: Vec<char> = line
+                .spans
+                .iter()
+                .flat_map(|span| span.content.chars())
+                .filter(|c| *c == '\t' || !c.is_control())
+                .collect();
+            if width == 1 {
+                continue; // no wide glyph is drawn at all, so the rows' text is not comparable
+            }
+            // Blanks and zero-width marks may be dropped or drawn; every other char must be on the
+            // row its index says.
+            let visible = |c: &char| {
+                !c.is_whitespace() && !matches!(c, '\u{301}' | '\u{200b}' | '\u{200d}' | '▶')
+            };
+            for (row, &start) in starts.iter().enumerate() {
+                let end = starts.get(row + 1).copied().unwrap_or(text.len());
+                assert_eq!(
+                    drawn[row].chars().filter(visible).collect::<String>(),
+                    text[start..end]
+                        .iter()
+                        .filter(|c| visible(c))
+                        .collect::<String>(),
+                    "row {row} of {context}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_wrap_index_locates_every_row_of_every_line() {
+        let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+        for _ in 0..500 {
+            let lines: Vec<Line> = (0..rng.below(9)).map(|_| random_line(&mut rng)).collect();
+            let width = 1 + rng.below(12) as u16;
+            let marked = (rng.below(2) == 0).then(|| MarkedLines {
+                marker: 1 + rng.below(9),
+                start: 2,
+                end: 1 + rng.below(6),
+            });
+            let index = Arc::new(WrapIndex::new(&lines, width, marked));
+            assert!(index.fits(width, marked));
+            assert!(!index.fits(width + 1, marked));
+            let rows = RowMap::Wrapped(Arc::clone(&index));
+
+            let mut row = 0;
+            for (at, line) in lines.iter().enumerate() {
+                assert_eq!(rows.row_of(at), row);
+                for within in 0..index.row_starts(at, line).len() {
+                    assert_eq!(rows.locate(row), (at, within));
+                    row += 1;
+                }
+            }
+            assert_eq!(rows.total(), row);
+            assert_eq!(rows.row_of(lines.len()), row, "past the last line");
+            assert_eq!(rows.locate(row), (lines.len(), 0), "past the last row");
+            assert_eq!(rows.locate(row + 7), (lines.len(), 0));
+        }
     }
 }

@@ -279,13 +279,14 @@ impl Rng {
     }
 }
 
-/// `apply` against a model that knows nothing of how it walks: a span is cut at every match edge
-/// inside it and nowhere else, and each piece takes the style of the match covering it. An empty
-/// span stays one piece and takes the style of the first match it lies in or touches.
+/// `apply` against a model that knows nothing of how it walks: it finds the match each byte belongs
+/// to, all bytes of a grapheme together, and cuts a span only where that changes. Of two matches in
+/// one grapheme the current one has it, or else the earlier one. An empty span stays one piece and
+/// takes the style of the first match it lies in or touches.
 /// Lines mix one- to four-byte characters; matches include unusable ones and arrive in any order.
 #[test]
 fn highlighting_matches_a_per_byte_model_on_generated_lines() {
-    let alphabet = ["a", "b", " ", "é", "漢", "🦀", "e\u{301}"];
+    let alphabet = ["a", "b", " ", "é", "漢", "🦀", "e\u{301}", "👩‍👩‍👧", "🇩🇪"];
     let base = [
         Style::default(),
         Style::new().fg(Color::Red),
@@ -337,11 +338,25 @@ fn highlighting_matches_a_per_byte_model_on_generated_lines() {
                 && text.is_char_boundary(m.start)
                 && text.is_char_boundary(m.end)
         };
+        let mut owner: Vec<Option<usize>> = Vec::new();
+        for span in &spans {
+            for grapheme in span.styled_graphemes(Style::new()) {
+                let from = owner.len();
+                let to = from + grapheme.symbol.len();
+                let of_the_grapheme = (0..matches.len())
+                    .filter(|&i| usable(&matches[i]))
+                    .filter(|&i| matches[i].start < to && from < matches[i].end)
+                    .min_by_key(|&i| (i != current, matches[i].start));
+                owner.resize(to, of_the_grapheme);
+            }
+        }
         let styled = |base: Style, from: usize, to: usize| {
-            let covering = (0..matches.len())
-                .filter(|&i| usable(&matches[i]))
-                .filter(|&i| matches[i].start <= from && to <= matches[i].end)
-                .min_by_key(|&i| matches[i].start);
+            let at = |byte: usize| owner.get(byte).copied().flatten();
+            let covering = if from < to {
+                at(from)
+            } else {
+                from.checked_sub(1).and_then(at).or(at(from))
+            };
             match covering {
                 Some(i) if i == current => base.patch(CURRENT_HIGHLIGHT),
                 Some(_) => base.patch(HIGHLIGHT),
@@ -352,17 +367,9 @@ fn highlighting_matches_a_per_byte_model_on_generated_lines() {
         let mut lo = 0;
         for span in &spans {
             let hi = lo + span.content.len();
-            let mut edges: Vec<usize> = matches
-                .iter()
-                .filter(|m| usable(m))
-                .flat_map(|m| [m.start, m.end])
-                .filter(|&edge| lo < edge && edge < hi)
-                .chain([lo, hi])
-                .collect();
-            edges.sort_unstable();
-            if lo < hi {
-                edges.dedup();
-            }
+            let mut edges = vec![lo];
+            edges.extend((lo + 1..hi).filter(|&at| owner[at - 1] != owner[at]));
+            edges.push(hi);
             for piece in edges.windows(2) {
                 expected.push((
                     text[piece[0]..piece[1]].to_owned(),
@@ -382,7 +389,8 @@ fn highlighting_matches_a_per_byte_model_on_generated_lines() {
 }
 
 /// `apply` is public, so it may be handed overlapping matches the matcher never produces. The one
-/// that starts first keeps its whole range; the later one gets what is left.
+/// that starts first keeps its whole range and the later one gets what is left, unless the later one
+/// is the current match.
 #[test]
 fn an_overlapping_match_yields_to_the_one_that_starts_first() {
     let matches = [
