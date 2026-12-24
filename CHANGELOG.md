@@ -15,6 +15,7 @@ All notable changes to this project are documented here. The format is based on
 
 ### Fixed
 - Untrusted partial clones can no longer trigger lazy fetches or remote transport helpers (`uploadpack`, `ssh`, `ext::`) while browsing, and an inherited `GIT_CONFIG` can no longer hide repository filters from the filter inventory. → [security](SECURITY.md)
+- Control characters hidden inside a malformed colour sequence are dropped from file content, and names in the open-at-directory prompt are cleaned like every other name. Neither reached the terminal before. → [security](SECURITY.md)
 - Wheel bursts coalesce intermediate redraws while input is queued, and scroll steps at a preview or tree edge skip redundant redraws and rescans, so rapid scrolling stays responsive. Thanks @gavraz (#222) → [usage](docs/usage.md#using-the-mouse)
 - On Windows, `O` and `R` pass native backslash paths and quote the path for Explorer (`/select,"<path>"`), so files in folders with spaces, commas, or `=` open and reveal instead of falling back to Documents. Thanks @oakbal (#227) → [usage](docs/usage.md#handing-a-file-off)
 - A crash in a background render or search no longer leaves the terminal unusable while the viewer is still running, and a crashed project search says so instead of `No matches`.
