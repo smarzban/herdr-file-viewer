@@ -13,6 +13,8 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
 use crate::search::Match;
+use crate::text_layout::widen_to_graphemes;
+use std::ops::Range;
 
 // ── public style constants ────────────────────────────────────────────────────
 
@@ -39,6 +41,8 @@ pub const CURRENT_HIGHLIGHT: Style = Style::new()
 ///   boundary and the resulting sub-spans inside a match get the highlight style
 ///   patched onto the original span style. Sub-spans inside `matches[current]`
 ///   get `CURRENT_HIGHLIGHT`; all other matched sub-spans get `HIGHLIGHT`.
+///
+/// A match that begins or ends inside a grapheme is widened to all of it.
 ///
 /// Out-of-range matches (line index beyond `lines.len()`, byte range past the
 /// line's plain-text length, or a range not on a UTF-8 char boundary) are
@@ -75,19 +79,24 @@ pub fn apply(lines: &[Line<'static>], matches: &[Match], current: usize) -> Vec<
 
             // Validate each match using the pre-built plain text; drop silently
             // if out-of-range or not on a UTF-8 char boundary.
-            let validated: Vec<(usize, usize, bool)> = line_matches
+            let (is_current, mut ranges): (Vec<bool>, Vec<Range<usize>>) = line_matches
                 .iter()
                 .filter_map(|&(global_idx, m)| {
-                    validate_match_plain(&plain, m).map(|(s, e)| {
-                        let is_current = global_idx == current;
-                        (s, e, is_current)
-                    })
+                    validate_match_plain(&plain, m).map(|(s, e)| (global_idx == current, s..e))
                 })
-                .collect();
+                .unzip();
 
-            if validated.is_empty() {
+            if ranges.is_empty() {
                 return line.clone();
             }
+
+            // A match on part of an emoji marks all of it: cut in two it would take other columns.
+            widen_to_graphemes(&line.spans, &mut ranges);
+            let validated: Vec<(usize, usize, bool)> = ranges
+                .into_iter()
+                .zip(is_current)
+                .map(|(range, is_current)| (range.start, range.end, is_current))
+                .collect();
 
             // Re-segment the spans.
             let new_spans = resegment(&line.spans, &validated);
@@ -204,15 +213,89 @@ fn style_for_offset(
     original_style: Style,
     intervals: &[(usize, usize, bool)],
 ) -> Style {
-    for &(start, end, is_current) in intervals {
-        if lo >= start && hi <= end {
-            let highlight = if is_current {
-                CURRENT_HIGHLIGHT
-            } else {
-                HIGHLIGHT
-            };
-            return original_style.patch(highlight);
+    let mut covering = intervals
+        .iter()
+        .filter(|&&(start, end, _)| lo >= start && hi <= end)
+        .map(|&(_, _, is_current)| is_current);
+    let Some(first) = covering.next() else {
+        return original_style;
+    };
+    // Two matches can widen to the same grapheme. The current one must still show.
+    original_style.patch(if first || covering.any(|is_current| is_current) {
+        CURRENT_HIGHLIGHT
+    } else {
+        HIGHLIGHT
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::text_layout::{clustered_lines, line_wrapped_rows};
+
+    fn m(line: usize, start: usize, end: usize) -> Match {
+        Match { line, start, end }
+    }
+
+    /// The row map is made from the line as it is. A match that cut an emoji in two would draw it
+    /// wider and move every row below, so it marks the whole emoji: the line takes the same rows, and
+    /// everything that matched is marked.
+    #[test]
+    fn a_match_on_part_of_an_emoji_does_not_change_the_rows_of_its_line() {
+        for line in clustered_lines() {
+            let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+            let edges: Vec<usize> = (0..=text.len())
+                .filter(|&at| text.is_char_boundary(at))
+                .collect();
+            for (i, &start) in edges.iter().enumerate() {
+                for &end in &edges[i + 1..] {
+                    let found = m(0, start, end);
+                    let marked = apply(std::slice::from_ref(&line), &[found], 0).remove(0);
+                    let context = format!("{line:?} at {start}..{end}");
+                    for width in 1..14 {
+                        assert_eq!(
+                            line_wrapped_rows(&marked, width),
+                            line_wrapped_rows(&line, width),
+                            "{context}, {width} columns"
+                        );
+                    }
+                    // What ratatui draws as one is marked exactly when a part of it matched.
+                    let marks = |byte: usize| {
+                        let mut ends = marked.spans.iter().scan(0, |end, span| {
+                            *end += span.content.len();
+                            Some((*end, span.style == CURRENT_HIGHLIGHT))
+                        });
+                        ends.find(|&(end, _)| byte < end)
+                            .expect("no text is lost")
+                            .1
+                    };
+                    let mut span_start = 0;
+                    for span in &line.spans {
+                        let mut at = span_start;
+                        for grapheme in span.styled_graphemes(Style::new()) {
+                            at += text[at..].find(grapheme.symbol).unwrap();
+                            let next = at + grapheme.symbol.len();
+                            let matched = at < end && next > start;
+                            assert_eq!(marks(at), matched, "{context}: {grapheme:?}");
+                            assert_eq!(marks(next - 1), matched, "{context}: {grapheme:?}");
+                            at = next;
+                        }
+                        span_start += span.content.len();
+                    }
+                }
+            }
         }
     }
-    original_style
+
+    /// The parts of one emoji can match separately and then mark the same cells.
+    #[test]
+    fn the_current_match_shows_when_another_marks_the_same_emoji() {
+        let line = Line::raw("🇩🇩");
+        let halves = [m(0, 0, 4), m(0, 4, 8)];
+        for current in 0..2 {
+            let marked = apply(std::slice::from_ref(&line), &halves, current);
+            assert_eq!(marked[0].spans.len(), 1);
+            assert_eq!(marked[0].spans[0].style, CURRENT_HIGHLIGHT, "{current}");
+        }
+    }
 }

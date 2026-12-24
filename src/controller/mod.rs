@@ -55,6 +55,7 @@ use crate::preview::{
 use crate::project_search::ProjectSearchState;
 use crate::render::Renderers;
 use crate::root::Resolved;
+use crate::text_layout::{MarkedLines, RowMap, WrapIndex};
 use crate::tree::{Node, NodeKind, TreeModel};
 use crate::update::{self, NoticeSnapshot, UpdateState};
 use crate::view_policy::{
@@ -66,6 +67,7 @@ use git_apply::{DeferredPreview, GitRefresh, PreviewStamp};
 use pinned::PinnedSnapshot;
 use ratatui::layout::Position;
 use ratatui::text::{Line, Text};
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::panic::AssertUnwindSafe;
@@ -74,62 +76,25 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak, mpsc};
 use std::time::{Duration, Instant};
 
-/// Count the rows a preview's displayed lines occupy at its measured viewport width.
-///
-/// Layout remains controller behavior: a pinned preview passes its own lines and
-/// interaction value without teaching [`PreviewInteractionState`] about ratatui text layout.
-fn rendered_rows(
-    interaction: &PreviewInteractionState,
-    lines: &[Line<'_>],
+/// Clamp an interaction's viewport offsets to the preview it scrolls.
+fn clamp_offsets(
+    interaction: &mut PreviewInteractionState,
+    rows: &RowMap,
+    text: &PreviewText,
     wrap: bool,
-    overlay_columns: usize,
-) -> u16 {
-    let count = if wrap {
-        wrapped_rows_before(interaction, lines, lines.len(), overlay_columns)
-    } else {
-        lines.len()
-    };
-    count.min(u16::MAX as usize) as u16
+) {
+    interaction.vertical_scroll = interaction
+        .vertical_scroll
+        .min(max_scroll(interaction, rows));
+    interaction.horizontal_scroll =
+        interaction
+            .horizontal_scroll
+            .min(max_hscroll(interaction, text, wrap));
 }
 
-/// Count wrapped display rows before source line `n` at an interaction's measured width.
-fn wrapped_rows_before(
-    interaction: &PreviewInteractionState,
-    lines: &[Line<'_>],
-    n: usize,
-    overlay_columns: usize,
-) -> usize {
-    let width = interaction.viewport_width as usize;
-    lines
-        .iter()
-        .take(n)
-        .map(|line| crate::text_layout::line_wrapped_rows_prefixed(line, width, overlay_columns))
-        .sum()
-}
-
-/// Find the one-based source line shown at a zero-based display row.
-fn line_at_row(
-    interaction: &PreviewInteractionState,
-    lines: &[Line<'_>],
-    row: usize,
-    wrap: bool,
-    overlay_columns: usize,
-) -> usize {
-    if !wrap {
-        return row + 1;
-    }
-    let mut rows = 0usize;
-    for (index, line) in lines.iter().enumerate() {
-        rows += crate::text_layout::line_wrapped_rows_prefixed(
-            line,
-            interaction.viewport_width as usize,
-            overlay_columns,
-        );
-        if row < rows {
-            return index + 1;
-        }
-    }
-    lines.len().max(1)
+/// The largest valid vertical offset: the preview's rows minus the viewport height.
+fn max_scroll(interaction: &PreviewInteractionState, rows: &RowMap) -> u16 {
+    clamped_rows(rows).saturating_sub(interaction.viewport_height)
 }
 
 /// The largest valid horizontal offset: the widest line minus the viewport width. Zero while
@@ -141,21 +106,9 @@ fn max_hscroll(interaction: &PreviewInteractionState, text: &PreviewText, wrap: 
     (text.max_width().min(u16::MAX as usize) as u16).saturating_sub(interaction.viewport_width)
 }
 
-/// Clamp an interaction's viewport offsets to the supplied displayed lines.
-fn clamp_offsets(
-    interaction: &mut PreviewInteractionState,
-    text: &PreviewText,
-    wrap: bool,
-    overlay_columns: usize,
-) {
-    interaction.vertical_scroll = interaction.vertical_scroll.min(
-        rendered_rows(interaction, &text.text().lines, wrap, overlay_columns)
-            .saturating_sub(interaction.viewport_height),
-    );
-    interaction.horizontal_scroll =
-        interaction
-            .horizontal_scroll
-            .min(max_hscroll(interaction, text, wrap));
+/// A preview's row count as a scroll offset can address it.
+fn clamped_rows(rows: &RowMap) -> u16 {
+    rows.total().min(u16::MAX as usize) as u16
 }
 
 /// Tree-column width as a percentage of the pane: its default and the bounds the resize keys
@@ -803,57 +756,12 @@ impl Modal {
     }
 }
 
-#[derive(Clone)]
-struct VerticalExtentKey {
+/// The active preview's wrapped rows, kept until its content, width or line-select marks change.
+struct ActiveWrap {
     /// Held as a `Weak` so replaced documents free their lines while still keeping the `ArcInner`
-    /// address reserved (preventing ABA reuse). `wrap` is carried explicitly because `w` updates
-    /// wrapping on the same `Arc` until any reflow lands.
+    /// address reserved (preventing ABA reuse).
     content: Weak<Text<'static>>,
-    width: u16,
-    height: u16,
-    overlay: usize,
-    wrap: bool,
-}
-
-impl PartialEq for VerticalExtentKey {
-    fn eq(&self, other: &Self) -> bool {
-        Weak::ptr_eq(&self.content, &other.content)
-            && self.width == other.width
-            && self.height == other.height
-            && self.overlay == other.overlay
-            && self.wrap == other.wrap
-    }
-}
-
-impl Eq for VerticalExtentKey {}
-
-struct VerticalExtent {
-    key: VerticalExtentKey,
-    max: u16,
-}
-
-#[derive(Clone)]
-struct PinnedExtentKey {
-    content: Weak<Text<'static>>,
-    width: u16,
-    height: u16,
-    wrap: bool,
-}
-
-impl PartialEq for PinnedExtentKey {
-    fn eq(&self, other: &Self) -> bool {
-        Weak::ptr_eq(&self.content, &other.content)
-            && self.width == other.width
-            && self.height == other.height
-            && self.wrap == other.wrap
-    }
-}
-
-impl Eq for PinnedExtentKey {}
-
-struct PinnedExtent {
-    key: PinnedExtentKey,
-    max: u16,
+    index: Arc<WrapIndex>,
 }
 
 fn scroll_effects(moved: bool) -> Effects {
@@ -905,10 +813,9 @@ pub struct Controller {
     /// Mutable viewport, search, and displayed-text selection state for the active preview.
     /// A pinned snapshot owns a distinct clone of this value.
     active_interaction: PreviewInteractionState,
-    content_v_extent: Option<VerticalExtent>,
-    pinned_v_extent: Option<PinnedExtent>,
+    active_wrap_index: RefCell<Option<ActiveWrap>>,
     /// How many times a wheel/key scroll missed an extent memo and re-walked the document.
-    extent_recomputes: usize,
+    extent_recomputes: Cell<usize>,
     /// The one optional frozen document and independently evolving interaction state.
     pinned_snapshot: Option<PinnedSnapshot>,
     /// The pinned preview's share of the preview area, preserved across removal/recreation.
@@ -1218,9 +1125,8 @@ impl Controller {
             focus: Focus::Tree,
             prompt_target: PreviewTarget::Active,
             active_interaction: PreviewInteractionState::default(),
-            content_v_extent: None,
-            pinned_v_extent: None,
-            extent_recomputes: 0,
+            active_wrap_index: RefCell::new(None),
+            extent_recomputes: Cell::new(0),
             pinned_snapshot: None,
             preview_split_pct: 50,
             wheel_step: crate::config::DEFAULT_SCROLL_LINES as isize,
@@ -1533,7 +1439,7 @@ impl Controller {
         // The old root's rendered content is invalid under the new root. The dispatch below
         // installs a typed loading state until the new root's first document lands.
         self.active_display = ActiveDisplay::EmptyTree(PreviewText::new(Text::raw("")));
-        self.content_v_extent = None;
+        *self.active_wrap_index.get_mut() = None;
         let cleared_annotations = self.annotations.clear();
         self.action_notice = (cleared_annotations > 0).then(|| {
             format!(
@@ -2169,14 +2075,14 @@ impl Controller {
         &mut self.active_interaction
     }
 
-    /// How many times a vertical scroll recomputed the active or pinned preview's largest offset
-    /// instead of reusing the memo keyed on its document, viewport, wrap and overlay.
+    /// How many times the active or pinned preview's wrapped rows were laid out, instead of reusing
+    /// the layout already made for the same document, width and line-select marks.
     ///
     /// A test seam like [`crate::tree::TreeModel::walk_counts`]: take it before and after a burst of
-    /// scrolls and assert the delta, so "the memo avoids re-walking wrapped rows" is proved by a
+    /// scrolls or draws and assert the delta, so "wrapped rows are not re-walked" is proved by a
     /// count rather than a stopwatch. Monotonic.
     pub fn extent_recomputes(&self) -> usize {
-        self.extent_recomputes
+        self.extent_recomputes.get()
     }
 
     /// The most recently dispatched render's sequence number.
@@ -2205,11 +2111,10 @@ impl Controller {
         // scrolling stay in lockstep without rebuilding the rows on every scroll), and falls
         // back to the selected node while a render is still in flight or no file is loaded.
         let wrap = self.active_wrap_with(nodes.get(selected));
-        // The wrapped-aware content row total, so the content vertical scrollbar sizes/positions
-        // against the SAME extent the scroll clamp uses (raw `lines.len()` undercounts under wrap,
-        // mis-sizing the thumb / hiding the bar). Computed with the wrap we already have — no extra
-        // tree walk.
-        let content_rows = self.rendered_line_count_for(wrap);
+        // The wrapped-aware row layout, so the scrollbar is sized by the SAME rows the scroll clamp
+        // uses (raw `lines.len()` undercounts under wrap). Built with the wrap we already have — no
+        // extra tree walk.
+        let rows = self.active_rows_for(wrap);
         // Inset the transformed views (rendered markdown / diff) one column from the left border so
         // their delegate output — which starts at column 0 — doesn't hug it; syntax/plain files
         // already get that gap from bat's line-number gutter, so they stay flush (no double gap).
@@ -2288,8 +2193,9 @@ impl Controller {
                 rendering: self.active_display.is_loading(),
                 scroll: self.active_interaction.vertical_scroll,
                 hscroll: self.active_interaction.horizontal_scroll,
-                rows: content_rows,
+                rows: clamped_rows(&rows),
                 wrap,
+                wrap_index: rows.into_wrap_index(),
                 pad_left: content_pad_left,
                 search: self
                     .active_interaction
@@ -2680,7 +2586,7 @@ impl Controller {
         self.scroll_vertical(
             delta,
             before,
-            |this| this.content_v_max(),
+            |this| this.max_content_scroll(),
             |this, next| this.active_interaction.vertical_scroll = next,
         )
     }
@@ -2696,7 +2602,7 @@ impl Controller {
         self.scroll_vertical(
             delta,
             before,
-            |this| this.pinned_v_max(),
+            |this| this.max_pinned_scroll(),
             |this, next| {
                 if let Some(interaction) = this.pinned_interaction_mut() {
                     interaction.vertical_scroll = next;
@@ -2709,7 +2615,7 @@ impl Controller {
         &mut self,
         delta: isize,
         before: u16,
-        max_of: impl FnOnce(&mut Self) -> u16,
+        max_of: impl FnOnce(&Self) -> u16,
         set: impl FnOnce(&mut Self, u16),
     ) -> bool {
         if delta == 0 || (delta < 0 && before == 0) {
@@ -2724,57 +2630,6 @@ impl Controller {
         true
     }
 
-    fn content_v_max(&mut self) -> u16 {
-        let key = self.content_extent_key();
-        if let Some(hit) = &self.content_v_extent
-            && hit.key == key
-        {
-            return hit.max;
-        }
-        self.extent_recomputes += 1;
-        let max = self
-            .rendered_line_count_for(key.wrap)
-            .saturating_sub(self.active_interaction.viewport_height);
-        self.content_v_extent = Some(VerticalExtent { key, max });
-        max
-    }
-
-    fn content_extent_key(&self) -> VerticalExtentKey {
-        VerticalExtentKey {
-            content: Arc::downgrade(&self.active_display.text().shared()),
-            width: self.active_interaction.viewport_width,
-            height: self.active_interaction.viewport_height,
-            overlay: self.content_overlay_glyph_cols(),
-            wrap: self.active_wrap(),
-        }
-    }
-
-    fn pinned_v_max(&mut self) -> u16 {
-        let Some(key) = self.pinned_extent_key() else {
-            return 0;
-        };
-        if let Some(hit) = &self.pinned_v_extent
-            && hit.key == key
-        {
-            return hit.max;
-        }
-        self.extent_recomputes += 1;
-        let max = self.max_pinned_scroll();
-        self.pinned_v_extent = Some(PinnedExtent { key, max });
-        max
-    }
-
-    fn pinned_extent_key(&self) -> Option<PinnedExtentKey> {
-        let document = self.pinned_document()?;
-        let interaction = self.pinned_interaction()?;
-        Some(PinnedExtentKey {
-            content: Arc::downgrade(&document.preview_text().shared()),
-            width: interaction.viewport_width,
-            height: interaction.viewport_height,
-            wrap: document.presentation().wrap(),
-        })
-    }
-
     fn pinned_viewport_height(&self) -> u16 {
         self.pinned_interaction()
             .map_or(0, |state| state.viewport_height)
@@ -2783,122 +2638,88 @@ impl Controller {
     /// The frozen preview's largest valid vertical offset, computed only from its own immutable
     /// document and independently measured viewport.
     fn max_pinned_scroll(&self) -> u16 {
-        let Some(document) = self.pinned_document() else {
-            return 0;
-        };
-        let Some(interaction) = self.pinned_interaction() else {
-            return 0;
-        };
-        rendered_rows(
-            interaction,
-            &document.content().lines,
-            document.presentation().wrap(),
-            0,
-        )
-        .saturating_sub(interaction.viewport_height)
+        self.pinned_snapshot.as_ref().map_or(0, |pin| {
+            max_scroll(&pin.interaction, &self.pinned_rows(pin))
+        })
     }
 
     fn scroll_pinned_to_line(&mut self, line_1based: usize) {
-        let Some(pin) = self.pinned_snapshot.as_mut() else {
+        let Some(pin) = self.pinned_snapshot.as_ref() else {
             return;
         };
-        let lines = &pin.document.content().lines;
-        let wrap = pin.document.presentation().wrap();
-        let interaction = &mut pin.interaction;
-        let line = line_1based.max(1).min(lines.len().max(1));
-        let offset = if wrap {
-            wrapped_rows_before(interaction, lines, line - 1, 0)
-        } else {
-            line - 1
-        };
-        let max =
-            rendered_rows(interaction, lines, wrap, 0).saturating_sub(interaction.viewport_height);
-        interaction.vertical_scroll = (offset.min(u16::MAX as usize) as u16).min(max);
+        let line = line_1based.clamp(1, pin.document.content().lines.len().max(1));
+        let rows = self.pinned_rows(pin);
+        let offset = rows.row_of(line - 1).min(u16::MAX as usize) as u16;
+        let max = max_scroll(&pin.interaction, &rows);
+        if let Some(interaction) = self.pinned_interaction_mut() {
+            interaction.vertical_scroll = offset.min(max);
+        }
     }
 
-    /// The largest valid scroll offset: total rendered lines minus the viewport height.
+    /// The largest valid scroll offset: total rendered rows minus the viewport height.
     fn max_content_scroll(&self) -> u16 {
-        self.rendered_line_count()
-            .saturating_sub(self.active_interaction.viewport_height)
+        max_scroll(&self.active_interaction, &self.active_rows())
     }
 
     /// Clamp the active interaction's two viewport offsets against the currently displayed lines.
     fn clamp_active_interaction(&mut self) {
         let wrap = self.active_wrap();
-        let overlay_columns = self.content_overlay_glyph_cols();
+        let rows = self.active_rows_for(wrap);
         let text = self.active_display.text();
-        clamp_offsets(&mut self.active_interaction, text, wrap, overlay_columns);
+        clamp_offsets(&mut self.active_interaction, &rows, text, wrap);
     }
 
-    /// How many rows the content occupies once laid out, so the vertical scroll clamps to the
-    /// real last row. Without wrapping each source line is one (truncated) row. With wrapping a
-    /// line spans multiple rows: ratatui's exact `line_count` is private, and an arithmetic
-    /// `ceil`/`floor` undercounts word wrapping (words don't pack to the column), which would
-    /// leave the bottom of wrapped prose unreachable — so [`crate::text_layout::wrapped_rows`]
-    /// simulates the word packing, floored by the all-columns char-wrap count so leading/interior
-    /// spaces can't
-    /// make it undershoot. Off the per-frame path: only scroll / resize / wrap-toggle keypaths
-    /// reach it (`set_content_viewport` early-returns on an unchanged size).
-    fn rendered_line_count(&self) -> u16 {
-        self.rendered_line_count_for(self.active_wrap())
+    /// The rows the active content is drawn on: one per source line, or as many as ratatui wraps
+    /// each to. The scroll clamp, a jump to a line, the line-select marker and the mouse all map
+    /// through this one layout, so they always agree (AC-3/AC-4).
+    fn active_rows(&self) -> RowMap {
+        self.active_rows_for(self.active_wrap())
     }
 
-    /// Like [`rendered_line_count`] but takes the wrap flag, so a caller that already knows it
-    /// (e.g. `view_state`, which computes wrap from the visible nodes it just built) avoids the
-    /// extra tree walk `effective_wrap` would do. This is the wrapped-aware row total the content
-    /// vertical scrollbar must size/position against — raw `lines.len()` undercounts under wrap.
-    fn rendered_line_count_for(&self, wrap: bool) -> u16 {
-        rendered_rows(
-            &self.active_interaction,
-            self.active_lines(),
-            wrap,
-            self.content_overlay_glyph_cols(),
-        )
-    }
-
-    /// Cumulative display rows the first `n` content (source) lines occupy at the current content
-    /// width when wrapping is on (each line is ≥ 1 row). Shared by [`rendered_line_count_for`] (with
-    /// `n` = the whole line count → the wrapped-row total) and [`scroll_to_line`] (with `n` = line-1 →
-    /// the display-row offset of a source line), so the scroll clamp and the go-to-line target are
-    /// computed by the SAME wrapping logic and therefore always agree (AC-3/AC-4).
-    fn wrapped_rows_before(&self, n: usize) -> usize {
-        wrapped_rows_before(
-            &self.active_interaction,
-            self.active_lines(),
-            n,
-            self.content_overlay_glyph_cols(),
-        )
-    }
-
-    /// The 0-based display-row offset at which 1-based source `line` begins. Without wrap a source
-    /// line maps 1:1 to a row (`line - 1`); with the `w` override wrapping every mode, earlier long
-    /// lines occupy several rows, so the offset is the cumulative wrapped-row count of the lines
-    /// BEFORE it — the same mapping [`scroll_to_line`](Self::scroll_to_line) uses, so line-select's
-    /// keep-marker-visible math agrees with the actual layout under wrap (the copy-line-reference
-    /// wrap fix). Shared by the line-select handlers in the `lineselect`/`mouse` submodules.
-    fn content_row_of_line(&self, line: usize) -> usize {
-        if self.active_wrap() {
-            self.wrapped_rows_before(line.saturating_sub(1))
-        } else {
-            line.saturating_sub(1)
+    /// [`active_rows`](Self::active_rows) for a caller that already knows the wrap flag
+    /// (`view_state`, which has just built the visible nodes), sparing it the extra tree walk.
+    ///
+    /// The wrapped layout is kept and reused while the content, its width and the line-select marks
+    /// stay the same, so scrolling and drawing never re-wrap the file.
+    fn active_rows_for(&self, wrap: bool) -> RowMap {
+        let text = self.active_display.text();
+        if !wrap {
+            return RowMap::PerLine(text.text().lines.len());
         }
+        let width = self.active_interaction.viewport_width;
+        let marked = self.marked_lines();
+        let content = Arc::downgrade(&text.shared());
+        let mut kept = self.active_wrap_index.borrow_mut();
+        if let Some(kept) = kept.as_ref()
+            && Weak::ptr_eq(&kept.content, &content)
+            && kept.index.fits(width, marked)
+        {
+            return RowMap::Wrapped(Arc::clone(&kept.index));
+        }
+        self.extent_recomputes.set(self.extent_recomputes.get() + 1);
+        let index = Arc::new(WrapIndex::new(&text.text().lines, width, marked));
+        *kept = Some(ActiveWrap {
+            content,
+            index: Arc::clone(&index),
+        });
+        RowMap::Wrapped(index)
+    }
+
+    /// The 0-based display-row offset at which 1-based source `line` begins: `line - 1` without
+    /// wrap, or the rows every earlier line wraps to.
+    fn content_row_of_line(&self, line: usize) -> usize {
+        self.active_rows().row_of(line.saturating_sub(1))
     }
 
     /// The inverse of [`content_row_of_line`]: the 1-based source line displayed at 0-based
-    /// display-row offset `row`. Without wrap that is simply `row + 1`; with wrap on, a source line
-    /// spans multiple rows, so walk the cumulative wrapped-row counts until `row` falls inside a
-    /// line. Used to place the line-select marker at the top visible source line on entry and to map
-    /// a mouse click's screen row back to a source line, so both are correct under the `w` wrap
-    /// override (the copy-line-reference wrap fix). Returns at least 1; the last source line for a
-    /// `row` past the end. `active_lines()` empty ⇒ 1 (callers guard the empty case separately).
+    /// display-row offset `row`. Used to place the line-select marker at the top visible source line
+    /// on entry and to map a mouse click's screen row back to a source line. Under wrap, a `row` past
+    /// the end gives the last line.
     fn line_at_content_row(&self, row: usize) -> usize {
-        line_at_row(
-            &self.active_interaction,
-            self.active_lines(),
-            row,
-            self.active_wrap(),
-            self.content_overlay_glyph_cols(),
-        )
+        match self.active_rows() {
+            RowMap::PerLine(_) => row + 1,
+            rows => (rows.locate(row).0 + 1).min(self.active_lines().len().max(1)),
+        }
     }
 
     /// Scroll the content pane horizontally by `delta` columns, clamped to `[0, max]`.
@@ -2938,7 +2759,7 @@ impl Controller {
         delta: i32,
         before: u16,
         wrap: bool,
-        max_of: impl FnOnce(&mut Self) -> u16,
+        max_of: impl FnOnce(&Self) -> u16,
         set: impl FnOnce(&mut Self, u16),
     ) -> bool {
         if delta == 0 || (delta < 0 && before == 0) || (wrap && before == 0) {
@@ -4608,6 +4429,7 @@ mod tests {
                 viewport_height: 2,
                 ..PreviewInteractionState::default()
             },
+            wrap_index: RefCell::new(None),
         });
 
         ctrl.scroll_pinned_to_line(3);
@@ -4888,7 +4710,7 @@ mod tests {
         }
         ctrl.active_interaction.viewport_width = 30;
         ctrl.active_interaction.viewport_height = 12;
-        let extent = ctrl.content_v_max();
+        let extent = ctrl.max_content_scroll();
         assert!(ctrl.view_state().active.wrap);
 
         std::fs::remove_file(root.join(initial)).unwrap();
@@ -4902,7 +4724,7 @@ mod tests {
 
         assert!(ctrl.view_state().active.wrap, "drawn wrap");
         assert!(ctrl.active_wrap(), "scroll wrap");
-        assert_eq!(ctrl.content_v_max(), extent, "scroll extent");
+        assert_eq!(ctrl.max_content_scroll(), extent, "scroll extent");
         let _ = std::fs::remove_dir_all(&root);
     }
 

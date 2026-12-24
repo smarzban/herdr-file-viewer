@@ -17,6 +17,8 @@ fn branch_label(branch: &crate::preview::BranchState) -> &str {
 pub(super) struct PinnedSnapshot {
     pub(super) document: PreviewDocument,
     pub(super) interaction: PreviewInteractionState,
+    /// The document's wrapped rows at the pinned width, kept while that width stays the same.
+    pub(super) wrap_index: RefCell<Option<Arc<WrapIndex>>>,
 }
 
 impl Controller {
@@ -58,12 +60,10 @@ impl Controller {
             .is_some_and(|pin| pin.document.origin().identity() == document.origin().identity())
         {
             self.pinned_snapshot = None;
-            self.pinned_v_extent = None;
             if self.focus == Focus::Pinned {
                 self.focus = Focus::Content;
             }
         } else {
-            self.pinned_v_extent = None;
             let branch_change = self.pinned_snapshot.as_ref().and_then(|pin| {
                 let old = pin.document.origin();
                 let new = document.origin();
@@ -80,6 +80,7 @@ impl Controller {
             self.pinned_snapshot = Some(PinnedSnapshot {
                 document,
                 interaction: self.active_interaction.clone(),
+                wrap_index: RefCell::new(None),
             });
             if let Some((old, new)) = branch_change {
                 self.action_notice = Some(format!("Replaced pin (branch changed: {old} → {new})"));
@@ -88,10 +89,28 @@ impl Controller {
         Effects::redraw()
     }
 
+    /// The rows `pin` is drawn on, laid out only from its own document and measured width.
+    pub(super) fn pinned_rows(&self, pin: &PinnedSnapshot) -> RowMap {
+        let lines = &pin.document.content().lines;
+        if !pin.document.presentation().wrap() {
+            return RowMap::PerLine(lines.len());
+        }
+        let width = pin.interaction.viewport_width;
+        let mut kept = pin.wrap_index.borrow_mut();
+        if let Some(index) = kept.as_ref().filter(|index| index.fits(width, None)) {
+            return RowMap::Wrapped(Arc::clone(index));
+        }
+        self.extent_recomputes.set(self.extent_recomputes.get() + 1);
+        let index = Arc::new(WrapIndex::new(lines, width, None));
+        *kept = Some(Arc::clone(&index));
+        RowMap::Wrapped(index)
+    }
+
     /// Project the frozen snapshot for the shared Presenter path.
     pub(super) fn pinned_projection(&self) -> Option<PreviewProjection> {
         let pin = self.pinned_snapshot.as_ref()?;
         let presentation = pin.document.presentation();
+        let rows = self.pinned_rows(pin);
         Some(PreviewProjection {
             content: pin.document.preview_text().shared(),
             max_width: Some(pin.document.preview_text().max_width()),
@@ -101,13 +120,9 @@ impl Controller {
             rendering: false,
             scroll: pin.interaction.vertical_scroll,
             hscroll: pin.interaction.horizontal_scroll,
-            rows: rendered_rows(
-                &pin.interaction,
-                &pin.document.content().lines,
-                presentation.wrap(),
-                0,
-            ),
+            rows: clamped_rows(&rows),
             wrap: presentation.wrap(),
+            wrap_index: rows.into_wrap_index(),
             pad_left: presentation.pad_left(),
             search: pin.interaction.search.as_ref().map(|search| ContentSearch {
                 matches: search.matches.clone(),
@@ -145,11 +160,21 @@ impl Controller {
             pin.interaction.vertical_scroll,
             pin.interaction.horizontal_scroll,
         );
+        let Some(rows) = self
+            .pinned_snapshot
+            .as_ref()
+            .map(|pin| self.pinned_rows(pin))
+        else {
+            return need_redraw;
+        };
+        let Some(pin) = self.pinned_snapshot.as_mut() else {
+            return need_redraw;
+        };
         clamp_offsets(
             &mut pin.interaction,
+            &rows,
             pin.document.preview_text(),
             pin.document.presentation().wrap(),
-            0,
         );
         need_redraw
             || (

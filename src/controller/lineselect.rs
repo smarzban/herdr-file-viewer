@@ -5,6 +5,8 @@
 
 use super::*;
 use ratatui::buffer::CellWidth;
+use ratatui::style::Style;
+use ratatui::text::{Line, Span};
 
 /// Format `rel_path` plus a 1-based line selection as `"<rel>:<n>"` for a single line
 /// (`start == end`) or `"<rel>:<lo>-<hi>"` for a range, normalizing `start`/`end` to ascending
@@ -61,25 +63,33 @@ fn filter_control_keep_tabs(s: &str) -> String {
         .collect()
 }
 
-/// The char index within `s` displayed at 0-based display column `col` — i.e. how many chars sit
-/// to the left of a caret dropped at that column. Used to turn a mouse column into a character
-/// position for click-drag selection. Clamps to the char count when `col` is at/past the end (a
-/// caret at end-of-line).
+/// The char index within `line` displayed at 0-based display column `col`, counted from the char
+/// `first` its row starts with. Used to turn a mouse column into a character position for click-drag
+/// selection. Clamps to the char count when `col` is at/past the end (a caret at end-of-line).
 ///
-/// Terminal coordinates are display cells, not character indices. Sum ratatui's cell widths so a
-/// CJK glyph consumes its two cells but remains one char-indexed selection unit. A pointer inside a
-/// multi-cell glyph resolves to the caret before it; its right boundary resolves after it.
-fn char_index_at_col(s: &str, col: usize) -> usize {
-    let mut used = 0;
-    for (index, ch) in s.chars().enumerate() {
-        let mut buf = [0; 4];
-        let width = ch.encode_utf8(&mut buf).cell_width() as usize;
-        if col < used + width {
-            return index;
+/// Terminal coordinates are display cells, not character indices. Sum the cells ratatui draws each
+/// grapheme in, so a CJK glyph consumes its two cells but remains one char-indexed selection unit,
+/// and an emoji made of several chars is selected whole or not at all. The spans are drawn one by
+/// one, so an emoji whose parts are styled differently is drawn, and selected, in parts. A pointer
+/// inside a multi-cell glyph resolves to the caret before it; its right boundary resolves after it.
+fn char_at_col(line: &Line<'_>, first: usize, col: usize) -> usize {
+    let (mut used, mut index) = (0, 0);
+    for span in &line.spans {
+        let text = filter_control_keep_tabs(&span.content);
+        for (nth, part) in text.split('\t').enumerate() {
+            index += usize::from(nth > 0); // the tab before this part, which ratatui does not draw
+            for grapheme in Span::raw(part).styled_graphemes(Style::new()) {
+                if index >= first {
+                    used += grapheme.symbol.cell_width() as usize;
+                    if col < used {
+                        return index;
+                    }
+                }
+                index += grapheme.symbol.chars().count();
+            }
         }
-        used += width;
     }
-    s.chars().count()
+    index
 }
 
 impl Controller {
@@ -249,8 +259,8 @@ impl Controller {
     /// The char caret is an index into the *displayed* line (gutter included); the copy path strips
     /// the gutter afterward. Wrap-correct: unwrapped, the column indexes the line directly; under
     /// wrap, the clicked display row is located within the line via
-    /// [`crate::text_layout::wrap_row_starts`] — the same break-position port the wrapped scroll
-    /// math counts rows with — so the caret lands on the character actually under the cursor.
+    /// [`WrapIndex::row_starts`], whose rows break where the drawn ones do, so the caret lands on the
+    /// character actually under the cursor.
     pub(crate) fn char_at_content_col(&self, col: u16, row: u16) -> (usize, usize) {
         if self.active_lines().is_empty() {
             return (1, 0); // no content to index (line-select can't open on an empty pane anyway)
@@ -267,58 +277,49 @@ impl Controller {
         let within =
             (col.saturating_sub(x)) as usize + self.active_interaction.horizontal_scroll as usize;
         let overlay = self.content_overlay_glyph_cols();
-        let text = self.filtered_display_line(line);
-        if !self.active_wrap() {
+        let text = &self.active_lines()[line - 1];
+        let rows = self.active_rows();
+        let RowMap::Wrapped(index) = &rows else {
             // The whole line is display row 0, so the overlay glyph precedes it.
-            return (
-                line,
-                char_index_at_col(&text, within.saturating_sub(overlay)),
-            );
-        }
-        // Under wrap a source line spans several display rows; the caret is the clicked row's
-        // START char (from `wrap_row_starts_prefixed` — the SAME glyph-aware break simulation the
-        // wrapped scroll/row-count math runs on, one source of truth) plus the column, clamped into
-        // that row's span so a click past a row's end lands at its end, not on the next row. The
-        // overlay glyph occupies a column on the FIRST display row only (ratatui renders it glued
-        // to the text, continuation rows carry none), so it is subtracted from the column on row 0
-        // and NOT on continuation rows — its effect on where later rows break is already baked into
-        // the prefixed break positions.
-        let starts = crate::text_layout::wrap_row_starts_prefixed(
-            &text,
-            self.active_interaction.viewport_width.max(1) as usize,
-            overlay,
-        );
+            return (line, char_at_col(text, 0, within.saturating_sub(overlay)));
+        };
+        // Under wrap a source line spans several display rows; the caret is the clicked row's START
+        // char plus the column, clamped into that row's span so a click past a row's end lands at its
+        // end, not on the next row. The overlay column precedes the FIRST display row only, so it is
+        // subtracted from the column on row 0 and NOT on continuation rows — its effect on where
+        // later rows break is already part of the layout.
+        let starts = index.row_starts(line - 1, text);
         // Keep a stale geometry calculation from indexing past the layout rows during a resize.
         let row_within = display_row
-            .saturating_sub(self.content_row_of_line(line))
+            .saturating_sub(rows.row_of(line - 1))
             .min(starts.len() - 1);
         let base = starts[row_within];
-        let seg_end = starts
-            .get(row_within + 1)
-            .copied()
-            .unwrap_or_else(|| text.chars().count());
+        let seg_end = starts.get(row_within + 1).copied().unwrap_or(usize::MAX);
         let col_in_row = if row_within == 0 {
             within.saturating_sub(overlay)
         } else {
             within
         };
-        let segment: String = text
-            .chars()
-            .skip(base)
-            .take(seg_end.saturating_sub(base))
-            .collect();
-        (
-            line,
-            (base + char_index_at_col(&segment, col_in_row)).min(seg_end),
-        )
+        (line, char_at_col(text, base, col_in_row).min(seg_end))
     }
 
     /// Leading columns the active content overlay prepends before the text, so a mouse column maps
     /// back to a caret: L mode draws a 1-col ▶/│ gutter glyph, the ambient overlay none — which is
-    /// exactly `line_select_active()`. `pub(super)` so the shared wrapped-row math in the parent
-    /// module ([`wrapped_rows_before`]/[`line_at_content_row`]) counts the L-mode glyph too.
-    pub(super) fn content_overlay_glyph_cols(&self) -> usize {
+    /// exactly `line_select_active()`.
+    fn content_overlay_glyph_cols(&self) -> usize {
         if self.line_select_active() { 1 } else { 0 }
+    }
+
+    /// The lines L mode marks, for the wrapped layout to count its overlay column on every line.
+    pub(super) fn marked_lines(&self) -> Option<MarkedLines> {
+        self.modal.line_select().map(|state| {
+            let (start, end) = state.selection();
+            MarkedLines {
+                marker: state.marker(),
+                start,
+                end,
+            }
+        })
     }
 
     /// Auto-copy an ambient selection on the drag's release, leaving the highlight standing for
@@ -658,6 +659,11 @@ impl Controller {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ratatui::style::Stylize;
+
+    fn char_index_at_col(s: &str, col: usize) -> usize {
+        char_at_col(&Line::raw(s), 0, col)
+    }
 
     #[test]
     fn single_line_has_no_range_suffix() {
@@ -716,6 +722,51 @@ mod tests {
         // Leading digits equal to `n` but with no separator (code that just starts with them) →
         // unchanged, so we never eat real content.
         assert_eq!(strip_line_gutter("5000 loops", 5), "5000 loops");
+    }
+
+    /// An emoji can be several chars in one pair of cells. The caret goes before or after all of them,
+    /// so what is copied is what is marked, and the columns behind it are not counted twice.
+    #[test]
+    fn a_caret_never_lands_inside_an_emoji() {
+        let text = "a👍🏽b👩\u{200d}💻c";
+        let carets: Vec<usize> = (0..8).map(|col| char_index_at_col(text, col)).collect();
+        assert_eq!(carets, [0, 1, 1, 3, 4, 4, 7, 8]);
+        assert_eq!(char_index_at_col("\ta\tb", 0), 1, "a tab takes no cell");
+        assert_eq!(char_index_at_col("\ta\tb", 1), 3);
+
+        // An emoji and a flag whose parts are styled differently, among others.
+        let mut lines = crate::text_layout::clustered_lines();
+        lines.push(Line::from(vec!["🇦".red(), "🇩🇪x".blue()]));
+        lines.push(Line::from(vec!["👩\u{200d}".red(), "💻y".blue()]));
+        for mut line in lines {
+            for span in &mut line.spans {
+                span.content = filter_control_keep_tabs(&span.content).into();
+            }
+            let text = line.to_string();
+            for col in 0..20 {
+                let caret = char_at_col(&line, 0, col);
+                let at = text.char_indices().nth(caret).map_or(text.len(), |c| c.0);
+                let mut range = at..text.len();
+                crate::text_layout::widen_to_graphemes(
+                    &line.spans,
+                    std::slice::from_mut(&mut range),
+                );
+                assert_eq!(range, at..text.len(), "{text:?} at column {col}");
+
+                // And it is the one drawn there.
+                let area = ratatui::layout::Rect::new(0, 0, 40, 1);
+                let mut drawn = ratatui::buffer::Buffer::empty(area);
+                ratatui::widgets::Widget::render(&line, area, &mut drawn);
+                let before: String = (0..col as u16).map(|x| drawn[(x, 0)].symbol()).collect();
+                let left_of_caret: String = text[..at].chars().filter(|c| *c != '\t').collect();
+                assert!(
+                    before
+                        .replace(' ', "")
+                        .starts_with(&left_of_caret.replace(' ', "")),
+                    "{text:?} at column {col}: {before:?}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -11,7 +11,7 @@ use crate::annotation::LineRange;
 use crate::git::Status;
 use crate::preview::PreviewOrigin;
 use crate::preview_layout::{LayoutInput, PreviewLayout, layout};
-use crate::text_layout::{line_wrapped_rows_prefixed, sanitize_control};
+use crate::text_layout::{MarkedLines, RowMap, WrapIndex, sanitize_control};
 use crate::tree::{Node, NodeKind};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
@@ -58,6 +58,10 @@ pub struct PreviewProjection {
     pub hscroll: u16,
     pub rows: u16,
     pub wrap: bool,
+    /// The wrapped rows of `content`, when the caller has already laid them out. Used only when it
+    /// is for the width being drawn; otherwise (the first frame after a resize) they are laid out
+    /// again for that frame.
+    pub wrap_index: Option<std::sync::Arc<WrapIndex>>,
     pub pad_left: bool,
     pub search: Option<ContentSearch>,
     pub line_select: Option<LineSelectView>,
@@ -80,6 +84,7 @@ impl PreviewProjection {
             hscroll: 0,
             rows,
             wrap: false,
+            wrap_index: None,
             pad_left: false,
             search: None,
             line_select: None,
@@ -91,6 +96,22 @@ impl PreviewProjection {
     /// The widest raw content line, in display columns.
     fn max_line_width(&self) -> usize {
         self.max_width.unwrap_or_else(|| self.content.width())
+    }
+
+    /// The rows this preview is drawn on at `width` columns.
+    fn rows_at(&self, width: u16) -> RowMap {
+        if !self.wrap {
+            return RowMap::PerLine(self.content.lines.len());
+        }
+        let marked = self
+            .line_select
+            .as_ref()
+            .and_then(LineSelectView::marked_lines);
+        let index = match &self.wrap_index {
+            Some(index) if index.fits(width, marked) => std::sync::Arc::clone(index),
+            _ => std::sync::Arc::new(WrapIndex::new(&self.content.lines, width, marked)),
+        };
+        RowMap::Wrapped(index)
     }
 }
 
@@ -263,6 +284,17 @@ pub struct LineSelectView {
     /// modal). Used for a launch open-target range flash so the range is visible without looking
     /// like active line-select mode.
     pub passive: bool,
+}
+
+impl LineSelectView {
+    /// The lines that get a glyph in the overlay's own column, or `None` when it draws no column.
+    fn marked_lines(&self) -> Option<MarkedLines> {
+        (!self.passive).then_some(MarkedLines {
+            marker: self.marker,
+            start: self.start,
+            end: self.end,
+        })
+    }
 }
 
 /// A character-granular selection for the line-select overlay. `*_col` are char carets into the
@@ -884,40 +916,45 @@ fn apply_char_selection(lines: &[Line<'static>], cs: &CharSelView) -> Vec<Line<'
 }
 
 /// Rebuild `spans` so the chars at 0-based char indices `[lo, hi)` carry `style` (patched onto
-/// their existing style) and every other char keeps its own. Splits spans at the range boundaries,
-/// grouping consecutive same-selectedness chars so the output stays compact. Char-indexed (not
-/// byte- or column-indexed) to match the caret coordinates the controller produces.
+/// their existing style) and every other char keeps its own, splitting spans at the range
+/// boundaries. A range that begins or ends inside a grapheme is widened to all of it, so the line
+/// takes the columns it takes without the style. Char-indexed (not byte- or column-indexed) to match
+/// the caret coordinates the controller produces.
 fn patch_char_range(
     spans: &[Span<'static>],
     lo: usize,
     hi: usize,
     style: Style,
 ) -> Vec<Span<'static>> {
-    let mut out: Vec<Span<'static>> = Vec::new();
-    let mut idx = 0usize;
+    let line_chars = || spans.iter().flat_map(|span| span.content.chars());
+    let start: usize = line_chars().take(lo).map(char::len_utf8).sum();
+    let len: usize = line_chars()
+        .skip(lo)
+        .take(hi.saturating_sub(lo))
+        .map(char::len_utf8)
+        .sum();
+    let mut range = start..start + len;
+    crate::text_layout::widen_to_graphemes(spans, std::slice::from_mut(&mut range));
+    if range.start >= range.end {
+        return spans.to_vec(); // cut nowhere, as a cut inside an emoji would draw it in parts
+    }
+
+    let mut out: Vec<Span<'static>> = Vec::with_capacity(spans.len() + 2);
+    let mut offset = 0usize;
     for s in spans {
-        let mut buf = String::new();
-        let mut buf_selected: Option<bool> = None;
-        for ch in s.content.chars() {
-            let selected = idx >= lo && idx < hi;
-            match buf_selected {
-                Some(b) if b == selected => buf.push(ch),
-                Some(b) => {
-                    out.push(styled_run(&buf, s.style, b, style));
-                    buf.clear();
-                    buf.push(ch);
-                    buf_selected = Some(selected);
-                }
-                None => {
-                    buf.push(ch);
-                    buf_selected = Some(selected);
-                }
+        let text = s.content.as_ref();
+        let start = range.start.saturating_sub(offset).min(text.len());
+        let end = range.end.saturating_sub(offset).min(text.len());
+        for (part, selected) in [
+            (&text[..start], false),
+            (&text[start..end], true),
+            (&text[end..], false),
+        ] {
+            if !part.is_empty() {
+                out.push(styled_run(part, s.style, selected, style));
             }
-            idx += 1;
         }
-        if let Some(b) = buf_selected {
-            out.push(styled_run(&buf, s.style, b, style));
-        }
+        offset += text.len();
     }
     out
 }
@@ -957,7 +994,7 @@ fn draw_blank_annotation_cells(
         return;
     }
     // With no mapped ranges nothing can paint: `range_covers` is false for every line, so the walk
-    // below is pure waste, and it runs every draw, computing wrapped-row counts for the whole file.
+    // below is pure waste, and it runs every draw.
     // The common cases hit this: file-level-only annotations, and any transformed view (rendered
     // markdown / diff), which carries no source map. (Copilot, PR #101.)
     if state.annotation_indicators.displayed_line_ranges.is_empty() {
@@ -966,9 +1003,7 @@ fn draw_blank_annotation_cells(
 
     let scroll = preview.scroll as usize;
     let visible_end = scroll.saturating_add(text.height as usize);
-    // Active line-select adds a ▶/│ gutter column; passive range flash does not.
-    let prefix = usize::from(preview.line_select.as_ref().is_some_and(|ls| !ls.passive));
-    let mut display_row = 0usize;
+    let rows = preview.rows_at(text.width);
     let mut range_index = 0usize;
 
     for (index, line) in preview.content.lines.iter().enumerate() {
@@ -978,14 +1013,7 @@ fn draw_blank_annotation_cells(
             &mut range_index,
             source_line,
         );
-        let line_start = display_row;
-        let rows = if preview.wrap {
-            line_wrapped_rows_prefixed(line, text.width as usize, prefix)
-        } else {
-            1
-        };
-        display_row = display_row.saturating_add(rows);
-
+        let line_start = rows.row_of(index);
         if line_start >= visible_end {
             break;
         }
@@ -1428,7 +1456,7 @@ pub struct PaneGeometry {
     /// the overlay is closed). The body is drawn with `Paragraph::wrap`, so its scroll offset is in
     /// wrapped rows — fed back as the scroll's upper extent so the controller clamps against the
     /// wrapped total (not raw `lines.len()`, which would leave a long changelog's tail unreachable —
-    /// AC-8/AC-9). Mirrors how the content pane clamps against its wrapped `rendered_line_count_for`.
+    /// AC-8/AC-9). Mirrors how the content pane clamps against its wrapped rows.
     pub help_body_rows: u16,
     /// The help body's vertical scrollbar track rect (1-cell gutter right of the body), present only
     /// when the body overflows. `None` when the overlay is closed or the body fits.
@@ -2862,6 +2890,7 @@ fn draw_help_overlay(frame: &mut Frame, area: Rect, help: &HelpView) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::text_layout::{clustered_lines, line_wrapped_rows};
 
     /// Flatten a line's spans to plain text (drops styling) so a test can read the result of
     /// `patch_char_range` back as a string.
@@ -2947,6 +2976,9 @@ mod tests {
         // Empty range highlights nothing.
         assert_eq!(selected_text(&patch_char_range(&spans, 3, 3, hl), hl), "");
         assert_eq!(plain(&patch_char_range(&spans, 3, 3, hl)), "hello");
+        // Nor does it cut the line, which inside an emoji would draw that in parts.
+        let emoji = vec![Span::raw("👩\u{200d}💻")];
+        assert_eq!(patch_char_range(&emoji, 1, 1, hl), emoji);
     }
 
     #[test]
@@ -3188,5 +3220,110 @@ mod tests {
         assert_eq!(preview.max_line_width(), 5);
         preview.max_width = Some(80);
         assert_eq!(preview.max_line_width(), 80);
+    }
+
+    /// As `highlight::a_match_on_part_of_an_emoji_does_not_change_the_rows_of_its_line`, for a
+    /// character selection.
+    #[test]
+    fn a_selection_of_part_of_an_emoji_does_not_change_the_rows_of_its_line() {
+        for line in clustered_lines() {
+            let chars = plain(&line.spans).chars().count();
+            for caret in 0..=chars {
+                let style = crate::highlight::HIGHLIGHT;
+                let nothing = patch_char_range(&line.spans, caret, caret, style);
+                assert_eq!(selected_text(&nothing, style), "", "{line:?} at {caret}");
+            }
+            for lo in 0..chars {
+                for hi in lo + 1..=chars {
+                    let style = crate::highlight::HIGHLIGHT;
+                    let marked = Line::from(patch_char_range(&line.spans, lo, hi, style));
+                    let context = format!("{line:?} at {lo}..{hi}");
+                    for width in 1..14 {
+                        assert_eq!(
+                            line_wrapped_rows(&marked, width),
+                            line_wrapped_rows(&line, width),
+                            "{context}, {width} columns"
+                        );
+                    }
+                    assert_eq!(plain(&marked.spans), plain(&line.spans), "{context}");
+                    let wanted: String = plain(&line.spans).chars().take(hi).skip(lo).collect();
+                    assert!(
+                        selected_text(&marked.spans, style).contains(&wanted),
+                        "{context}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The rows counted for line-select are those of the lines its overlay draws, whichever lines it
+    /// marks: a row can break at the blank before an unmarked line, never at a marked line's glyph.
+    #[test]
+    fn line_select_rows_are_those_of_the_lines_its_overlay_draws() {
+        let lines: Vec<Line> = ["  abcdefghijkl", "x", "", "    let a = 1;", " y z"]
+            .into_iter()
+            .map(Line::raw)
+            .collect();
+        for width in 1..20 {
+            for start in 1..=lines.len() {
+                for end in start..=lines.len() {
+                    // A passive range is only marked by its colors and draws no column.
+                    for (marker, passive) in [(start, false), (end, false), (start, true)] {
+                        let select = LineSelectView {
+                            marker,
+                            start,
+                            end,
+                            char_sel: None,
+                            passive,
+                        };
+                        let index = WrapIndex::new(&lines, width, select.marked_lines());
+                        let rows = RowMap::Wrapped(std::sync::Arc::new(index));
+                        for (at, drawn) in apply_line_select(&lines, &select).iter().enumerate() {
+                            assert_eq!(
+                                rows.row_of(at + 1) - rows.row_of(at),
+                                line_wrapped_rows(drawn, width.into()),
+                                "line {at} at {width} columns, {start}..={end} from {marker}, \
+                                 passive {passive}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The caller's layout is used as it is when it is for the width and the marks being drawn, so a
+    /// frame does not lay the file out again, and never otherwise.
+    #[test]
+    fn only_a_layout_for_the_width_and_marks_being_drawn_is_reused() {
+        let mut preview = PreviewProjection::new("file", Text::raw("  abcdefghijkl\nx"));
+        preview.wrap = true;
+        let mut select = LineSelectView {
+            marker: 1,
+            start: 1,
+            end: 1,
+            char_sel: None,
+            passive: false,
+        };
+        preview.line_select = Some(select.clone());
+        let kept = std::sync::Arc::new(WrapIndex::new(
+            &preview.content.lines,
+            10,
+            select.marked_lines(),
+        ));
+        preview.wrap_index = Some(std::sync::Arc::clone(&kept));
+        let index_at = |preview: &PreviewProjection, width| {
+            preview.rows_at(width).into_wrap_index().expect("it wraps")
+        };
+        assert!(std::sync::Arc::ptr_eq(&index_at(&preview, 10), &kept));
+
+        let lines = preview.content.lines.clone();
+        let fresh =
+            |width, select: &LineSelectView| WrapIndex::new(&lines, width, select.marked_lines());
+        assert_eq!(*index_at(&preview, 11), fresh(11, &select));
+        (select.marker, select.start, select.end) = (2, 2, 2);
+        preview.line_select = Some(select.clone());
+        assert_ne!(*kept, fresh(10, &select), "the marks decide the rows here");
+        assert_eq!(*index_at(&preview, 10), fresh(10, &select));
     }
 }
