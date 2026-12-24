@@ -46,7 +46,8 @@ assume that this content is hostile.
   also uses `--attr-source` to read worktree attributes from the empty tree. Concurrent hostile
   changes to Git configuration between filter inspection and query execution are outside this
   protection. `core.fsmonitor` and `core.hooksPath` are neutralized, `GIT_OPTIONAL_LOCKS=0`
-  prevents index writes, `GIT_NO_LAZY_FETCH=1`, an empty `GIT_ALLOW_PROTOCOL`, and
+  prevents index writes by `git status` and `diff.autoRefreshIndex=false` those by a diff that
+  shows a patch, `GIT_NO_LAZY_FETCH=1`, an empty `GIT_ALLOW_PROTOCOL`, and
   `GIT_TERMINAL_PROMPT=0` block promisor lazy fetches, remote transports (`uploadpack`, `ssh`,
   `ext::`, and remote helpers), and interactive prompts (queries needing missing objects in a
   partial clone degrade to empty results instead of fetching or mutating `.git/objects`), and

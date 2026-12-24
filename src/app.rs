@@ -640,12 +640,42 @@ impl GitService for LiveGit {
             full_context,
         )
     }
+    fn diff_unless(
+        &self,
+        rel_path: &Path,
+        baseline: Baseline,
+        full_context: bool,
+        superseded: &dyn Fn() -> bool,
+    ) -> Option<String> {
+        git::diff_unless(
+            &self.repo_root,
+            rel_path,
+            baseline,
+            self.base_hint.as_deref(),
+            full_context,
+            superseded,
+        )
+    }
     fn diff_directory(&self, rel_dir: &Path, baseline: Baseline) -> String {
         git::diff_directory(
             &self.repo_root,
             rel_dir,
             baseline,
             self.base_hint.as_deref(),
+        )
+    }
+    fn diff_directory_unless(
+        &self,
+        rel_dir: &Path,
+        baseline: Baseline,
+        superseded: &dyn Fn() -> bool,
+    ) -> Option<String> {
+        git::diff_directory_unless(
+            &self.repo_root,
+            rel_dir,
+            baseline,
+            self.base_hint.as_deref(),
+            superseded,
         )
     }
 }
@@ -1731,6 +1761,14 @@ mod tests {
             (2, 2, 8),
             "status, base branch, merge-base, diff"
         );
+        // The trait would answer for a service that cannot give up, and hold up the next preview.
+        let ((file, folder), n) = counted(|| {
+            (
+                live.diff_unless(Path::new("a.txt"), Baseline::Base, false, &|| true),
+                live.diff_directory_unless(Path::new(""), Baseline::Base, &|| true),
+            )
+        });
+        assert_eq!((file, folder, n), (None, None, 0), "nobody wants them");
         let hinted = LiveGit {
             repo_root: repo.clone(),
             base_hint: Some("develop".to_string()),
