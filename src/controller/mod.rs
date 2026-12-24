@@ -611,7 +611,8 @@ struct ProjectSearchJob {
 /// scan runs) or the final result (`done == true`).
 struct ProjectSearchCompletion {
     seq: u64,
-    output: crate::repo_search::SearchOutput,
+    /// `None` when the scan crashed.
+    output: Option<crate::repo_search::SearchOutput>,
     done: bool,
 }
 
@@ -1372,7 +1373,7 @@ impl Controller {
                 let partial = |output: &crate::repo_search::SearchOutput| {
                     let _ = result_tx.send(ProjectSearchCompletion {
                         seq,
-                        output: output.clone(),
+                        output: Some(output.clone()),
                         done: false,
                     });
                 };
@@ -1383,9 +1384,9 @@ impl Controller {
                 let output = match std::panic::catch_unwind(AssertUnwindSafe(|| {
                     searcher(&job.request, &control)
                 })) {
-                    Ok(Some(output)) => output,
+                    Ok(Some(output)) => Some(output),
                     Ok(None) => continue, // cancelled: a newer job (or a close) superseded it
-                    Err(_) => crate::repo_search::SearchOutput::default(),
+                    Err(_) => None,
                 };
                 if result_tx
                     .send(ProjectSearchCompletion {
@@ -4193,11 +4194,13 @@ impl Controller {
                 // correct even if the `w` wrap override is on. A render that landed EMPTY (a zero-line
                 // body) opens nothing: the marker would otherwise fabricate a `path:1` reference to a
                 // line that does not exist — the same guard the synchronous `L` entry has (its
-                // `active_lines().is_empty()` inert branch). The pending entry is cleared either way.
+                // `active_lines().is_empty()` inert branch). Neither does one that finds a modal open:
+                // the user opened it after `L`, and replacing it would lose what they typed into it.
+                // The pending entry is cleared either way.
                 if let Some(pseq) = self.pending_line_select
                     && pseq == seq
                 {
-                    if !self.active_lines().is_empty() {
+                    if matches!(self.modal, Modal::None) && !self.active_lines().is_empty() {
                         let last = self.active_lines().len();
                         let top = self
                             .line_at_content_row(self.active_interaction.vertical_scroll as usize)
@@ -4244,7 +4247,10 @@ impl Controller {
             if completion.seq == self.project_search_seq
                 && let Some(state) = self.modal.project_search_mut()
             {
-                state.apply(completion.output, completion.done);
+                match completion.output {
+                    Some(output) => state.apply(output, completion.done),
+                    None => state.fail(),
+                }
                 confirm_project_search |= state.take_pending_confirm() == Some(true);
                 applied = true;
             }

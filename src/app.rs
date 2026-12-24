@@ -230,7 +230,7 @@ pub fn run(open_flag: Option<String>) -> io::Result<()> {
     // chain a disable in front of it — otherwise a panic would leave the host terminal stuck in
     // mouse-reporting mode.
     let prev_hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
+    restore_terminal_on_ui_panic(Box::new(move |info| {
         let _ = execute!(io::stdout(), DisableMouseCapture);
         let _ = execute!(io::stdout(), DisableFocusChange);
         prev_hook(info);
@@ -240,6 +240,22 @@ pub fn run(open_flag: Option<String>) -> io::Result<()> {
     let _ = execute!(io::stdout(), DisableFocusChange);
     ratatui::try_restore()?;
     outcome
+}
+
+type PanicHook = Box<dyn Fn(&std::panic::PanicHookInfo<'_>) + Send + Sync>;
+
+/// Install `restore` as the panic hook for the calling (UI) thread only.
+///
+/// The hook is process-wide and runs before unwinding, so it also fires for a worker panic that
+/// `catch_unwind` goes on to contain. Restoring then would drop raw mode and the alternate screen
+/// under a viewer that is still running.
+fn restore_terminal_on_ui_panic(restore: PanicHook) {
+    let ui = std::thread::current().id();
+    std::panic::set_hook(Box::new(move |info| {
+        if std::thread::current().id() == ui {
+            restore(info);
+        }
+    }));
 }
 
 /// Keep the process cwd on the tree root, re-syncing after a worktree switch re-roots the
@@ -1168,6 +1184,46 @@ fn default_renderers() -> Renderers {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const PANIC_FIXTURE_ENV: &str = "HERDR_FV_PANIC_HOOK_FIXTURE";
+
+    /// The panic hook is process-wide, so its effect is observed in a child process running only
+    /// the fixture below.
+    #[test]
+    fn a_contained_worker_panic_leaves_the_terminal_alone_and_a_ui_panic_restores_it() {
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "app::tests::panic_hook_fixture", "--nocapture"])
+            .env(PANIC_FIXTURE_ENV, "1")
+            .output()
+            .expect("the fixture process runs");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("restores: worker=0 ui=1"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn panic_hook_fixture() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        if std::env::var_os(PANIC_FIXTURE_ENV).is_none() {
+            return;
+        }
+        static RESTORES: AtomicUsize = AtomicUsize::new(0);
+        restore_terminal_on_ui_panic(Box::new(|_| {
+            RESTORES.fetch_add(1, Ordering::SeqCst);
+        }));
+        std::thread::spawn(|| std::panic::catch_unwind(|| panic!("worker")).is_err())
+            .join()
+            .expect("the worker contains its panic");
+        let worker = RESTORES.swap(0, Ordering::SeqCst);
+        let _ = std::panic::catch_unwind(|| panic!("ui"));
+        println!(
+            "restores: worker={worker} ui={}",
+            RESTORES.load(Ordering::SeqCst)
+        );
+    }
 
     #[test]
     fn missed_resize_notification_repaints_idle_layout_without_any_input() {
