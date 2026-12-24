@@ -1439,3 +1439,145 @@ fn head_state_reports_branch_and_head_commit() {
     git(repo, &["checkout", "-q", "--detach"]);
     assert_eq!(herdr_file_viewer::git::head_state(repo), (None, Some(oid)));
 }
+
+/// A repo where the untracked `app/[id]/page.tsx` sits beside a tracked, modified `app/i/page.tsx`.
+/// Read as a git pattern, the first name matches the second, and `app/[id]` the file `app/d`.
+fn bracket_repo() -> TempDir {
+    let repo = make_repo();
+    fs::create_dir_all(repo.path().join("app/i")).unwrap();
+    fs::create_dir_all(repo.path().join("app/[id]")).unwrap();
+    fs::write(repo.path().join("app/i/page.tsx"), "plain\n").unwrap();
+    fs::write(repo.path().join("app/d"), "plain\n").unwrap();
+    git(repo.path(), &["add", "."]);
+    git(repo.path(), &["commit", "-q", "-m", "plain route"]);
+    fs::write(repo.path().join("app/i/page.tsx"), "plain edited\n").unwrap();
+    fs::write(repo.path().join("app/d"), "plain edited\n").unwrap();
+    fs::write(repo.path().join("app/[id]/page.tsx"), "bracket\n").unwrap();
+    repo
+}
+
+#[test]
+fn a_file_name_with_pattern_characters_shows_its_own_diff() {
+    let repo = bracket_repo();
+    for baseline in [Baseline::Head, Baseline::Base] {
+        let bracket = diff(
+            repo.path(),
+            Path::new("app/[id]/page.tsx"),
+            baseline,
+            None,
+            false,
+        );
+        assert!(bracket.contains("+bracket"), "{baseline:?}: {bracket}");
+        assert!(!bracket.contains("plain"), "{baseline:?}: {bracket}");
+
+        let plain = diff(
+            repo.path(),
+            Path::new("app/i/page.tsx"),
+            baseline,
+            None,
+            false,
+        );
+        assert!(plain.contains("+plain edited"), "{baseline:?}: {plain}");
+        assert!(!plain.contains("bracket"), "{baseline:?}: {plain}");
+    }
+}
+
+#[test]
+fn a_directory_name_with_pattern_characters_scopes_its_own_diff() {
+    let repo = bracket_repo();
+    let bracket = diff_directory(repo.path(), Path::new("app/[id]"), Baseline::Head, None);
+    assert!(bracket.contains("+bracket"), "{bracket}");
+    assert!(!bracket.contains("plain"), "{bracket}");
+
+    let plain = diff_directory(repo.path(), Path::new("app/i"), Baseline::Head, None);
+    assert!(plain.contains("+plain edited"), "{plain}");
+    assert!(!plain.contains("bracket"), "{plain}");
+}
+
+#[test]
+#[cfg(unix)] // `*` is not legal in Windows file names
+fn a_folder_named_like_a_pattern_diffs_only_itself() {
+    let repo = make_repo();
+    for dir in ["*", "other"] {
+        fs::create_dir(repo.path().join(dir)).unwrap();
+        fs::write(repo.path().join(dir).join("tracked.txt"), "one\n").unwrap();
+    }
+    git(repo.path(), &["add", "-A", "."]);
+    git(repo.path(), &["commit", "-q", "-m", "odd folder"]);
+    for dir in ["*", "other"] {
+        fs::write(
+            repo.path().join(dir).join("tracked.txt"),
+            format!("edit in {dir}\n"),
+        )
+        .unwrap();
+        fs::write(
+            repo.path().join(dir).join("new.txt"),
+            format!("new in {dir}\n"),
+        )
+        .unwrap();
+    }
+
+    let star = diff_directory(repo.path(), Path::new("*"), Baseline::Head, None);
+    assert!(star.contains("+edit in *"), "{star}");
+    assert!(star.contains("+new in *"), "{star}");
+    assert!(!star.contains("in other"), "{star}");
+}
+
+#[test]
+#[cfg(unix)] // `:` and `*` are not legal in Windows file names
+fn magic_and_glob_characters_in_a_tracked_name_are_literal() {
+    let repo = make_repo();
+    for name in [":note.txt", "a*.txt", "ab.txt"] {
+        fs::write(repo.path().join(name), "one\n").unwrap();
+    }
+    git(repo.path(), &["add", "-A", "."]);
+    git(repo.path(), &["commit", "-q", "-m", "odd names"]);
+    for name in [":note.txt", "a*.txt", "ab.txt"] {
+        fs::write(repo.path().join(name), format!("two {name}\n")).unwrap();
+    }
+
+    let colon = diff(
+        repo.path(),
+        Path::new(":note.txt"),
+        Baseline::Head,
+        None,
+        false,
+    );
+    assert!(colon.contains("+two :note.txt"), "{colon}");
+    // Looked up without its colon it would count as untracked and show as a new file.
+    assert!(colon.contains("-one"), "{colon}");
+    let star = diff(
+        repo.path(),
+        Path::new("a*.txt"),
+        Baseline::Head,
+        None,
+        false,
+    );
+    assert!(star.contains("+two a*.txt"), "{star}");
+    assert!(!star.contains("ab.txt"), "{star}");
+}
+
+/// Git refuses to combine some of its pathspec modes, so one inherited from the launching shell must
+/// not reach a query. Re-runs the tests above in a child process that has each one set.
+#[test]
+fn inherited_pathspec_settings_do_not_change_or_break_a_query() {
+    let settings = [
+        ("GIT_GLOB_PATHSPECS", "1"),
+        ("GIT_NOGLOB_PATHSPECS", "1"),
+        ("GIT_ICASE_PATHSPECS", "1"),
+        ("GIT_LITERAL_PATHSPECS", "0"),
+    ];
+    for (var, value) in settings {
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        for (inherited, _) in settings {
+            child.env_remove(inherited); // one from this shell would break the fixture's own git
+        }
+        let out = child
+            .args(["with_pattern_characters", "--test-threads=2"])
+            .env(var, value)
+            .output()
+            .expect("re-run the pathspec tests");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("2 passed"), "{var}={value}: {stdout}");
+    }
+}

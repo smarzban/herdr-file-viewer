@@ -4653,6 +4653,51 @@ fn focus_gained_re_queries_git_but_preserves_content_scroll() {
     );
 }
 
+/// Unlike a focus-gain, `r` and coming back from the editor show the file afresh, whatever git says.
+#[test]
+fn refresh_and_editor_return_show_the_file_from_the_top() {
+    for (what, intent, outcome) in [
+        ("r", Intent::Refresh, None),
+        (
+            "editor",
+            Intent::OpenInEditor,
+            Some(EditorOutcome::TookOver),
+        ),
+        (
+            "failed editor",
+            Intent::OpenInEditor,
+            Some(EditorOutcome::NonZeroExit("exit status: 1".into())),
+        ),
+    ] {
+        let dir = TempDir::new();
+        std::fs::write(dir.path().join("a.txt"), "x\n").unwrap();
+        let mut ctrl = Controller::new(
+            common::resolved(dir.path().to_path_buf(), true),
+            Baseline::Head,
+            Components {
+                providers: Box::new(|_resolved| RootProviders {
+                    git: Arc::new(StubGit::default()),
+                    content: Box::new(LinesContent { n: 50 }),
+                }),
+                editor: Box::new(StubEditor {
+                    outcome,
+                    ..Default::default()
+                }),
+                clipboard: Box::new(common::RecordingClipboard::default()),
+                renderers: None,
+            },
+        );
+        await_marker(&mut ctrl, "L0");
+        ctrl.set_content_viewport(40, 10);
+        ctrl.handle(Intent::ToggleFocus);
+        ctrl.handle(Intent::NavDown);
+        assert_eq!(ctrl.view_state().active.scroll, 1);
+
+        ctrl.handle(intent);
+        assert_eq!(ctrl.view_state().active.scroll, 0, "{what}");
+    }
+}
+
 #[test]
 fn focus_gained_keeps_the_selected_file_when_one_appears_above_it() {
     let dir = TempDir::new();

@@ -668,8 +668,15 @@ fn neutralize_terminal_control(raw: &str, mode: ControlMode) -> String {
                     while j < bytes.len() && !(0x40..=0x7e).contains(&bytes[j]) {
                         j += 1;
                     }
-                    if matches!(mode, ControlMode::Styled) && j < bytes.len() && bytes[j] == b'm' {
-                        out.extend_from_slice(&bytes[start..=j]); // keep SGR styling for `to_text`
+                    // Keep SGR styling for `to_text`. SGR parameters are digits and separators only:
+                    // anything else before the `m` is another sequence, or a control hiding in one.
+                    let is_sgr = j < bytes.len()
+                        && bytes[j] == b'm'
+                        && bytes[start + 2..j]
+                            .iter()
+                            .all(|b| b.is_ascii_digit() || matches!(b, b';' | b':'));
+                    if matches!(mode, ControlMode::Styled) && is_sgr {
+                        out.extend_from_slice(&bytes[start..=j]);
                     }
                     // else: drop the whole control sequence (cursor move, erase, …)
                     i = if j < bytes.len() { j + 1 } else { j };
@@ -1321,5 +1328,54 @@ mod tests {
             Some(Color::Blue),
             "SGR 34 must map to the named Blue, not RGB"
         );
+    }
+
+    /// AC-27: `to_text` promises that only SGR styling survives, so a control byte must not ride
+    /// through inside something that merely ends in `m`. ratatui drops control graphemes when it
+    /// draws, so this never reached a terminal; the content path must not depend on that.
+    #[test]
+    fn no_control_character_survives_inside_a_malformed_style_sequence() {
+        for hostile in [
+            "a\x1b[\n\x07\x08\x7f\u{9b}>4;2mb",
+            "a\x1b[>4;2mb",
+            "a\x1b[?25mb",
+            "a\x1b[3\x071mb",
+            "a\x1b[\u{9b}31mb",
+        ] {
+            let shown: String = to_text(hostile)
+                .lines
+                .iter()
+                .flat_map(|line| line.spans.iter().map(|span| span.content.as_ref()))
+                .collect();
+            assert_eq!(shown, "ab", "{hostile:?}");
+        }
+        let red = to_text("\x1b[1;31mred\x1b[0m").lines[0].spans[0].clone();
+        assert_eq!(red.content, "red");
+        assert_eq!(red.style.fg, Some(ratatui::style::Color::Red));
+        assert!(
+            red.style
+                .add_modifier
+                .contains(ratatui::style::Modifier::BOLD)
+        );
+    }
+
+    /// The filter's own output, since the parser behind it would hide a sequence let through or a
+    /// separator refused: digits, `;` and `:` make a style sequence, nothing else does.
+    #[test]
+    fn the_filter_keeps_a_style_sequence_whole_or_drops_it() {
+        let filter = |raw: &str| neutralize_terminal_control(raw, ControlMode::Styled);
+        for kept in ["\x1b[m", "\x1b[0m", "\x1b[1;38;5;9m", "\x1b[38:2::1:2:3m"] {
+            assert_eq!(filter(&format!("a{kept}b")), format!("a{kept}b"));
+        }
+        for dropped in [
+            "\x1b[>4;2m",
+            "\x1b[?25m",
+            "\x1b[3\x071m",
+            "\x1b[1 m",
+            "\x1b[1",
+        ] {
+            let out = filter(&format!("a{dropped}"));
+            assert_eq!(out, "a", "{dropped:?}");
+        }
     }
 }
