@@ -340,8 +340,8 @@ The tree includes git status:
   folders). `r` forces a full refresh on demand, which also returns the preview to the top. Git runs
   in the background for these refreshes, so in a large repository the markers, the `c` and `d` filters
   and the branch name follow a moment later while you keep working. A pin made in that moment waits
-  for the branch name. If git hangs, `r` stops it and asks again; without that it is given up after 30
-  seconds.
+  for the branch name. If git hangs, `r` asks again without waiting for it; without that it is given
+  up after 30 seconds.
 - **Submodules**: in a superproject, git status and diffs report changes to submodule commits and
   skip modified or untracked files inside submodule worktrees (this command-line policy also takes
   precedence over per-submodule `submodule.<name>.ignore` settings). Open a submodule directly as

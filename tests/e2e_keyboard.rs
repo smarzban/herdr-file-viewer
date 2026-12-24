@@ -92,7 +92,8 @@ fn a_git_that_hangs_after_launch_leaves_the_viewer_usable() {
     git(dir.path(), &["add", "."]);
     git(dir.path(), &["commit", "-q", "-m", "three files"]);
 
-    let held = HeldGit::new("");
+    // Not the lookup before it, which has a limit of its own and would end without being stopped.
+    let held = HeldGit::new(" status ");
     let mut s = held.viewer(dir.path());
     s.expect("AMARK").expect("the first file");
 

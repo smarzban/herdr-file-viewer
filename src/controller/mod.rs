@@ -1663,8 +1663,12 @@ impl Controller {
                 if cleared_annotations == 1 { "" } else { "s" }
             )
         });
-        if unpinned && self.action_notice.is_none() {
-            self.action_notice = Some("Not pinned: git did not name the branch".into());
+        if unpinned {
+            let dropped = "Not pinned: git did not name the branch";
+            self.action_notice = Some(match self.action_notice.take() {
+                Some(cleared) => format!("{cleared}. {dropped}"),
+                None => dropped.into(),
+            });
         }
         self.changed = BTreeMap::new();
         self.git_status = BTreeMap::new();

@@ -161,20 +161,33 @@ impl Controller {
         self.name_document();
     }
 
-    /// The branch the document stamped `stamp` belongs to, unless git has not named it or the file is
-    /// not what it was: the text may be another branch's then.
-    pub(super) fn branch_of(&self, stamp: &PreviewStamp) -> Option<BranchState> {
-        (self.branch_known && !self.is_stale(stamp)).then(|| self.captured_branch())
+    /// The branch to file a document under that was `named` when it was dispatched against `stamp`.
+    ///
+    /// The name stays while git says the same. A file that is still what it was then is the same on
+    /// the branch git names now. Any other text may be from either of them.
+    pub(super) fn branch_now(
+        &self,
+        named: &BranchState,
+        stamp: Option<&PreviewStamp>,
+    ) -> BranchState {
+        let now = self.captured_branch();
+        if !self.branch_known || *named == now {
+            named.clone()
+        } else if stamp.is_some_and(|stamp| !self.is_stale(stamp)) {
+            now
+        } else {
+            BranchState::Unknown
+        }
     }
 
-    /// Put the branch git has named on the document on screen. A file that is the same on two
-    /// branches is not rendered again when one takes the other's place: only a pin shows the name, so
-    /// everything else about the preview stays, a selection being made included.
+    /// Bring the name of the document on screen up to date. Only a pin shows it, so nothing is
+    /// rendered and everything else about the preview stays, a selection being made included.
     pub(super) fn name_document(&mut self) {
-        let branch = (self.displayed_stamp.as_ref()).and_then(|stamp| self.branch_of(stamp));
-        if let ActiveDisplay::Document(document) = &mut self.active_display
-            && let Some(branch) = branch
-        {
+        let ActiveDisplay::Document(document) = &self.active_display else {
+            return;
+        };
+        let branch = self.branch_now(document.origin().branch(), self.displayed_stamp.as_ref());
+        if let ActiveDisplay::Document(document) = &mut self.active_display {
             document.set_branch(branch);
         }
     }

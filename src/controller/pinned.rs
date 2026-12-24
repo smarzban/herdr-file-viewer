@@ -70,7 +70,7 @@ impl Controller {
         });
         if self.branch_known {
             if document.origin().branch() == &BranchState::Unknown {
-                // It was read while git was being asked, and the file has changed since then.
+                // The file changed while the branch did, so this may be the text of either.
                 self.refresh_stale_preview();
                 self.action_notice = Some("Not pinned: the preview has changed since".into());
             } else {
@@ -98,13 +98,14 @@ impl Controller {
         let Some(mut pin) = self.pending_pin.take() else {
             return;
         };
-        if let Some(branch) = pin.stamp.and_then(|stamp| self.branch_of(&stamp)) {
-            pin.document.set_branch(branch);
-            self.toggle_pin(pin.document, pin.interaction);
-        } else if self.branch_known {
+        let branch = self.branch_now(pin.document.origin().branch(), pin.stamp.as_ref());
+        if !self.branch_known {
+            self.action_notice = Some("Not pinned: git did not name the branch".into());
+        } else if branch == BranchState::Unknown {
             self.action_notice = Some("Not pinned: the preview has changed since".into());
         } else {
-            self.action_notice = Some("Not pinned: git did not name the branch".into());
+            pin.document.set_branch(branch);
+            self.toggle_pin(pin.document, pin.interaction);
         }
     }
 
