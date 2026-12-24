@@ -5,7 +5,8 @@ mod common;
 
 use common::{TempDir, git};
 use herdr_file_viewer::git::{
-    Baseline, Status, changed_set, default_baseline, diff, diff_directory, status,
+    Baseline, Status, changed_set, commands_built, default_baseline, diff, diff_directory,
+    diff_directory_unless, diff_unless, status,
 };
 use herdr_file_viewer::root::Resolved;
 use std::fs;
@@ -270,7 +271,7 @@ fn directory_diff_scopes_tracked_changes_to_the_pathspec() {
 #[test]
 fn directory_diff_bounds_untracked_accumulation() {
     // Many large untracked files must not build an unbounded string: the accumulation is capped
-    // near the same MAX_DIFF_BYTES (4 MiB) bound `capture_stdout` applies to a single git call.
+    // near the same MAX_DIFF_BYTES (4 MiB) bound `capture_diff` applies to a single git call.
     let repo = make_repo();
     let dir = repo.path().join("big");
     fs::create_dir_all(&dir).unwrap();
@@ -291,6 +292,204 @@ fn directory_diff_bounds_untracked_accumulation() {
         "the cap must still admit a substantial (~4 MiB) prefix, got {} bytes",
         d.len()
     );
+}
+
+#[test]
+fn a_directory_diff_nobody_wants_any_more_starts_no_further_git() {
+    // Every new file costs its own git processes, so a folder of them holds the render worker for
+    // seconds unless it stops when the selection moves on.
+    let repo = make_repo();
+    let dir = repo.path().join("new");
+    fs::create_dir_all(&dir).unwrap();
+    for i in 0..30 {
+        fs::write(dir.join(format!("f{i:02}.txt")), "x\n").unwrap();
+    }
+    let run = |superseded: &dyn Fn() -> bool| {
+        let before = commands_built();
+        let diff = diff_directory_unless(
+            repo.path(),
+            Path::new("new"),
+            Baseline::Head,
+            None,
+            superseded,
+        );
+        (diff, commands_built() - before)
+    };
+
+    let (whole, all_commands) = run(&|| false);
+    assert_eq!(whole.unwrap().matches("+x").count(), 30);
+
+    // Give up part-way through the files, counted in git commands so nothing depends on timing.
+    let stop_at = commands_built() + all_commands / 2;
+    let (abandoned, commands) = run(&|| commands_built() >= stop_at);
+    assert_eq!(abandoned, None, "a partial diff is never returned as whole");
+    // One more is built when the answer goes stale during a filter inventory: the query itself, which
+    // is then not started.
+    assert!(
+        commands <= all_commands / 2 + 1,
+        "it must stop where it is: {commands} of {all_commands} commands"
+    );
+    assert_eq!(
+        run(&|| true),
+        (None, 0),
+        "nothing starts for an old question"
+    );
+}
+
+/// However far it has got, a diff that is given up on starts no further git and returns nothing: a
+/// lookup cut short looks like one that found nothing, and would lead to a diff against the wrong
+/// commit.
+#[test]
+fn a_diff_can_be_given_up_on_at_every_step() {
+    let repo = make_repo();
+    git(repo.path(), &["checkout", "-q", "-b", "feature"]);
+    fs::write(repo.path().join("seed.txt"), "2\n").unwrap();
+    fs::write(repo.path().join("new.txt"), "new\n").unwrap();
+    type Query = fn(&Path, &dyn Fn() -> bool) -> Option<String>;
+    let queries: [(&str, Query); 3] = [
+        ("tracked file", |repo, superseded| {
+            let path = Path::new("seed.txt");
+            diff_unless(repo, path, Baseline::Base, None, false, superseded)
+        }),
+        ("new file", |repo, superseded| {
+            let path = Path::new("new.txt");
+            diff_unless(repo, path, Baseline::Base, None, false, superseded)
+        }),
+        ("folder", |repo, superseded| {
+            diff_directory_unless(repo, Path::new(""), Baseline::Base, None, superseded)
+        }),
+    ];
+    for (name, query) in queries {
+        let start = commands_built();
+        let whole = query(repo.path(), &|| false).expect("nobody gave up");
+        assert!(whole.contains("\n+"), "{name}: {whole}");
+        let all_commands = commands_built() - start;
+        for step in 0..=all_commands {
+            let start = commands_built();
+            let answer = query(repo.path(), &|| commands_built() >= start + step);
+            let commands = commands_built() - start;
+            assert_eq!(answer, None, "{name}: given up on after {step} commands");
+            assert!(commands <= step + 1, "{name}: {commands} after {step}");
+        }
+    }
+}
+
+/// Make a file's time an hour old without changing what is in it.
+fn set_old_time(repo: &Path, file: &str) {
+    let an_hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    let handle = fs::File::options()
+        .append(true)
+        .open(repo.join(file))
+        .unwrap();
+    handle.set_modified(an_hour_ago).unwrap();
+}
+
+/// A git that is already running is stopped as well, whichever step of a folder's diff it is. Each
+/// repository here makes git hang at one of them, on a named pipe nobody writes to.
+#[cfg(unix)]
+#[test]
+fn a_git_that_hangs_is_stopped_once_its_answer_is_no_longer_wanted() {
+    for (step, pipe, commands_before) in [
+        // Read to compare a changed file.
+        ("the changes", ".git/info/attributes", 2),
+        // Read to list what is in a folder.
+        ("the list of new files", "folder/.gitignore", 4),
+        // Read to compare a new file, once the index says that no tracked one has changed.
+        ("a new file", ".git/info/attributes", 6),
+    ] {
+        let repo = make_repo();
+        fs::create_dir_all(repo.path().join("folder")).unwrap();
+        fs::write(repo.path().join("folder/new.txt"), "new\n").unwrap();
+        if step == "the changes" {
+            fs::write(repo.path().join("seed.txt"), "2\n").unwrap();
+        } else {
+            // Right after a commit, git reads a file as young as the index to be sure of it.
+            set_old_time(repo.path(), "seed.txt");
+            git(repo.path(), &["add", "seed.txt"]);
+        }
+        let pipe = repo.path().join(pipe);
+        let _ = fs::remove_file(&pipe);
+        fs::create_dir_all(pipe.parent().unwrap()).unwrap();
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
+
+        // On its own thread, so that a git that is not stopped fails the test and does not hang it.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let root = repo.path().to_path_buf();
+        std::thread::spawn(move || {
+            // Each query is a filter inventory and the query itself. Only the one that hangs is given
+            // up on, after it has had time to start: one that is merely slow is waited for.
+            let hanging = commands_built() + commands_before + 2;
+            let asked = std::cell::Cell::new(0);
+            let answer = diff_directory_unless(&root, Path::new(""), Baseline::Head, None, &|| {
+                asked.set(asked.get() + usize::from(commands_built() >= hanging));
+                asked.get() >= 30
+            });
+            let _ = tx.send((answer, commands_built() == hanging));
+        });
+        let (answer, stopped_there) = rx
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .unwrap_or_else(|_| panic!("{step}: git was not stopped"));
+        assert_eq!(answer, None, "{step}: git did not hang");
+        assert!(stopped_there, "{step}: another git was started");
+    }
+}
+
+/// After a diff, git writes the file times it had to look up to the index. A diff that is killed at
+/// that moment would leave `index.lock` behind, and the user's next `git add` would fail.
+#[test]
+fn a_diff_does_not_touch_the_index() {
+    let repo = make_repo();
+    fs::write(repo.path().join("other.txt"), "1\n").unwrap();
+    git(repo.path(), &["add", "."]);
+    git(repo.path(), &["commit", "-q", "-m", "second"]);
+    fs::write(repo.path().join("other.txt"), "2\n").unwrap();
+    // Same content, other time: what a formatter or a build leaves behind.
+    set_old_time(repo.path(), "seed.txt");
+    let index = || fs::read(repo.path().join(".git/index")).unwrap();
+    let before = index();
+
+    for baseline in [Baseline::Head, Baseline::Base] {
+        let whole = diff_directory(repo.path(), Path::new(""), baseline, None);
+        assert!(whole.contains("+2\n"), "{whole}");
+        assert!(!whole.contains("seed.txt"), "{whole}");
+        for path in ["seed.txt", "other.txt"] {
+            diff(repo.path(), Path::new(path), baseline, None, false);
+        }
+    }
+    assert_eq!(index(), before, "a diff only reads");
+
+    // The list of changed files still leaves out a file of which only the time has changed.
+    let changed = changed_set(repo.path(), Baseline::Base, None);
+    assert_eq!(changed.keys().collect::<Vec<_>>(), [Path::new("other.txt")]);
+}
+
+/// A folder's new files are found by its name, not by what git would make of the name as a pattern.
+#[cfg(unix)]
+#[test]
+fn directory_diff_shows_the_new_files_of_a_folder_named_like_a_pattern() {
+    let repo = make_repo();
+    for name in [":new", ":(top)y", "[id]", "*"] {
+        fs::create_dir_all(repo.path().join(name)).unwrap();
+        fs::write(repo.path().join(name).join("f.txt"), format!("in {name}\n")).unwrap();
+        let shown = diff_directory(repo.path(), Path::new(name), Baseline::Head, None);
+        assert!(shown.contains(&format!("+in {name}\n")), "{name}: {shown}");
+        assert_eq!(shown.matches("+in ").count(), 1, "{name}: {shown}");
+    }
+}
+
+#[test]
+fn directory_diff_leaves_out_new_files_elsewhere() {
+    let repo = make_repo();
+    for dir in ["sub", "sub2", "other"] {
+        fs::create_dir_all(repo.path().join(dir)).unwrap();
+        fs::write(repo.path().join(dir).join("new.txt"), format!("in {dir}\n")).unwrap();
+    }
+    let scoped = diff_directory(repo.path(), Path::new("sub"), Baseline::Head, None);
+    assert!(scoped.contains("+in sub\n"), "{scoped}");
+    assert_eq!(scoped.matches("+in ").count(), 1, "{scoped}");
+    let whole = diff_directory(repo.path(), Path::new(""), Baseline::Head, None);
+    assert_eq!(whole.matches("+in ").count(), 3, "{whole}");
 }
 
 #[test]
@@ -1239,4 +1438,146 @@ fn head_state_reports_branch_and_head_commit() {
     );
     git(repo, &["checkout", "-q", "--detach"]);
     assert_eq!(herdr_file_viewer::git::head_state(repo), (None, Some(oid)));
+}
+
+/// A repo where the untracked `app/[id]/page.tsx` sits beside a tracked, modified `app/i/page.tsx`.
+/// Read as a git pattern, the first name matches the second, and `app/[id]` the file `app/d`.
+fn bracket_repo() -> TempDir {
+    let repo = make_repo();
+    fs::create_dir_all(repo.path().join("app/i")).unwrap();
+    fs::create_dir_all(repo.path().join("app/[id]")).unwrap();
+    fs::write(repo.path().join("app/i/page.tsx"), "plain\n").unwrap();
+    fs::write(repo.path().join("app/d"), "plain\n").unwrap();
+    git(repo.path(), &["add", "."]);
+    git(repo.path(), &["commit", "-q", "-m", "plain route"]);
+    fs::write(repo.path().join("app/i/page.tsx"), "plain edited\n").unwrap();
+    fs::write(repo.path().join("app/d"), "plain edited\n").unwrap();
+    fs::write(repo.path().join("app/[id]/page.tsx"), "bracket\n").unwrap();
+    repo
+}
+
+#[test]
+fn a_file_name_with_pattern_characters_shows_its_own_diff() {
+    let repo = bracket_repo();
+    for baseline in [Baseline::Head, Baseline::Base] {
+        let bracket = diff(
+            repo.path(),
+            Path::new("app/[id]/page.tsx"),
+            baseline,
+            None,
+            false,
+        );
+        assert!(bracket.contains("+bracket"), "{baseline:?}: {bracket}");
+        assert!(!bracket.contains("plain"), "{baseline:?}: {bracket}");
+
+        let plain = diff(
+            repo.path(),
+            Path::new("app/i/page.tsx"),
+            baseline,
+            None,
+            false,
+        );
+        assert!(plain.contains("+plain edited"), "{baseline:?}: {plain}");
+        assert!(!plain.contains("bracket"), "{baseline:?}: {plain}");
+    }
+}
+
+#[test]
+fn a_directory_name_with_pattern_characters_scopes_its_own_diff() {
+    let repo = bracket_repo();
+    let bracket = diff_directory(repo.path(), Path::new("app/[id]"), Baseline::Head, None);
+    assert!(bracket.contains("+bracket"), "{bracket}");
+    assert!(!bracket.contains("plain"), "{bracket}");
+
+    let plain = diff_directory(repo.path(), Path::new("app/i"), Baseline::Head, None);
+    assert!(plain.contains("+plain edited"), "{plain}");
+    assert!(!plain.contains("bracket"), "{plain}");
+}
+
+#[test]
+#[cfg(unix)] // `*` is not legal in Windows file names
+fn a_folder_named_like_a_pattern_diffs_only_itself() {
+    let repo = make_repo();
+    for dir in ["*", "other"] {
+        fs::create_dir(repo.path().join(dir)).unwrap();
+        fs::write(repo.path().join(dir).join("tracked.txt"), "one\n").unwrap();
+    }
+    git(repo.path(), &["add", "-A", "."]);
+    git(repo.path(), &["commit", "-q", "-m", "odd folder"]);
+    for dir in ["*", "other"] {
+        fs::write(
+            repo.path().join(dir).join("tracked.txt"),
+            format!("edit in {dir}\n"),
+        )
+        .unwrap();
+        fs::write(
+            repo.path().join(dir).join("new.txt"),
+            format!("new in {dir}\n"),
+        )
+        .unwrap();
+    }
+
+    let star = diff_directory(repo.path(), Path::new("*"), Baseline::Head, None);
+    assert!(star.contains("+edit in *"), "{star}");
+    assert!(star.contains("+new in *"), "{star}");
+    assert!(!star.contains("in other"), "{star}");
+}
+
+#[test]
+#[cfg(unix)] // `:` and `*` are not legal in Windows file names
+fn magic_and_glob_characters_in_a_tracked_name_are_literal() {
+    let repo = make_repo();
+    for name in [":note.txt", "a*.txt", "ab.txt"] {
+        fs::write(repo.path().join(name), "one\n").unwrap();
+    }
+    git(repo.path(), &["add", "-A", "."]);
+    git(repo.path(), &["commit", "-q", "-m", "odd names"]);
+    for name in [":note.txt", "a*.txt", "ab.txt"] {
+        fs::write(repo.path().join(name), format!("two {name}\n")).unwrap();
+    }
+
+    let colon = diff(
+        repo.path(),
+        Path::new(":note.txt"),
+        Baseline::Head,
+        None,
+        false,
+    );
+    assert!(colon.contains("+two :note.txt"), "{colon}");
+    // Looked up without its colon it would count as untracked and show as a new file.
+    assert!(colon.contains("-one"), "{colon}");
+    let star = diff(
+        repo.path(),
+        Path::new("a*.txt"),
+        Baseline::Head,
+        None,
+        false,
+    );
+    assert!(star.contains("+two a*.txt"), "{star}");
+    assert!(!star.contains("ab.txt"), "{star}");
+}
+
+/// Git refuses to combine some of its pathspec modes, so one inherited from the launching shell must
+/// not reach a query. Re-runs the tests above in a child process that has each one set.
+#[test]
+fn inherited_pathspec_settings_do_not_change_or_break_a_query() {
+    let settings = [
+        ("GIT_GLOB_PATHSPECS", "1"),
+        ("GIT_NOGLOB_PATHSPECS", "1"),
+        ("GIT_ICASE_PATHSPECS", "1"),
+        ("GIT_LITERAL_PATHSPECS", "0"),
+    ];
+    for (var, value) in settings {
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        for (inherited, _) in settings {
+            child.env_remove(inherited); // one from this shell would break the fixture's own git
+        }
+        let out = child
+            .args(["with_pattern_characters", "--test-threads=2"])
+            .env(var, value)
+            .output()
+            .expect("re-run the pathspec tests");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("2 passed"), "{var}={value}: {stdout}");
+    }
 }

@@ -238,6 +238,10 @@ impl Controller {
                             || self.reflow_seq == Some(self.latest_seq))
                         {
                             return Effects::redraw();
+                        } else if self.status_refresh_pending() {
+                            // The status on its way may call for a diff. The user asked for a line
+                            // of the source, so the file stays in that view, as it does above.
+                            self.overrides.insert(path, ViewMode::SyntaxContent);
                         }
                         self.pending_goto = Some((self.latest_seq, n));
                     }

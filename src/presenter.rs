@@ -446,14 +446,14 @@ fn status_marker(node: &Node) -> char {
 
 /// The display name of a node — its explicit label when it carries one (a compacted directory
 /// chain, `src/main/java`), else its final path component, or the whole path for a root.
-fn node_name(node: &Node) -> String {
+fn node_name(node: &Node) -> std::borrow::Cow<'_, str> {
     if let Some(label) = &node.label {
-        return label.clone();
+        return label.into();
     }
     node.path
         .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| node.path.to_string_lossy().into_owned())
+        .unwrap_or(node.path.as_os_str())
+        .to_string_lossy()
 }
 
 /// Truncate a border title to fit a bordered block of outer width `area_width`, replacing the
@@ -518,15 +518,22 @@ fn row_color(node: &Node) -> Option<Color> {
 }
 
 /// The widest visible tree row, in display columns — drives the tree's horizontal scrollbar and
-/// the controller's horizontal-scroll clamp. Computed from the same [`tree_row`] the tree draws
-/// (selection-independent: the REVERSED highlight doesn't change a row's width), so the drawn
-/// rows and the hit-test/clamp can never disagree.
+/// the controller's horizontal-scroll clamp.
 fn tree_rows_max_width(nodes: &[Node]) -> usize {
-    nodes
-        .iter()
-        .map(|n| tree_row(n, false, false).width())
-        .max()
-        .unwrap_or(0)
+    nodes.iter().map(tree_row_width).max().unwrap_or(0)
+}
+
+/// The columns [`tree_row`] takes for `node`, without building the row: every row is measured each
+/// frame but only those on screen are drawn. Selection and annotation change no widths.
+fn tree_row_width(node: &Node) -> usize {
+    let name = node_name(node);
+    let name_width = if name.is_ascii() {
+        name.bytes().filter(|b| !b.is_ascii_control()).count()
+    } else {
+        Line::raw(sanitize_control(&name)).width()
+    };
+    // Git marker, annotation marker, indent, glyph, name.
+    2 + 2 * node.depth + 2 + name_width
 }
 
 /// Persistent annotation styling is background-only so delegated syntax/git foregrounds survive.
@@ -1059,21 +1066,6 @@ fn draw_tree(frame: &mut Frame, area: Rect, state: &ViewState) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let rows: Vec<Line> = state
-        .nodes
-        .iter()
-        .enumerate()
-        .map(|(i, node)| {
-            tree_row(
-                node,
-                i == state.selected,
-                state
-                    .annotation_indicators
-                    .annotated_files
-                    .contains(&node.path),
-            )
-        })
-        .collect();
     // Reserve an in-pane gutter for whichever scrollbars are needed, then render the rows into the
     // (possibly shrunk) text rect. The vertical offset scrolls minimally from last frame's offset
     // (#45) so selecting a row already in view doesn't jump the viewport; the horizontal offset
@@ -1089,11 +1081,27 @@ fn draw_tree(frame: &mut Frame, area: Rect, state: &ViewState) {
         state.tree_scroll as usize,
     );
     let hoff = (state.tree_hscroll as usize).min(max_width.saturating_sub(text.width as usize));
+    // Only the rows on screen are built. The offset saturates as `geometry` reports it, so a click
+    // still maps to the row drawn there.
+    let rows: Vec<Line> = state
+        .nodes
+        .iter()
+        .enumerate()
+        .skip(offset.min(u16::MAX as usize))
+        .take(text.height as usize)
+        .map(|(i, node)| {
+            tree_row(
+                node,
+                i == state.selected,
+                state
+                    .annotation_indicators
+                    .annotated_files
+                    .contains(&node.path),
+            )
+        })
+        .collect();
     frame.render_widget(
-        Paragraph::new(rows).scroll((
-            offset.min(u16::MAX as usize) as u16,
-            hoff.min(u16::MAX as usize) as u16,
-        )),
+        Paragraph::new(rows).scroll((0, hoff.min(u16::MAX as usize) as u16)),
         text,
     );
     if let Some(track) = vbar {
@@ -2898,6 +2906,44 @@ mod tests {
             .filter(|s| s.style == Style::new().patch(style))
             .map(|s| s.content.as_ref())
             .collect()
+    }
+
+    fn tree_node(name: &str, depth: usize, label: Option<&str>) -> Node {
+        Node {
+            path: std::path::PathBuf::from("root").join(name),
+            kind: if label.is_some() || depth == 0 {
+                NodeKind::Dir
+            } else {
+                NodeKind::File
+            },
+            depth,
+            expanded: false,
+            status: None,
+            dir_dirty: false,
+            label: label.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn a_row_measures_as_wide_as_it_draws() {
+        let names = [
+            "plain.rs",
+            "tab\there",
+            "\u{1b}[2Jx",
+            "漢字.md",
+            "e\u{301}",
+            "🦀 crab",
+            "café",
+        ];
+        for name in names {
+            for depth in [0, 1, 7] {
+                for label in [None, Some("src/main/漢字"), Some("a/b")] {
+                    let node = tree_node(name, depth, label);
+                    let drawn = tree_row(&node, false, false).width();
+                    assert_eq!(tree_row_width(&node), drawn, "{node:?}");
+                }
+            }
+        }
     }
 
     #[test]
