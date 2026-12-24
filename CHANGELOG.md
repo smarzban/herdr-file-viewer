@@ -33,6 +33,7 @@ All notable changes to this project are documented here. The format is based on
 - A file or folder whose name contains `[`, `*` or `?`, or starts with `:`, now shows its own diff. An untracked `app/[id]/page.tsx` could show the diff of `app/i/page.tsx`. → [usage](docs/usage.md#git-awareness)
 - The `?` Keybindings list and the remappable-actions table now describe `L` as tree-scroll or line-select, and `Tab` as cycling tree, active preview, and pinned preview. → [keys](docs/keys.md) · [configuration](docs/configuration.md#keybindings)
 - Reading a repository's filter configuration no longer waits forever when an included file does not return. The read gives up after a short budget and git features are unavailable in that repository, rather than running git with an unknown filter set.
+- A herdr that stops answering no longer freezes the viewer: `W` and `Z` wait at most 5 seconds for each answer they need from it. → [usage](docs/usage.md#switching-worktree)
 - A repository `core.worktree` that points at another directory no longer becomes the viewed tree. The viewer stays on the directory that was opened. → [usage](docs/usage.md#the-tree)
 - After a worktree switch, git status arriving late no longer resets the scroll and search of a file it does not change, replaces a file while its lines are being selected, or drops a queued `:` jump. Pressing `b` during the switch no longer empties the `d` view. → [usage](docs/usage.md#switching-worktree)
 

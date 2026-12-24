@@ -597,7 +597,7 @@ pub fn drive(
 pub fn run() -> io::Result<()> {
     let mut terminal = ratatui::try_init()?;
     let mut picker = RootPicker::new();
-    let herdr = crate::herdr::LiveHerdr::from_env();
+    let herdr = crate::herdr::LiveHerdr::patient_from_env();
     // The split direction is the same `open_direction` the split launcher honours; the popup gets
     // the plugin's HERDR_PLUGIN_CONFIG_DIR, so the config resolves exactly as it does there.
     let (config, _) = crate::config::load_config_from_env();
