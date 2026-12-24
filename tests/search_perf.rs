@@ -148,3 +148,33 @@ fn incremental_search_each_keystroke_is_fast_and_stable() {
         );
     }
 }
+
+/// A minified file is one line holding every match, so cost must not grow with the square of the
+/// matches on a line. Bounded, not measured: a pass over 60,000 matches is far inside the bound,
+/// while re-scanning them per span or per piece runs for many times longer than it.
+#[test]
+fn highlighting_many_matches_on_one_line_is_not_quadratic() {
+    const MATCHES: usize = 60_000;
+    const MAX_WAIT: Duration = Duration::from_secs(3);
+    let text = "a=b;".repeat(MATCHES);
+    let matches = find_matches("a", std::slice::from_ref(&text));
+    assert_eq!(matches.len(), MATCHES);
+
+    let one_span = vec![Line::raw(text.clone())];
+    let many_spans = vec![Line::from(
+        text.as_bytes()
+            .chunks(8)
+            .map(|c| String::from_utf8(c.to_vec()).unwrap().into())
+            .collect::<Vec<ratatui::text::Span<'static>>>(),
+    )];
+    for lines in [one_span, many_spans] {
+        let started = Instant::now();
+        let out = apply(&lines, &matches, MATCHES / 2);
+        assert!(
+            started.elapsed() < MAX_WAIT,
+            "one line with {MATCHES} matches took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(out[0].spans.len(), MATCHES * 2);
+    }
+}

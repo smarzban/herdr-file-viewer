@@ -3,7 +3,7 @@
 //! We build small `Line`s from `Span`s with known styles and assert on the
 //! output spans' content + style produced by `highlight::apply`.
 
-use ratatui::style::{Color, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
 use herdr_file_viewer::highlight::{CURRENT_HIGHLIGHT, HIGHLIGHT, apply};
@@ -264,5 +264,166 @@ fn matches_on_different_lines() {
     assert_eq!(
         out[1].spans[1].style,
         Style::default().patch(CURRENT_HIGHLIGHT)
+    );
+}
+
+/// A small deterministic generator, so a failure names a seed that reproduces it.
+struct Rng(u64);
+impl Rng {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        ((self.0 >> 33) as usize) % n.max(1)
+    }
+}
+
+/// `apply` against a model that knows nothing of how it walks: it finds the match each byte belongs
+/// to, all bytes of a grapheme together, and cuts a span only where that changes. Of two matches in
+/// one grapheme the current one has it, or else the earlier one. An empty span stays one piece and
+/// takes the style of the first match it lies in or touches.
+/// Lines mix one- to four-byte characters; matches include unusable ones and arrive in any order.
+#[test]
+fn highlighting_matches_a_per_byte_model_on_generated_lines() {
+    let alphabet = ["a", "b", " ", "é", "漢", "🦀", "e\u{301}", "👩‍👩‍👧", "🇩🇪"];
+    let base = [
+        Style::default(),
+        Style::new().fg(Color::Red),
+        Style::new().add_modifier(Modifier::BOLD),
+    ];
+    for seed in 0..4_000u64 {
+        let mut rng = Rng(seed);
+        let spans: Vec<Span<'static>> = (0..rng.below(6))
+            .map(|_| {
+                let text: String = (0..rng.below(7))
+                    .map(|_| alphabet[rng.below(alphabet.len())])
+                    .collect();
+                Span::styled(text, base[rng.below(base.len())])
+            })
+            .collect();
+        let text: String = spans.iter().map(|s| s.content.as_ref()).collect();
+
+        // Disjoint candidate ranges in order, a few of them unusable, then shuffled.
+        let (mut matches, mut at) = (Vec::new(), 0);
+        while at < text.len() {
+            let start = at + rng.below(4);
+            let end = start + rng.below(6);
+            matches.push(Match {
+                line: 0,
+                start,
+                end,
+            });
+            at = end.max(at + 1);
+        }
+        matches.push(Match {
+            line: 0,
+            start: text.len() + 1,
+            end: text.len() + 4,
+        });
+        matches.push(Match {
+            line: 7,
+            start: 0,
+            end: 1,
+        });
+        for i in (1..matches.len()).rev() {
+            matches.swap(i, rng.below(i + 1));
+        }
+        let current = rng.below(matches.len());
+
+        let usable = |m: &Match| {
+            m.line == 0
+                && m.start < m.end
+                && m.end <= text.len()
+                && text.is_char_boundary(m.start)
+                && text.is_char_boundary(m.end)
+        };
+        let mut owner: Vec<Option<usize>> = Vec::new();
+        for span in &spans {
+            for grapheme in span.styled_graphemes(Style::new()) {
+                let from = owner.len();
+                let to = from + grapheme.symbol.len();
+                let of_the_grapheme = (0..matches.len())
+                    .filter(|&i| usable(&matches[i]))
+                    .filter(|&i| matches[i].start < to && from < matches[i].end)
+                    .min_by_key(|&i| (i != current, matches[i].start));
+                owner.resize(to, of_the_grapheme);
+            }
+        }
+        let styled = |base: Style, from: usize, to: usize| {
+            let at = |byte: usize| owner.get(byte).copied().flatten();
+            let covering = if from < to {
+                at(from)
+            } else {
+                from.checked_sub(1).and_then(at).or(at(from))
+            };
+            match covering {
+                Some(i) if i == current => base.patch(CURRENT_HIGHLIGHT),
+                Some(_) => base.patch(HIGHLIGHT),
+                None => base,
+            }
+        };
+        let mut expected: Vec<(String, Style)> = Vec::new();
+        let mut lo = 0;
+        for span in &spans {
+            let hi = lo + span.content.len();
+            let mut edges = vec![lo];
+            edges.extend((lo + 1..hi).filter(|&at| owner[at - 1] != owner[at]));
+            edges.push(hi);
+            for piece in edges.windows(2) {
+                expected.push((
+                    text[piece[0]..piece[1]].to_owned(),
+                    styled(span.style, piece[0], piece[1]),
+                ));
+            }
+            lo = hi;
+        }
+
+        let out: Vec<(String, Style)> = apply(&[Line::from(spans)], &matches, current)[0]
+            .spans
+            .iter()
+            .map(|s| (s.content.to_string(), s.style))
+            .collect();
+        assert_eq!(out, expected, "seed {seed}");
+    }
+}
+
+/// `apply` is public, so it may be handed overlapping matches the matcher never produces. The one
+/// that starts first keeps its whole range and the later one gets what is left, unless the later one
+/// is the current match.
+#[test]
+fn an_overlapping_match_yields_to_the_one_that_starts_first() {
+    let matches = [
+        Match {
+            line: 0,
+            start: 3,
+            end: 8,
+        },
+        Match {
+            line: 0,
+            start: 1,
+            end: 5,
+        },
+        Match {
+            line: 0,
+            start: 2,
+            end: 4,
+        },
+    ];
+    let out = apply(&[Line::raw("0123456789")], &matches, 1);
+    let pieces: Vec<(&str, Style)> = out[0]
+        .spans
+        .iter()
+        .map(|s| (s.content.as_ref(), s.style))
+        .collect();
+    let plain = Style::default();
+    assert_eq!(
+        pieces,
+        [
+            ("0", plain),
+            ("1234", plain.patch(CURRENT_HIGHLIGHT)),
+            ("567", plain.patch(HIGHLIGHT)),
+            ("89", plain),
+        ]
     );
 }
