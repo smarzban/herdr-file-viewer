@@ -135,9 +135,7 @@ impl Controller {
         }) = answer
         else {
             // It crashed or hangs. The screen stays as it is, and the next refresh asks again.
-            if overdue {
-                self.action_notice = Some("Git did not answer; refresh to ask again".into());
-            }
+            self.action_notice = Some("Git did not answer; refresh to ask again".into());
             self.settle_pending_pin();
             return true;
         };
@@ -418,7 +416,10 @@ impl Controller {
         // Without this the label went stale. `git rev-parse` from the tree root resolves the repo
         // even when the root is a subdir; `None` on a detached HEAD (border omits the branch).
         // One `git rev-parse` reads HEAD's commit alongside it, for the focus-gain diff check.
-        self.learn_head(crate::git::head_state(&self.root));
+        match crate::git::head_state_unless(&self.root, &|| false) {
+            Some(head) => self.learn_head(head),
+            None => self.branch_known = false,
+        }
         // This has just produced the authoritative status/changed-set, so an older answer still on
         // its way must not later clobber it in `poll`. Invariant: every synchronous git-state
         // recompute invalidates a pending query.

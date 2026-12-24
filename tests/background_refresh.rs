@@ -69,9 +69,20 @@ impl HeldGit {
 impl GitService for HeldGit {
     fn head_unless(&self, _: &dyn Fn() -> bool) -> Option<(Option<String>, Option<String>)> {
         self.heads.fetch_add(1, Ordering::SeqCst);
+        // Plain git: the viewer's own way in has a time limit that a busy machine can exceed.
+        let head = || {
+            let args = ["rev-parse", "HEAD", "--abbrev-ref", "HEAD"];
+            let git = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&self.root)
+                .output();
+            let said = String::from_utf8(git.unwrap().stdout).unwrap();
+            let mut lines = said.lines().map(str::to_owned);
+            let commit = lines.next();
+            (lines.next(), commit)
+        };
         let has_answer = self.head_available || !self.held.load(Ordering::SeqCst);
-        (has_answer && !self.headless.load(Ordering::SeqCst))
-            .then(|| herdr_file_viewer::git::head_state(&self.root))
+        (has_answer && !self.headless.load(Ordering::SeqCst)).then(head)
     }
     fn refresh_unless(&self, _: Baseline, give_up: &dyn Fn() -> bool) -> Option<StatusResult> {
         self.state_unless(give_up)
@@ -92,6 +103,18 @@ impl GitService for HeldGit {
     }
     fn diff_directory(&self, _: &Path, _: Baseline) -> String {
         "diff".into()
+    }
+}
+
+/// Shows the file as it is.
+struct AsItIs;
+impl ContentProvider for AsItIs {
+    fn render(&self, path: &Path, _: ViewMode, _: Option<&str>) -> RenderResult {
+        RenderResult {
+            content: Text::raw(std::fs::read_to_string(path).unwrap()),
+            notices: Vec::new(),
+            source: None,
+        }
     }
 }
 
@@ -368,6 +391,8 @@ fn a_crashed_query_does_not_stop_later_ones() {
     session.ctrl.handle_focus_gained();
     session.until("a.rs SyntaxContent");
     assert!(!session.ctrl.status_refresh_pending());
+    let notice = "Git did not answer; refresh to ask again";
+    assert_eq!(session.ctrl.action_notice(), Some(notice));
     assert_eq!(session.marker("a.rs"), None);
 
     session.crash.store(false, Ordering::SeqCst);
@@ -775,6 +800,15 @@ impl OnBranches {
         self.until_the_branch_is(BranchState::Named(branch.into()));
     }
 
+    fn until_shown(&mut self, text: &str) {
+        let deadline = Instant::now() + PATIENCE;
+        while !self.ctrl.content().to_string().contains(text) {
+            self.ctrl.poll();
+            assert!(Instant::now() < deadline, "{text:?} never came");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     fn until_git_has_answered(&mut self) {
         let deadline = Instant::now() + PATIENCE;
         while self.ctrl.status_refresh_pending() {
@@ -799,10 +833,10 @@ impl OnBranches {
 #[test]
 fn a_file_reloaded_before_git_answers_is_pinned_on_the_new_branch() {
     for key in [None, Some(Intent::Refresh)] {
-        let mut repo = OnBranches::new("feature, longer\n", None, Box::new(Lines));
+        let mut repo = OnBranches::new("feature, longer\n", None, Box::new(AsItIs));
         common::git(repo.dir.path(), &["checkout", "-q", "feature"]);
         repo.refresh_with_git_held(key);
-        repo.until_the_branch_is(BranchState::Unknown);
+        repo.until_shown("feature, longer");
         assert!(
             repo.ctrl.status_refresh_pending(),
             "git has not answered yet"
@@ -989,14 +1023,37 @@ fn a_file_that_changed_with_the_branch_while_it_was_read_is_filed_under_neither(
 /// pinned, waiting for git or not.
 #[test]
 fn a_file_that_changes_on_the_same_branch_can_be_pinned() {
-    let mut repo = OnBranches::new(MAIN, None, Box::new(Lines));
+    let mut repo = OnBranches::new(MAIN, None, Box::new(AsItIs));
+    std::fs::write(repo.dir.path().join("a.rs"), "written once\n").unwrap();
     repo.refocus_with_git_held();
+    repo.until_shown("written once");
     repo.ctrl.handle(Intent::PinPreview);
-    std::fs::write(repo.dir.path().join("a.rs"), "one line more\n").unwrap();
+    std::fs::write(repo.dir.path().join("a.rs"), "written once more\n").unwrap();
     repo.release.send(()).unwrap();
     repo.until_git_has_answered();
     let pinned = repo.ctrl.view_state().pinned.expect("a pin").origin;
     assert!(matches!(pinned.unwrap().branch(), BranchState::Named(_)));
+}
+
+/// `b` reads git at once and settles a waiting pin. When git does not list its filters in time then, it
+/// has not said that there is no branch.
+#[cfg(unix)]
+#[test]
+fn a_waiting_pin_is_not_filed_as_detached_when_git_is_slow() {
+    let mut repo = OnBranches::new(MAIN, None, Box::new(Lines));
+    repo.refocus_with_git_held();
+    repo.ctrl.handle(Intent::PinPreview);
+    let stuck = repo.dir.path().join(".git/stuck");
+    let made = std::process::Command::new("mkfifo").arg(&stuck).status();
+    assert!(made.unwrap().success());
+    let include = ["config", "include.path", "stuck"];
+    common::git(repo.dir.path(), &include);
+
+    repo.hold.store(false, Ordering::SeqCst);
+    repo.ctrl.handle(Intent::ToggleBaseline);
+    assert!(repo.ctrl.view_state().pinned.is_none());
+    let notice = "Not pinned: git did not name the branch";
+    assert_eq!(repo.ctrl.action_notice(), Some(notice));
 }
 
 /// `p` pressed before git has named the branch, and what becomes of it. The pin there was stays until

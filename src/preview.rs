@@ -13,8 +13,8 @@ pub enum BranchState {
     Named(String),
     /// The preview came from a detached HEAD (or another branchless root).
     Detached,
-    /// Git has not said yet. A preview is never pinned like this: two of them say nothing about
-    /// whether they show the same file.
+    /// The branch and the file changed at the same time, so the content may be from either branch. It
+    /// is never pinned like this: two of them say nothing about whether they show the same file.
     Unknown,
 }
 
