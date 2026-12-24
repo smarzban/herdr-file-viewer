@@ -658,9 +658,11 @@ impl RenderJob {
 struct ContentPane {
     /// Inside the border.
     width: u16,
-    height: u16,
     /// The rows left under the notices.
     rows: u16,
+    /// Those and the rows of the notices a file or a key press put there. Not the one for a pinned
+    /// preview that has no room, which stays.
+    height: u16,
     /// What a transformed view's left gap takes from the width. 0 when the caller measured only the
     /// text area.
     left_gap: u16,
@@ -683,7 +685,7 @@ struct PaneFit {
     full: u16,
     /// With one.
     beside_bar: u16,
-    /// The pane's interior height, notices included.
+    /// The rows for the file and its notices.
     height: u16,
 }
 
@@ -2219,6 +2221,19 @@ impl Controller {
             + crate::presenter::sideways_bar_rows(width, self.full_text_width(), wrap)
     }
 
+    /// The rows the pane has for a file and the file's own notices, as long as what else it says now
+    /// stays there.
+    fn rows_for_a_file(&self) -> u16 {
+        self.content_pane
+            .height
+            .saturating_sub(self.passing_notices())
+    }
+
+    /// The rows taken by the answer to the last key press and by a flash. Both go away again.
+    fn passing_notices(&self) -> u16 {
+        u16::from(self.action_notice.is_some()) + u16::from(self.flash.is_some())
+    }
+
     /// The width the displayed text has when it needs no scrollbar.
     fn full_text_width(&self) -> u16 {
         let pad_left = self
@@ -2247,7 +2262,7 @@ impl Controller {
     fn corrected_width(&mut self, drawn: u16) -> Option<u16> {
         let laid_out = self.laid_out_width?;
         let full = self.full_text_width();
-        let height = usize::from(self.content_pane.height);
+        let height = usize::from(self.rows_for_a_file());
         if laid_out == drawn {
             // Beside a scrollbar, in a pane that has as many rows now as all of the columns took.
             let fits_now = self.rows_for_all_columns.is_some_and(|rows| rows <= height);
@@ -2268,14 +2283,15 @@ impl Controller {
     /// loop should paint again at once, as [`set_preview_viewports`](Self::set_preview_viewports).
     pub fn set_drawn_frame(&mut self, viewports: PreviewViewports, geom: PaneGeometry) -> bool {
         let (width, height) = viewports.active;
-        let interior = geom.content_interior().unwrap_or_default();
+        let rows = geom.content_rows();
+        let notices = self.active_display.notices().len() as u16 + self.passing_notices();
         let active_redraw = self.measure_content(
             width,
             height,
             ContentPane {
-                width: interior.0,
-                height: interior.1,
-                rows: geom.content_rows(),
+                width: geom.content_title_rect.map_or(0, |title| title.width),
+                rows,
+                height: rows.saturating_add(notices),
                 left_gap: crate::presenter::LEFT_GAP_COLUMNS,
                 framed: true,
             },
@@ -4024,7 +4040,7 @@ impl Controller {
         Some(PaneFit {
             full,
             beside_bar: beside_bar.filter(|width| *width > 0)?,
-            height: self.content_pane.height,
+            height: self.rows_for_a_file(),
         })
     }
 
