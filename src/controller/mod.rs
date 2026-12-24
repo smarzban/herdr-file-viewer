@@ -4491,6 +4491,7 @@ impl Controller {
                 } else {
                     self.active_interaction.search = None;
                 }
+                self.reread_unnamed();
             }
             // else: a superseded selection's render — drop it.
         }

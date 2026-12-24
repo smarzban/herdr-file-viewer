@@ -224,10 +224,27 @@ impl Controller {
         } else {
             self.refresh_stale_preview();
         }
+        self.reread_unnamed();
+    }
+
+    /// Read the file on screen again when it changed together with the branch, so that nobody can tell
+    /// which of them its text is from ([`branch_now`](Self::branch_now)). This happens once: what is
+    /// asked for now has a name.
+    pub(super) fn reread_unnamed(&mut self) {
+        let unnamed = (self.active_document())
+            .is_some_and(|document| document.origin().branch() == &BranchState::Unknown);
+        if !self.branch_known || !unnamed {
+            return;
+        }
+        if self.preview_held() {
+            self.deferred_preview = self.deferred_preview.max(DeferredPreview::Recheck);
+        } else {
+            self.refresh_stale_preview();
+        }
     }
 
     /// Re-render the selected file if its preview is stale.
-    pub(super) fn refresh_stale_preview(&mut self) {
+    fn refresh_stale_preview(&mut self) {
         let Some(node) = self.tree.selected().filter(|n| n.kind == NodeKind::File) else {
             return;
         };

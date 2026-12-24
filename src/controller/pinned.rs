@@ -70,9 +70,8 @@ impl Controller {
         });
         if self.branch_known {
             if document.origin().branch() == &BranchState::Unknown {
-                // The file changed while the branch did, so this may be the text of either.
-                self.refresh_stale_preview();
-                self.action_notice = Some("Not pinned: the preview has changed since".into());
+                // It is being read again (`reread_unnamed`).
+                self.action_notice = Some("Cannot pin while preview is rendering".into());
             } else {
                 self.toggle_pin(document, self.active_interaction.clone());
             }

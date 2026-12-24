@@ -962,9 +962,9 @@ fn a_file_queued_before_the_checkout_gets_the_name_of_the_branch_it_is_read_on()
 }
 
 /// A file written while its preview is on its way, just after git has answered. Nobody can tell which
-/// branch the text on screen is from, so `p` reads it again instead of guessing.
+/// branch the text that lands is from, so it is read once more.
 #[test]
-fn a_file_written_while_it_is_being_read_is_read_again_for_the_pin() {
+fn a_file_written_while_it_is_being_read_is_read_again() {
     let (render, gate) = Renders::gate();
     let mut repo = OnBranches::new(MAIN, None, gate);
     common::git(repo.dir.path(), &["checkout", "-q", "feature"]);
@@ -975,19 +975,16 @@ fn a_file_written_while_it_is_being_read_is_read_again_for_the_pin() {
     repo.release.send(()).unwrap();
     repo.until_git_has_answered();
     std::fs::write(repo.dir.path().join("b.rs"), "written since\n").unwrap();
-    render.let_through();
-    repo.until_the_branch_is(BranchState::Unknown);
-
     let renders = repo.ctrl.render_seq();
-    repo.ctrl.handle(Intent::PinPreview);
-    let notice = "Not pinned: the preview has changed since";
-    assert_eq!(repo.ctrl.action_notice(), Some(notice));
-    assert_eq!(repo.ctrl.render_seq(), renders + 1);
+    render.let_through();
     repo.until_the_file_is_from("feature");
+    settle(&mut repo.ctrl);
+    assert_eq!(repo.ctrl.render_seq(), renders + 1);
     repo.ctrl.handle(Intent::PinPreview);
     let pinned = repo.ctrl.view_state().pinned.expect("a pin").origin;
     let feature = BranchState::Named("feature".into());
     assert_eq!(pinned.unwrap().branch(), &feature);
+    assert_eq!(repo.ctrl.render_seq(), renders + 1, "a pin renders nothing");
 }
 
 /// A checkout while a file is on its way that the viewer must not ask for again, because its lines are
@@ -1012,16 +1009,20 @@ fn a_file_that_changed_with_the_branch_while_it_was_read_is_filed_under_neither(
     render.let_through();
     repo.until_the_branch_is(BranchState::Unknown);
 
-    repo.ctrl.exit_line_select();
+    repo.ctrl.exit_line_select(); // now it can be read again
+    let renders = repo.ctrl.render_seq();
     repo.ctrl.handle(Intent::PinPreview);
+    let notice = "Cannot pin while preview is rendering";
+    assert_eq!(repo.ctrl.action_notice(), Some(notice));
     assert_eq!(pinned_on(&repo), main, "the pin there was stays");
+    assert_eq!(repo.ctrl.render_seq(), renders, "a pin renders nothing");
     repo.until_the_file_is_from("feature");
     repo.ctrl.handle(Intent::PinPreview);
     assert_eq!(pinned_on(&repo), BranchState::Named("feature".into()));
 }
 
-/// A log is written all the time. On the branch it was read on, that does not keep it from being
-/// pinned, waiting for git or not.
+/// A log is written all the time. That does not keep it from being pinned on the branch it was read
+/// on, unless it was read while git was being asked.
 #[test]
 fn a_file_that_changes_on_the_same_branch_can_be_pinned() {
     let mut repo = OnBranches::new(MAIN, None, Box::new(Lines));
@@ -1098,11 +1099,13 @@ fn a_waiting_pin_is_made_or_given_up_with_a_reason() {
         let main = pinned_on(&repo);
         common::git(repo.dir.path(), &["checkout", "-q", "feature"]);
         repo.refocus_with_git_held();
+        let renders = repo.ctrl.render_seq();
         repo.ctrl.handle(Intent::PinPreview);
         assert_eq!(
             repo.ctrl.action_notice(),
             Some("Pins once git has named the branch")
         );
+        assert_eq!(repo.ctrl.render_seq(), renders, "a pin renders nothing");
         assert_eq!(pinned_on(&repo), main);
 
         let (notice, branch) = match end {
