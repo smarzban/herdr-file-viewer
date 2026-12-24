@@ -723,6 +723,7 @@ impl OnBranches {
         let dir = TempDir::new();
         let git = |args: &[&str]| common::git(dir.path(), args);
         common::init_repo_with_commit(dir.path());
+        git(&["branch", "-M", "main"]); // whatever this machine calls a first branch
         std::fs::write(dir.path().join("a.rs"), MAIN).unwrap();
         std::fs::write(dir.path().join("b.rs"), MAIN).unwrap();
         git(&["add", "."]);
