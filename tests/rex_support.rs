@@ -161,10 +161,19 @@ fn host_zoom_in_rex_calls_rex_zoom_on_and_restores_on_close_pane_zoom_and_teardo
     ctrl.handle(Intent::OpenFullscreen);
     assert!(!ctrl.view_state().zoomed, "second Z restores split");
 
-    // 2. Z followed by Close (`Esc`/`q`) releases Rex zoom.
+    // 2. Z followed by Close (`Esc`/`q`) releases Rex zoom, and a second Close quits cleanly.
     ctrl.handle(Intent::OpenFullscreen);
-    ctrl.handle(Intent::Close);
+    let unzoom_effects = ctrl.handle(Intent::Close);
+    assert!(
+        !unzoom_effects.quit,
+        "first Close peels zoom before quitting"
+    );
     assert!(!ctrl.view_state().zoomed, "Close leaves zoom");
+    let quit_effects = ctrl.handle(Intent::Close);
+    assert!(
+        quit_effects.quit,
+        "second Close from split quits the viewer"
+    );
 
     // 3. Z followed by lowercase `z` (ToggleZoom) releases Rex zoom.
     ctrl.handle(Intent::OpenFullscreen);
@@ -699,22 +708,58 @@ fn setup_rex_install_rerun_conflict_rollback_and_uninstall() {
         "normal setup must run config check then config reload"
     );
     let managed_v1 = fs::read_to_string(&managed).unwrap();
-    // Verify all 4 bindings AND action definitions + neutral cwd isolation + dedicated window check.
+    // Verify all 4 bindings AND each individual `rex.action{ ... }` block body so swapping
+    // placements or deleting an action body fails this test immediately.
     assert!(managed_v1.contains("rex.bind(\"alt+v\", \"file_viewer_split\")"));
     assert!(managed_v1.contains("rex.bind(\"alt+shift+f\", \"file_viewer_tab\")"));
     assert!(managed_v1.contains("rex.bind(\"alt+d\", \"file_viewer_at\")"));
     assert!(managed_v1.contains("rex.bind(\"alt+shift+d\", \"file_viewer_at_tab\")"));
-    assert!(managed_v1.contains("name = \"file_viewer_split\""));
-    assert!(managed_v1.contains("rex.session.new_split"));
-    assert!(managed_v1.contains("name = \"file_viewer_tab\""));
-    assert!(managed_v1.contains("rex.session.new_window"));
     assert!(managed_v1.contains("if w.label == VIEWER_LABEL then"));
-    assert!(managed_v1.contains("HERDR_FILE_VIEWER_ROOT = root"));
     assert!(managed_v1.contains("local neutral = home_dir()"));
-    assert!(managed_v1.contains("name = \"file_viewer_at\""));
-    assert!(managed_v1.contains("open_picker_layer(ctx, \"split\")"));
-    assert!(managed_v1.contains("name = \"file_viewer_at_tab\""));
-    assert!(managed_v1.contains("open_picker_layer(ctx, \"tab\")"));
+
+    let action_block = |name: &str| -> String {
+        let marker = format!("name = \"{name}\"");
+        let start = managed_v1
+            .find(&marker)
+            .unwrap_or_else(|| panic!("missing action {name}"));
+        let rest = &managed_v1[start..];
+        let end = rest
+            .find("\n}}\n")
+            .or_else(|| rest.find("\n}\n"))
+            .unwrap_or(rest.len());
+        rest[..end].to_string()
+    };
+    let split_blk = action_block("file_viewer_split");
+    assert!(split_blk.contains("rex.session.new_split"), "{split_blk}");
+    assert!(
+        split_blk.contains("HERDR_FILE_VIEWER_ROOT = root"),
+        "{split_blk}"
+    );
+    let tab_blk = action_block("file_viewer_tab");
+    assert!(tab_blk.contains("find_viewer_for_root"), "{tab_blk}");
+    assert!(tab_blk.contains("rex.session.new_window"), "{tab_blk}");
+    assert!(
+        tab_blk.contains("HERDR_FILE_VIEWER_ROOT = root"),
+        "{tab_blk}"
+    );
+    let at_blk = action_block("file_viewer_at");
+    assert!(
+        at_blk.contains("open_picker_layer(ctx, \"split\")"),
+        "{at_blk}"
+    );
+    assert!(
+        !at_blk.contains("open_picker_layer(ctx, \"tab\")"),
+        "{at_blk}"
+    );
+    let at_tab_blk = action_block("file_viewer_at_tab");
+    assert!(
+        at_tab_blk.contains("open_picker_layer(ctx, \"tab\")"),
+        "{at_tab_blk}"
+    );
+    assert!(
+        !at_tab_blk.contains("open_picker_layer(ctx, \"split\")"),
+        "{at_tab_blk}"
+    );
 
     // 6. `--check` now reports bound.
     let mut out = Vec::new();
@@ -839,9 +884,10 @@ fn setup_rex_install_rerun_conflict_rollback_and_uninstall() {
 }
 
 #[test]
-fn setup_rex_refuses_non_utf8_init_without_overwriting() {
+fn setup_rex_refuses_non_utf8_init_or_managed_without_overwriting() {
     let dir = TempDir::new();
     let config = dir.path().join("rex/init.lua");
+    let managed = dir.path().join("rex/herdr-file-viewer.lua");
     let bin = dir.path().join("bin/herdr-file-viewer");
     fs::create_dir_all(config.parent().unwrap()).unwrap();
     let raw_bytes = b"-- comment with invalid utf-8 \xff\xfe\nrex.bind(\"alt+x\", \"foo\")\n";
@@ -877,6 +923,119 @@ fn setup_rex_refuses_non_utf8_init_without_overwriting() {
         fs::read(&config).unwrap(),
         raw_bytes,
         "unreadable non-UTF-8 init.lua must never be overwritten"
+    );
+
+    // Also refuse an unreadable non-UTF-8 managed module file without overwriting it.
+    fs::write(&config, "-- valid init\n").unwrap();
+    fs::write(&managed, raw_bytes).unwrap();
+    let err = run_with(
+        &SetupRexArgs::default(),
+        &config,
+        &bin,
+        &mut host,
+        &mut Vec::new(),
+        &mut Vec::new(),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("could not read"), "{err}");
+    assert_eq!(
+        fs::read(&managed).unwrap(),
+        raw_bytes,
+        "unreadable non-UTF-8 herdr-file-viewer.lua must never be overwritten"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn setup_rex_cli_binary_honors_no_reload_and_normal_reload() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new();
+    let config = dir.path().join("rex/init.lua");
+    let log = dir.path().join("rex-calls.log");
+    let fake_rex = dir.path().join("fake-rex");
+    fs::write(
+        &fake_rex,
+        format!(
+            "#!/bin/sh\n\
+             printf '%s\\n' \"$*\" >> '{}'\n\
+             case \"$2\" in\n\
+               version) printf 'rex 1.0.1\\napi: revision 31 (supports 0 to 31)\\n' ;;\n\
+               keymap) printf '{{\"bindings\":[]}}\\n' ;;\n\
+               config)\n\
+                 case \"$3\" in\n\
+                   check) printf '{{\"diagnostics\":[]}}\\n' ;;\n\
+                   reload) printf '{{\"generation\":2}}\\n' ;;\n\
+                 esac ;;\n\
+             esac\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_rex, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 1. Fresh install with `--no-reload` writes files, validates, and skips `config reload`.
+    let out = Command::new(env!("CARGO_BIN_EXE_herdr-file-viewer"))
+        .args(["setup", "rex", "--no-reload"])
+        .env("REX_CONFIG", &config)
+        .env("REX_BIN", &fake_rex)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "setup rex --no-reload failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let logged = fs::read_to_string(&log).unwrap();
+    assert!(
+        logged.contains("--autostart=false config check"),
+        "{logged}"
+    );
+    assert!(
+        !logged.contains("config reload"),
+        "--no-reload must NOT invoke config reload: {logged}"
+    );
+
+    // 2. Normal `setup rex` invokes `config reload`.
+    fs::write(&log, "").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_herdr-file-viewer"))
+        .args(["setup", "rex"])
+        .env("REX_CONFIG", &config)
+        .env("REX_BIN", &fake_rex)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "setup rex failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let logged = fs::read_to_string(&log).unwrap();
+    assert!(
+        logged.contains("--autostart=false config reload"),
+        "normal setup rex must invoke config reload: {logged}"
+    );
+
+    // 3. `--uninstall --no-reload` removes files and skips `config reload`.
+    fs::write(&log, "").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_herdr-file-viewer"))
+        .args(["setup", "rex", "--uninstall", "--no-reload"])
+        .env("REX_CONFIG", &config)
+        .env("REX_BIN", &fake_rex)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "setup rex --uninstall --no-reload failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let logged = fs::read_to_string(&log).unwrap();
+    assert!(
+        logged.contains("--autostart=false config check"),
+        "{logged}"
+    );
+    assert!(
+        !logged.contains("config reload"),
+        "--uninstall --no-reload must NOT invoke config reload: {logged}"
     );
 }
 

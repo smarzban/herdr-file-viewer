@@ -36,12 +36,14 @@ pub const BLOCK_ENV: &str = "REX_BLOCK";
 /// Optional override for the `rex` binary path (matches `rex-grokbot-bridge`).
 pub const BIN_ENV: &str = "REX_BIN";
 
-/// Whether the process environment indicates it was launched inside a herdr-managed pane.
+/// Whether the process environment indicates it was launched inside a herdr-managed pane or popup.
 pub fn is_herdr_env(get: impl Fn(&str) -> Option<String>) -> bool {
     let non_empty = |k: &str| get(k).is_some_and(|v| !v.is_empty());
     get("HERDR_ENV").as_deref() == Some("1")
         || non_empty("HERDR_PANE_ID")
         || non_empty("HERDR_PLUGIN_CONTEXT_JSON")
+        || non_empty("HERDR_BIN_PATH")
+        || non_empty("HERDR_PLUGIN_CONFIG_DIR")
 }
 
 /// Whether the process environment indicates it was launched inside a Rex terminal block.
@@ -647,6 +649,14 @@ mod tests {
             DetectedHost::Rex
         );
         assert_eq!(detect_host(|_| None), DetectedHost::Standalone);
+        assert_eq!(
+            detect_host(|k| (k == "HERDR_BIN_PATH").then(|| "/usr/local/bin/herdr".into())),
+            DetectedHost::Herdr
+        );
+        assert_eq!(
+            detect_host(|k| (k == "HERDR_PLUGIN_CONFIG_DIR").then(|| "/tmp/cfg".into())),
+            DetectedHost::Herdr
+        );
         assert_eq!(
             detect_host(|k| (k == "HERDR_ENV").then(|| "0".into())),
             DetectedHost::Standalone

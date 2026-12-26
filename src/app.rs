@@ -242,13 +242,21 @@ pub fn run(open_flag: Option<String>) -> io::Result<()> {
         let _ = execute!(io::stdout(), DisableFocusChange);
         prev_hook(info);
     }));
-    let outcome = event_loop(&mut terminal, &mut controller);
-    // Release host zoom on EVERY exit path (including terminal I/O errors), so a failed draw or
-    // read never leaves the host pane stuck zoomed.
-    controller.leave_host_zoom();
+    let loop_outcome = event_loop(&mut terminal, &mut controller);
+    let outcome = finish_session(&mut controller, loop_outcome);
     let _ = execute!(io::stdout(), DisableMouseCapture);
     let _ = execute!(io::stdout(), DisableFocusChange);
     ratatui::try_restore()?;
+    outcome
+}
+
+/// Teardown hook applied to every event-loop outcome (normal exit or terminal I/O error):
+/// guarantees any active host pane zoom is released before restoring the terminal.
+pub(crate) fn finish_session(
+    controller: &mut Controller,
+    outcome: io::Result<()>,
+) -> io::Result<()> {
+    controller.leave_host_zoom();
     outcome
 }
 
@@ -2705,8 +2713,9 @@ mod tests {
             rex_calls.lock().unwrap().as_slice(),
             &[vec!["zoom".to_string(), "--on".to_string()]]
         );
-        // Teardown helper releases Rex zoom without needing an explicit key intent.
-        ctrl.leave_host_zoom();
+        // Teardown hook releases Rex zoom even when the event loop exits with an I/O error.
+        let err = finish_session(&mut ctrl, Err(io::Error::other("broken pipe"))).unwrap_err();
+        assert_eq!(err.to_string(), "broken pipe");
         // `W` queries `block ls --json -s session:abc` (proving session_id and block_id were not
         // swapped during startup wiring).
         ctrl.handle(crate::intent::Intent::SwitchWorktree);

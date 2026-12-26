@@ -746,7 +746,12 @@ fn recorded_keys(managed: &str) -> KeySet {
             .find_map(|line| line.strip_prefix(prefix))
             .map(str::trim)
             .filter(|k| !k.is_empty() && !k.eq_ignore_ascii_case(NONE))
-            .map(|k| k.to_ascii_lowercase())
+            .map(|k| {
+                k.split('>')
+                    .map(|c| canonicalize_chord(c).unwrap_or_else(|| c.to_ascii_lowercase()))
+                    .collect::<Vec<_>>()
+                    .join(">")
+            })
     };
     KeySet {
         split: find(SPLIT_KEY_HEADER),
@@ -764,18 +769,11 @@ fn strip_bom(text: &str) -> &str {
     text.strip_prefix('\u{feff}').unwrap_or(text)
 }
 
-/// Whether an uncommented line of `init.lua` already calls `require("herdr-file-viewer")`.
+/// Whether an uncommented, statement-level `require("herdr-file-viewer")` call is already present
+/// in `init.lua`. Uses the exact same scanner as [`remove_require_lines`] so `--check`, install,
+/// and `--uninstall` never disagree.
 pub fn requires_module(init: &str) -> bool {
-    strip_lua_comments(init).lines().any(|line| {
-        let line = line.trim_start();
-        let Some(rest) = line.strip_prefix("require") else {
-            return false;
-        };
-        let rest = rest.trim_start();
-        let rest = rest.strip_prefix('(').unwrap_or(rest).trim_start();
-        rest.starts_with(&format!("\"{MODULE_NAME}\""))
-            || rest.starts_with(&format!("'{MODULE_NAME}'"))
-    })
+    !find_module_require_spans(strip_bom(init)).is_empty()
 }
 
 fn append_require(init: &str) -> String {
@@ -799,14 +797,13 @@ fn remove_require_lines(init: &str) -> String {
         return init.to_string();
     }
 
-    // Group matched require spans per physical line (preserving exact `\r\n` vs `\n` and
-    // whether the file ends with a newline).
+    // Group matched statement-level require spans per physical line (preserving exact `\r\n` vs
+    // `\n` and whether the file ends with a newline).
     let mut out = String::with_capacity(init.len());
     if has_bom {
         out.push('\u{feff}');
     }
     let mut offset = 0usize;
-    let bytes = body.as_bytes();
     while offset < body.len() {
         let line_start = offset;
         let line_end = match body[offset..].find('\n') {
@@ -836,65 +833,88 @@ fn remove_require_lines(init: &str) -> String {
             continue;
         }
 
-        // Remove each matched `require("herdr-file-viewer")` plus any immediately trailing `;`
-        // and horizontal spaces from `line_no_nl`. If what remains is only whitespace and/or a
-        // trailing single-line `--` comment, drop the whole line; otherwise keep the remaining
-        // user statements on that line verbatim.
+        // Remove each matched statement-level `require("herdr-file-viewer")` along with ONLY the
+        // separator `;` belonging to the removed call (never a trailing `;` belonging to a
+        // retained user statement on the same line).
         let mut rebuilt = String::with_capacity(line_no_nl.len());
         let mut pos = 0usize;
-        for (s, mut e) in line_spans {
-            if s > pos {
-                rebuilt.push_str(&line_no_nl[pos..s]);
-            }
-            // Consume optional horizontal whitespace + `;` + horizontal whitespace after the call.
+        for (s, e) in line_spans {
+            let prefix = &line_no_nl[pos..s];
             let after = &line_no_nl[e..];
-            let trimmed = after.trim_start_matches([' ', '\t']);
-            if let Some(after_semi) = trimmed.strip_prefix(';') {
-                let after_ws = after_semi.trim_start_matches([' ', '\t']);
-                e = line_no_nl.len() - after_ws.len();
+            let after_ws = after.trim_start_matches([' ', '\t']);
+            if let Some(after_semi) = after_ws.strip_prefix(';') {
+                // `require("herdr-file-viewer"); next()` → drop our require + its trailing `;`.
+                rebuilt.push_str(prefix);
+                let rest = after_semi.trim_start_matches([' ', '\t']);
+                pos = line_no_nl.len() - rest.len();
+            } else {
+                // No `;` after our require: if there is a separating `;` immediately before our
+                // require (e.g. `prev(); require("herdr-file-viewer")`), drop only that separator
+                // `;` and spaces between them. Otherwise drop horizontal spaces right after our
+                // require so `require("herdr-file-viewer") next()` becomes `next()`.
+                let prefix_trim = prefix.trim_end_matches([' ', '\t']);
+                if let Some(before_semi) = prefix_trim.strip_suffix(';') {
+                    rebuilt.push_str(before_semi);
+                    pos = e;
+                } else {
+                    rebuilt.push_str(prefix);
+                    pos = line_no_nl.len() - after_ws.len();
+                }
             }
-            pos = e;
         }
         rebuilt.push_str(&line_no_nl[pos..]);
 
+        // Drop the whole line only when nothing executable remains on it (and never when it opens
+        // an unclosed `--[[` multi-line comment).
         let rest_trimmed = rebuilt.trim();
-        let line_now_empty = rest_trimmed.is_empty()
-            || rest_trimmed == ";"
-            || rest_trimmed.starts_with("--")
-            || rest_trimmed
-                .strip_prefix(';')
-                .is_some_and(|r| r.trim().is_empty() || r.trim().starts_with("--"));
+        let is_single_line_comment = rest_trimmed
+            .strip_prefix("--")
+            .is_some_and(|after| long_bracket_level(after).is_none());
+        let line_now_empty = rest_trimmed.is_empty() || is_single_line_comment;
         if !line_now_empty {
-            // Trim any leftover trailing `;` that separated a preceding statement from our require.
-            let cleaned = rebuilt.trim_end_matches([' ', '\t']);
-            let cleaned = cleaned.strip_suffix(';').unwrap_or(cleaned);
-            out.push_str(cleaned);
+            out.push_str(&rebuilt);
             out.push_str(eol);
-        } else if bytes.get(line_start..line_end).is_some() {
-            // Whole line was solely our require (+ optional comment); drop it.
         }
     }
     out
 }
 
-/// Find `(start, end)` byte spans of live `require("herdr-file-viewer")` /
+/// Find `(start, end)` byte spans of live, statement-level `require("herdr-file-viewer")` /
 /// `require 'herdr-file-viewer'` calls outside Lua comments and strings across the full file.
+///
+/// Only matches calls at statement position (preceded on the line solely by whitespace or `;`),
+/// so value-producing expressions such as `local v = require("herdr-file-viewer")` or
+/// `if false then return require("herdr-file-viewer") end` are left intact.
 fn find_module_require_spans(text: &str) -> Vec<(usize, usize)> {
     let mut spans = Vec::new();
     let bytes = text.as_bytes();
     let mut i = 0usize;
+    let mut line_start = 0usize;
     while i < bytes.len() {
         let tail = &text[i..];
+        if bytes[i] == b'\n' {
+            i += 1;
+            line_start = i;
+            continue;
+        }
         if let Some(after) = tail.strip_prefix("--") {
             let skip = match long_bracket_level(after) {
                 Some(level) => level + 2 + long_bracket_end(&after[level + 2..], level),
                 None => after.find('\n').unwrap_or(after.len()),
             };
-            i += 2 + skip;
+            let end = i + 2 + skip;
+            if let Some(last_nl) = text[i..end].rfind('\n') {
+                line_start = i + last_nl + 1;
+            }
+            i = end;
             continue;
         }
         if let Some(level) = long_bracket_level(tail) {
-            i += level + 2 + long_bracket_end(&tail[level + 2..], level);
+            let end = i + level + 2 + long_bracket_end(&tail[level + 2..], level);
+            if let Some(last_nl) = text[i..end].rfind('\n') {
+                line_start = i + last_nl + 1;
+            }
+            i = end;
             continue;
         }
         if matches!(bytes[i], b'"' | b'\'') {
@@ -902,7 +922,8 @@ fn find_module_require_spans(text: &str) -> Vec<(usize, usize)> {
             i += 1;
             while i < bytes.len() {
                 if bytes[i] == b'\\' {
-                    i = (i + 2).min(bytes.len());
+                    let esc_len = text[i + 1..].chars().next().map_or(0, char::len_utf8);
+                    i = (i + 1 + esc_len).min(bytes.len());
                     continue;
                 }
                 if bytes[i] == b'\n' {
@@ -912,23 +933,20 @@ fn find_module_require_spans(text: &str) -> Vec<(usize, usize)> {
                     i += 1;
                     break;
                 }
-                i += 1;
+                i += text[i..].chars().next().map_or(1, char::len_utf8);
             }
             continue;
         }
         if tail.starts_with("require") {
-            let prev_is_ident = i > 0
-                && matches!(
-                    bytes[i - 1],
-                    b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'.' | b':'
-                );
-            if !prev_is_ident && let Some(end) = match_module_require_end(text, i) {
+            let before_on_line = text[line_start..i].trim_end_matches([' ', '\t']);
+            let at_stmt_start = before_on_line.is_empty() || before_on_line.ends_with(';');
+            if at_stmt_start && let Some(end) = match_module_require_end(text, i) {
                 spans.push((i, end));
                 i = end;
                 continue;
             }
         }
-        i += 1;
+        i += tail.chars().next().map_or(1, char::len_utf8);
     }
     spans
 }
@@ -991,56 +1009,6 @@ fn long_bracket_end(body: &str, level: usize) -> usize {
     let close = format!("]{}]", "=".repeat(level));
     body.find(&close)
         .map_or(body.len(), |end| end + close.len())
-}
-
-fn strip_lua_comments(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = rest.find(['-', '"', '\'', '[']) {
-        out.push_str(&rest[..at]);
-        let tail = &rest[at..];
-        let taken = if let Some(after) = tail.strip_prefix("--") {
-            let skipped = match long_bracket_level(after) {
-                Some(level) => {
-                    let body = &after[level + 2..];
-                    let end = level + 2 + long_bracket_end(body, level);
-                    out.extend(after[..end].chars().filter(|&c| c == '\n'));
-                    end
-                }
-                None => after.find('\n').unwrap_or(after.len()),
-            };
-            rest = &after[skipped..];
-            continue;
-        } else if let Some(level) = long_bracket_level(tail) {
-            level + 2 + long_bracket_end(&tail[level + 2..], level)
-        } else if let Some(quote) = tail.chars().next().filter(|c| matches!(c, '"' | '\'')) {
-            let mut chars = tail.char_indices().skip(1);
-            let mut end = tail.len();
-            while let Some((index, ch)) = chars.next() {
-                match ch {
-                    '\\' => {
-                        chars.next();
-                    }
-                    '\n' => {
-                        end = index;
-                        break;
-                    }
-                    c if c == quote => {
-                        end = index + 1;
-                        break;
-                    }
-                    _ => {}
-                }
-            }
-            end
-        } else {
-            1
-        };
-        out.push_str(&tail[..taken]);
-        rest = &tail[taken..];
-    }
-    out.push_str(rest);
-    out
 }
 
 fn lua_quote(s: &str) -> String {
@@ -1545,9 +1513,39 @@ mod tests {
         let bom_init = "\u{feff}require(\"herdr-file-viewer\")\r\nlocal keep = 1\r\n";
         assert_eq!(remove_require_lines(bom_init), "\u{feff}local keep = 1\r\n");
 
-        // Unrelated command on the same line survives uninstall.
-        let inline = "require(\"herdr-file-viewer\"); require(\"my-shortcuts\")\n";
-        assert_eq!(remove_require_lines(inline), "require(\"my-shortcuts\")\n");
+        // Unrelated command on the same line survives uninstall, WITH its own trailing semicolon
+        // preserved so a following `(get_handler())()` line is not misparsed as call arguments.
+        let inline = "require(\"herdr-file-viewer\"); setup();\n(get_handler())()\n";
+        assert_eq!(
+            remove_require_lines(inline),
+            "setup();\n(get_handler())()\n"
+        );
+
+        // Preceding statement with separating `;` keeps the preceding statement cleanly.
+        let after_stmt = "setup(); require(\"herdr-file-viewer\")\n";
+        assert_eq!(remove_require_lines(after_stmt), "setup()\n");
+
+        // Value-producing require expressions are NOT statement-level and must remain intact.
+        let expr = "if false then local viewer = require(\"herdr-file-viewer\") end\n";
+        assert_eq!(remove_require_lines(expr), expr);
+
+        // Multi-byte UTF-8 outside comments/strings and escaped UTF-8 inside strings must never
+        // panic on char boundaries.
+        let utf8 = "local café = \"x\\é\"\nrequire(\"herdr-file-viewer\")\n";
+        assert_eq!(remove_require_lines(utf8), "local café = \"x\\é\"\n");
+    }
+
+    #[test]
+    fn recorded_keys_canonicalizes_older_modifier_order() {
+        let managed = "\
+-- Managed by herdr-file-viewer setup rex.
+-- split-key: shift+alt+x
+-- tab-key: alt+shift+f
+-- at-key: none
+-- at-tab-key: none
+";
+        let rec = recorded_keys(managed);
+        assert_eq!(rec.split.as_deref(), Some("alt+shift+x"));
     }
 
     #[test]
