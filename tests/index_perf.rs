@@ -48,36 +48,58 @@ fn scaled(elapsed: Duration, factor: f32) -> Duration {
 
 /// Measure `op_n` and `op_2n` after one warmup pass using [`SAMPLES`] interleaved pairs, returning
 /// `(best_n, best_2n)` — the minimum duration observed for each size.
+///
+/// Every warmup and timed sample is validated by `check_n` / `check_2n` **after** stopping the
+/// timer, and each result is dropped outside the timed window so neither validation nor freeing a
+/// prior sample's `Vec` can skew the measurement.
 fn measure_pair<RN, R2N>(
     mut op_n: impl FnMut() -> RN,
     mut op_2n: impl FnMut() -> R2N,
-) -> (Duration, Duration, RN, R2N) {
+    mut check_n: impl FnMut(&RN),
+    mut check_2n: impl FnMut(&R2N),
+) -> (Duration, Duration) {
     // Warm up caches (OS dentries/inodes, allocator arenas) before sampling.
-    let mut last_n = op_n();
-    let mut last_2n = op_2n();
+    {
+        let r_n = op_n();
+        check_n(&r_n);
+        let r_2n = op_2n();
+        check_2n(&r_2n);
+    }
 
     let mut best_n = Duration::MAX;
     let mut best_2n = Duration::MAX;
     for i in 0..SAMPLES {
         if i % 2 == 0 {
             let t = Instant::now();
-            last_n = op_n();
-            best_n = best_n.min(t.elapsed());
+            let r_n = op_n();
+            let d_n = t.elapsed();
+            check_n(&r_n);
+            drop(r_n);
+            best_n = best_n.min(d_n);
 
             let t = Instant::now();
-            last_2n = op_2n();
-            best_2n = best_2n.min(t.elapsed());
+            let r_2n = op_2n();
+            let d_2n = t.elapsed();
+            check_2n(&r_2n);
+            drop(r_2n);
+            best_2n = best_2n.min(d_2n);
         } else {
             let t = Instant::now();
-            last_2n = op_2n();
-            best_2n = best_2n.min(t.elapsed());
+            let r_2n = op_2n();
+            let d_2n = t.elapsed();
+            check_2n(&r_2n);
+            drop(r_2n);
+            best_2n = best_2n.min(d_2n);
 
             let t = Instant::now();
-            last_n = op_n();
-            best_n = best_n.min(t.elapsed());
+            let r_n = op_n();
+            let d_n = t.elapsed();
+            check_n(&r_n);
+            drop(r_n);
+            best_n = best_n.min(d_n);
         }
     }
-    (best_n, best_2n, last_n, last_2n)
+    (best_n, best_2n)
 }
 
 /// Build a synthetic tree of `dirs × files_per_dir` files under `root`.
@@ -109,36 +131,50 @@ fn build_candidates(dirs: usize, files_per_dir: usize) -> Vec<String> {
 fn index_build_scales_linearly() {
     let _guard = TIMING_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
+    let expected_n = DIRS * FILES_PER_DIR;
+    let expected_2n = DIRS * 2 * FILES_PER_DIR;
+
     let dir_n = TempDir::new();
     build_tree(dir_n.path(), DIRS, FILES_PER_DIR);
 
     let dir_2n = TempDir::new();
     build_tree(dir_2n.path(), DIRS * 2, FILES_PER_DIR);
 
-    let (elapsed_n, elapsed_2n, candidates_n, candidates_2n) = measure_pair(
+    let mut last_n_len = 0usize;
+    let mut last_2n_len = 0usize;
+    let (elapsed_n, elapsed_2n) = measure_pair(
         || index::build(dir_n.path()),
         || index::build(dir_2n.path()),
+        |candidates_n| {
+            assert!(
+                candidates_n.len() >= expected_n,
+                "expected at least {expected_n} indexed files, got {}",
+                candidates_n.len()
+            );
+            last_n_len = candidates_n.len();
+        },
+        |candidates_2n| {
+            assert!(
+                candidates_2n.len() >= expected_2n,
+                "expected at least {expected_2n} indexed files, got {}",
+                candidates_2n.len()
+            );
+            last_2n_len = candidates_2n.len();
+        },
     );
 
     // Sanity: the candidate count roughly doubled (dirs doubled, files_per_dir constant).
-    let ratio = candidates_2n.len() as f32 / candidates_n.len().max(1) as f32;
+    let ratio = last_2n_len as f32 / last_n_len.max(1) as f32;
     assert!(
         (1.8..=2.2).contains(&ratio),
-        "expected ~2× candidates doubling the tree ({} → {}), got {ratio:.2}×",
-        candidates_n.len(),
-        candidates_2n.len()
+        "expected ~2× candidates doubling the tree ({last_n_len} → {last_2n_len}), got {ratio:.2}×"
     );
 
     let bound = scaled(elapsed_n.max(MIN_BASE), RATIO_SLACK);
     assert!(
         elapsed_2n < bound,
-        "index::build did not scale linearly: {} files took {:?}, {} files took {:?} \
-         (bound {:?})",
-        candidates_n.len(),
-        elapsed_n,
-        candidates_2n.len(),
-        elapsed_2n,
-        bound,
+        "index::build did not scale linearly: {last_n_len} files took {elapsed_n:?}, \
+         {last_2n_len} files took {elapsed_2n:?} (bound {bound:?})",
     );
 }
 
@@ -155,12 +191,12 @@ fn fuzzy_match_scales_linearly() {
 
     // "mdrs" matches every `pkgNNN/module_NNN.rs` path, exercising full scoring and ranking (not
     // only the rejection prefilter).
-    let (elapsed_n, elapsed_2n, matched_n, matched_2n) = measure_pair(
+    let (elapsed_n, elapsed_2n) = measure_pair(
         || fuzzy::match_and_rank("mdrs", &candidates_n),
         || fuzzy::match_and_rank("mdrs", &candidates_2n),
+        |matched_n| assert_eq!(matched_n.len(), candidates_n.len()),
+        |matched_2n| assert_eq!(matched_2n.len(), candidates_2n.len()),
     );
-    assert_eq!(matched_n.len(), candidates_n.len());
-    assert_eq!(matched_2n.len(), candidates_2n.len());
 
     let bound = scaled(elapsed_n.max(MIN_BASE), RATIO_SLACK);
     assert!(

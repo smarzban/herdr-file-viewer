@@ -11953,7 +11953,7 @@ fn controller_with_renderers(root: &std::path::Path, renderers: Renderers) -> Co
 #[test]
 fn whats_new_body_is_rendered_via_markdown_renderer_when_present() {
     // AC-14: with a markdown renderer available, What's New shows the renderer's OUTPUT.
-    // The stub uppercases stdin (`tr a-z A-Z`), so the rendered body carries `### ADDED`
+    // The native current-exe fixture uppercases stdin, so the rendered body carries `### ADDED`
     // — a string the raw CHANGELOG (mixed-case `### Added`) does not contain. This
     // proves open_help routed the changelog through render::render and displayed its output,
     // not a plain `to_text` of the embedded string.
