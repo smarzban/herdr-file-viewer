@@ -7,7 +7,7 @@
 
 mod common;
 
-use common::{RecordingClipboard, TempDir, resolved};
+use common::{RecordingClipboard, TempDir, git, resolved};
 use herdr_file_viewer::config::OpenDirection;
 use herdr_file_viewer::controller::{
     Components, ContentProvider, Controller, EditorHandoff, EditorOutcome, GitService,
@@ -207,26 +207,13 @@ fn rex_worktree_picker_shows_agent_badges_and_preselects_active_worktree() {
     let main_wt = base.path().join("main-repo");
     let feat_wt = base.path().join("feat-wt");
     fs::create_dir_all(&main_wt).unwrap();
-    let run_git = |cwd: &Path, args: &[&str]| {
-        let out = Command::new("git")
-            .args(args)
-            .current_dir(cwd)
-            .output()
-            .expect("git runs");
-        assert!(
-            out.status.success(),
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&out.stderr)
-        );
-    };
-    run_git(&main_wt, &["init", "-q", "-b", "main"]);
-    run_git(&main_wt, &["config", "user.email", "t@example.com"]);
-    run_git(&main_wt, &["config", "user.name", "Test"]);
+    git(&main_wt, &["init", "-q", "-b", "main"]);
+    git(&main_wt, &["config", "user.email", "t@example.com"]);
+    git(&main_wt, &["config", "user.name", "Test"]);
     fs::write(main_wt.join("a.txt"), "hello\n").unwrap();
-    run_git(&main_wt, &["add", "-A"]);
-    run_git(&main_wt, &["commit", "-q", "-m", "init"]);
-    run_git(
+    git(&main_wt, &["add", "-A"]);
+    git(&main_wt, &["commit", "-q", "-m", "init"]);
+    git(
         &main_wt,
         &[
             "worktree",
@@ -527,17 +514,24 @@ fn setup_rex_install_rerun_conflict_rollback_and_uninstall() {
 
     let calls: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
     let fail_check = Rc::new(RefCell::new(false));
+    let diag_only_error = Rc::new(RefCell::new(false));
     let timeout_check = Rc::new(RefCell::new(false));
+    let concurrent_init_edit: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+    let seen_managed_during_check: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
     let user_bindings: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
     let api_rev = Rc::new(RefCell::new(31u64));
 
     let make_host = || {
         let calls = Rc::clone(&calls);
         let fail_check = Rc::clone(&fail_check);
+        let diag_only_error = Rc::clone(&diag_only_error);
         let timeout_check = Rc::clone(&timeout_check);
+        let concurrent_init_edit = Rc::clone(&concurrent_init_edit);
+        let seen_managed_during_check = Rc::clone(&seen_managed_during_check);
         let user_bindings = Rc::clone(&user_bindings);
         let api_rev = Rc::clone(&api_rev);
         let managed_ref = managed.clone();
+        let config_ref = config.clone();
         move |args: &[&str]| -> io::Result<RexOutput> {
             calls.borrow_mut().push(args.join(" "));
             match args {
@@ -570,11 +564,24 @@ fn setup_rex_install_rerun_conflict_rollback_and_uninstall() {
                     })
                 }
                 ["config", "check"] => {
+                    *seen_managed_during_check.borrow_mut() = fs::read_to_string(&managed_ref).ok();
+                    if let Some(edit) = concurrent_init_edit.borrow_mut().take() {
+                        fs::write(&config_ref, edit).unwrap();
+                    }
                     if *timeout_check.borrow() {
                         Err(io::Error::new(
                             io::ErrorKind::TimedOut,
                             "rex config check timed out",
                         ))
+                    } else if *diag_only_error.borrow() {
+                        // Exit 0 (`ok: true`) with an error diagnostic in JSON must still trigger rollback.
+                        Ok(RexOutput {
+                            ok: true,
+                            stdout:
+                                r#"{"diagnostics":[{"severity":"error","message":"zero-exit error"}]}"#
+                                    .into(),
+                            stderr: String::new(),
+                        })
                     } else if *fail_check.borrow() {
                         Ok(RexOutput {
                             ok: false,
@@ -640,10 +647,15 @@ fn setup_rex_install_rerun_conflict_rollback_and_uninstall() {
     assert_eq!(fs::read_to_string(&config).unwrap(), initial_user_init);
     *api_rev.borrow_mut() = 31;
 
-    // 3. Key conflict in user's init.lua refused cleanly (even with different modifier order).
-    user_bindings
-        .borrow_mut()
-        .push(r#"{"keys":["alt+f"],"action":"pane.find","source":"init.lua:4"}"#.into());
+    // 3. Key conflicts refused cleanly:
+    //    - modifier alias (`option+f` collides with default `alt+f`)
+    //    - reversed modifier order (`shift+alt+f` collides with default `alt+shift+f`)
+    //    - unrelated file named `herdr-file-viewer.lua` in another directory is NOT exempted on
+    //      first install!
+    user_bindings.borrow_mut().push(
+        r#"{"keys":["option+f"],"action":"pane.find","source":"/dotfiles/plugins/herdr-file-viewer.lua:4"}"#
+            .into(),
+    );
     let err = run_with(
         &SetupRexArgs::default(),
         &config,
@@ -653,9 +665,33 @@ fn setup_rex_install_rerun_conflict_rollback_and_uninstall() {
         &mut Vec::new(),
     )
     .unwrap_err();
-    assert!(err.to_string().contains("alt+f is already bound"));
-    assert!(err.to_string().contains("--split-key"));
+    assert!(err.to_string().contains("alt+f is already bound"), "{err}");
+    assert!(err.to_string().contains("--split-key"), "{err}");
     assert!(!managed.exists());
+
+    user_bindings
+        .borrow_mut()
+        .push(r#"{"keys":["shift+alt+f"],"action":"pane.tab","source":"init.lua:7"}"#.into());
+    let err = run_with(
+        &SetupRexArgs {
+            split_key: Some("alt+v".into()),
+            ..Default::default()
+        },
+        &config,
+        &bin,
+        &mut make_host(),
+        &mut Vec::new(),
+        &mut Vec::new(),
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("alt+shift+f is already bound"),
+        "{err}"
+    );
+    assert!(err.to_string().contains("--tab-key"), "{err}");
+    assert!(!managed.exists());
+    // Clear the tab conflict so we can test custom overrides cleanly below.
+    user_bindings.borrow_mut().pop();
 
     // 4. First-time install rollback when `config check` returns Err (timeout): init.lua restored!
     *timeout_check.borrow_mut() = true;
@@ -683,13 +719,16 @@ fn setup_rex_install_rerun_conflict_rollback_and_uninstall() {
     );
     *timeout_check.borrow_mut() = false;
 
-    // 5. Override conflicting key with `--split-key alt+v` succeeds, writes managed Lua + init.lua,
-    // and reloads Rex.
+    // 5. Override keys (`--split-key`, `--tab-key`, `--at-key`, AND `--at-tab-key none`) succeeds,
+    // writes managed Lua + init.lua, and reloads Rex.
     calls.borrow_mut().clear();
     let mut out = Vec::new();
     run_with(
         &SetupRexArgs {
             split_key: Some("alt+v".into()),
+            tab_key: Some("alt+g".into()),
+            at_key: Some("alt+p".into()),
+            at_tab_key: Some("none".into()),
             ..Default::default()
         },
         &config,
@@ -701,21 +740,56 @@ fn setup_rex_install_rerun_conflict_rollback_and_uninstall() {
     .unwrap();
     let summary = String::from_utf8(out).unwrap();
     assert!(summary.contains("alt+v split"), "{summary}");
-    assert!(summary.contains("alt+shift+f window"), "{summary}");
+    assert!(summary.contains("alt+g window"), "{summary}");
+    assert!(summary.contains("alt+p open at"), "{summary}");
+    assert!(!summary.contains("open at (window)"), "{summary}");
     assert_eq!(
         calls.borrow().as_slice(),
         &["version", "keymap --json", "config check", "config reload",],
         "normal setup must run config check then config reload"
     );
     let managed_v1 = fs::read_to_string(&managed).unwrap();
-    // Verify all 4 bindings AND each individual `rex.action{ ... }` block body so swapping
-    // placements or deleting an action body fails this test immediately.
+    // Verify bindings (with disabled at_tab_key omitted!) AND every Lua helper/action body.
     assert!(managed_v1.contains("rex.bind(\"alt+v\", \"file_viewer_split\")"));
-    assert!(managed_v1.contains("rex.bind(\"alt+shift+f\", \"file_viewer_tab\")"));
-    assert!(managed_v1.contains("rex.bind(\"alt+d\", \"file_viewer_at\")"));
-    assert!(managed_v1.contains("rex.bind(\"alt+shift+d\", \"file_viewer_at_tab\")"));
+    assert!(managed_v1.contains("rex.bind(\"alt+g\", \"file_viewer_tab\")"));
+    assert!(managed_v1.contains("rex.bind(\"alt+p\", \"file_viewer_at\")"));
+    assert!(
+        !managed_v1.contains("file_viewer_at_tab\")\n"),
+        "disabled --at-tab-key none must omit rex.bind for file_viewer_at_tab"
+    );
     assert!(managed_v1.contains("if w.label == VIEWER_LABEL then"));
-    assert!(managed_v1.contains("local neutral = home_dir()"));
+
+    let fn_block = |header: &str| -> String {
+        let start = managed_v1
+            .find(header)
+            .unwrap_or_else(|| panic!("missing Lua helper {header}"));
+        let rest = &managed_v1[start..];
+        let end = rest.find("\nend\n").unwrap_or(rest.len());
+        rest[..end].to_string()
+    };
+    let viewer_block_fn = fn_block("local function viewer_block(");
+    assert!(
+        viewer_block_fn.contains("opts.cwd = neutral"),
+        "{viewer_block_fn}"
+    );
+    assert!(
+        viewer_block_fn.contains("opts.env = env"),
+        "{viewer_block_fn}"
+    );
+
+    let picker_fn = fn_block("local function open_picker_layer(");
+    assert!(
+        picker_fn.contains("HERDR_FILE_VIEWER_PICK_PLACEMENT = placement"),
+        "{picker_fn}"
+    );
+    assert!(
+        picker_fn.contains("env.HERDR_FILE_VIEWER_REX_ANCHOR = block_id"),
+        "{picker_fn}"
+    );
+    assert!(
+        picker_fn.contains("{ HFV_BIN, \"--pick-root\" }"),
+        "{picker_fn}"
+    );
 
     let action_block = |name: &str| -> String {
         let marker = format!("name = \"{name}\"");
@@ -777,7 +851,8 @@ fn setup_rex_install_rerun_conflict_rollback_and_uninstall() {
     .unwrap();
     assert_eq!(String::from_utf8(out).unwrap(), "bound\n");
 
-    // 7. Rerun with `--no-reload` preserves recorded `--split-key alt+v` and skips `config reload`.
+    // 7. Rerun with `--no-reload` preserves all 4 recorded shortcuts (including `none`) and skips
+    // `config reload`.
     calls.borrow_mut().clear();
     run_with(
         &SetupRexArgs {
@@ -798,31 +873,19 @@ fn setup_rex_install_rerun_conflict_rollback_and_uninstall() {
         calls.borrow()
     );
 
-    // 8. `config check` error rolls back both files byte-for-byte.
-    let init_before = fs::read_to_string(&config).unwrap();
-    *fail_check.borrow_mut() = true;
+    // 8. `config check` returning `ok: true` with an error diagnostic rolls back the modified
+    // managed file, skips reload, AND preserves a concurrent user edit made to `init.lua` while
+    // `config check` was running (since setup did not modify `init.lua` on this rerun!).
+    let concurrent_edit = format!(
+        "{}\n-- saved while check ran\n",
+        fs::read_to_string(&config).unwrap()
+    );
+    *concurrent_init_edit.borrow_mut() = Some(concurrent_edit.clone());
+    *diag_only_error.borrow_mut() = true;
+    calls.borrow_mut().clear();
     let err = run_with(
         &SetupRexArgs {
-            at_tab_key: Some("none".into()),
-            ..Default::default()
-        },
-        &config,
-        &bin,
-        &mut make_host(),
-        &mut Vec::new(),
-        &mut Vec::new(),
-    )
-    .unwrap_err();
-    assert!(err.to_string().contains("restored previous files"));
-    assert_eq!(fs::read_to_string(&managed).unwrap(), managed_v1);
-    assert_eq!(fs::read_to_string(&config).unwrap(), init_before);
-    *fail_check.borrow_mut() = false;
-
-    // 9. `--uninstall` rollback on `config check` timeout restores both files.
-    *timeout_check.borrow_mut() = true;
-    let err = run_with(
-        &SetupRexArgs {
-            uninstall: true,
+            at_tab_key: Some("alt+k".into()),
             ..Default::default()
         },
         &config,
@@ -833,9 +896,54 @@ fn setup_rex_install_rerun_conflict_rollback_and_uninstall() {
     )
     .unwrap_err();
     assert!(err.to_string().contains("restored previous files"), "{err}");
+    assert!(
+        seen_managed_during_check
+            .borrow()
+            .as_deref()
+            .is_some_and(|s| s.contains("rex.bind(\"alt+k\", \"file_viewer_at_tab\")")),
+        "new key must actually have been written before config check rejected it"
+    );
     assert_eq!(fs::read_to_string(&managed).unwrap(), managed_v1);
-    assert_eq!(fs::read_to_string(&config).unwrap(), init_before);
+    assert_eq!(
+        fs::read_to_string(&config).unwrap(),
+        concurrent_edit,
+        "rollback must not clobber concurrent edits to an untouched init.lua"
+    );
+    assert!(
+        !calls.borrow().iter().any(|c| c == "config reload"),
+        "failed diagnostic check must not reload Rex"
+    );
+    *diag_only_error.borrow_mut() = false;
+
+    // 9. `--uninstall` rollback on zero-exit error diagnostic (`ok: true`) AND timeout restores
+    // both files without calling reload.
+    let init_before = fs::read_to_string(&config).unwrap();
+    for (use_timeout, use_diag) in [(false, true), (true, false)] {
+        *timeout_check.borrow_mut() = use_timeout;
+        *diag_only_error.borrow_mut() = use_diag;
+        calls.borrow_mut().clear();
+        let err = run_with(
+            &SetupRexArgs {
+                uninstall: true,
+                ..Default::default()
+            },
+            &config,
+            &bin,
+            &mut make_host(),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("restored previous files"), "{err}");
+        assert_eq!(fs::read_to_string(&managed).unwrap(), managed_v1);
+        assert_eq!(fs::read_to_string(&config).unwrap(), init_before);
+        assert!(
+            !calls.borrow().iter().any(|c| c == "config reload"),
+            "failed uninstall check must not reload Rex"
+        );
+    }
     *timeout_check.borrow_mut() = false;
+    *diag_only_error.borrow_mut() = false;
 
     // 10. `--uninstall` removes managed module and ONLY our require line, preserving user config,
     // reloads Rex, and `--check` is unbound.
@@ -862,6 +970,10 @@ fn setup_rex_install_rerun_conflict_rollback_and_uninstall() {
         init_after_uninstall.contains("rex.bind(\"alt+t\", \"tsk\")"),
         "uninstall must preserve existing user lines in init.lua: {init_after_uninstall:?}"
     );
+    assert!(
+        init_after_uninstall.contains("-- saved while check ran"),
+        "uninstall must preserve concurrent user lines in init.lua: {init_after_uninstall:?}"
+    );
     assert_eq!(
         calls.borrow().as_slice(),
         &["config check", "config reload"],
@@ -881,6 +993,98 @@ fn setup_rex_install_rerun_conflict_rollback_and_uninstall() {
     )
     .unwrap();
     assert_eq!(String::from_utf8(out).unwrap(), "unbound\n");
+}
+
+#[test]
+fn setup_rex_refuses_unknown_flags_missing_values_and_unmanaged_user_module() {
+    let dir = TempDir::new();
+    let config = dir.path().join("rex/init.lua");
+    let managed = dir.path().join("rex/herdr-file-viewer.lua");
+    let bin = dir.path().join("bin/herdr-file-viewer");
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+
+    // 1. Mistyped flag (`--chek`) and missing value (`--split-key`) produce usage_error and
+    // return Err before making any host call or writing any file.
+    for argv in [
+        vec!["setup", "rex", "--chek"],
+        vec!["setup", "rex", "--split-key"],
+    ] {
+        let CliAction::SetupRex(parsed) = parse_args(argv.clone()) else {
+            panic!("expected SetupRex for {argv:?}");
+        };
+        assert!(
+            parsed.usage_error.is_some(),
+            "expected usage_error for {argv:?}"
+        );
+        let mut called = false;
+        let mut host = |_: &[&str]| -> io::Result<RexOutput> {
+            called = true;
+            unreachable!("host must not be called on usage error")
+        };
+        let err = run_with(
+            &parsed,
+            &config,
+            &bin,
+            &mut host,
+            &mut Vec::new(),
+            &mut Vec::new(),
+        )
+        .unwrap_err();
+        assert!(!called);
+        assert!(!config.exists());
+        assert!(!err.to_string().is_empty());
+    }
+
+    // 2. Valid UTF-8 user-owned `herdr-file-viewer.lua` (without our marker) is refused on BOTH
+    // install and `--uninstall` without modifying either file.
+    let user_init = "-- my init\n";
+    let user_module = "-- hand-written by user\nreturn {}\n";
+    fs::write(&config, user_init).unwrap();
+    fs::write(&managed, user_module).unwrap();
+    let mut host = |args: &[&str]| -> io::Result<RexOutput> {
+        match args {
+            ["version"] => Ok(RexOutput {
+                ok: true,
+                stdout: "rex 1.0.1\napi: revision 31 (supports 0 to 31)\n".into(),
+                stderr: String::new(),
+            }),
+            other => Err(io::Error::other(format!("unexpected: {other:?}"))),
+        }
+    };
+    let install_err = run_with(
+        &SetupRexArgs::default(),
+        &config,
+        &bin,
+        &mut host,
+        &mut Vec::new(),
+        &mut Vec::new(),
+    )
+    .unwrap_err();
+    assert!(
+        install_err.to_string().contains("not managed"),
+        "{install_err}"
+    );
+    assert_eq!(fs::read_to_string(&managed).unwrap(), user_module);
+    assert_eq!(fs::read_to_string(&config).unwrap(), user_init);
+
+    let uninstall_err = run_with(
+        &SetupRexArgs {
+            uninstall: true,
+            ..Default::default()
+        },
+        &config,
+        &bin,
+        &mut host,
+        &mut Vec::new(),
+        &mut Vec::new(),
+    )
+    .unwrap_err();
+    assert!(
+        uninstall_err.to_string().contains("not managed"),
+        "{uninstall_err}"
+    );
+    assert_eq!(fs::read_to_string(&managed).unwrap(), user_module);
+    assert_eq!(fs::read_to_string(&config).unwrap(), user_init);
 }
 
 #[test]
@@ -1041,19 +1245,28 @@ fn setup_rex_cli_binary_honors_no_reload_and_normal_reload() {
 
 #[cfg(unix)]
 #[test]
-fn setup_rex_preserves_private_permissions_and_dotfiles_symlink() {
+fn setup_rex_preserves_private_permissions_dotfiles_symlinks_and_atomic_write() {
+    use std::io::Read;
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     let dir = TempDir::new();
     let dotfiles_init = dir.path().join("dotfiles/rex-init.lua");
+    let dotfiles_mod = dir.path().join("dotfiles/herdr-file-viewer.lua");
     let rex_dir = dir.path().join("config/rex");
     let config = rex_dir.join("init.lua");
+    let managed = rex_dir.join("herdr-file-viewer.lua");
     let bin = dir.path().join("bin/herdr-file-viewer");
     fs::create_dir_all(dotfiles_init.parent().unwrap()).unwrap();
     fs::create_dir_all(&rex_dir).unwrap();
-    fs::write(&dotfiles_init, "-- private dotfiles init\n").unwrap();
+    let original_init = "-- private dotfiles init\n";
+    fs::write(&dotfiles_init, original_init).unwrap();
     fs::set_permissions(&dotfiles_init, fs::Permissions::from_mode(0o600)).unwrap();
     symlink(&dotfiles_init, &config).unwrap();
+
+    // Hold an open file handle to the original inode across setup: an atomic rename replaces the
+    // directory entry with a new inode so the old fd still reads `original_init`, whereas an
+    // in-place rewrite would mutate the bytes seen through this handle.
+    let mut old_fd = fs::File::open(&dotfiles_init).unwrap();
 
     let mut host = |args: &[&str]| -> io::Result<RexOutput> {
         match args {
@@ -1099,6 +1312,11 @@ fn setup_rex_preserves_private_permissions_and_dotfiles_symlink() {
             .is_symlink(),
         "setup rex must preserve symlinked init.lua"
     );
+    // Open fd to pre-update inode still reads the original bytes (proves atomic rename).
+    let mut old_fd_bytes = String::new();
+    old_fd.read_to_string(&mut old_fd_bytes).unwrap();
+    assert_eq!(old_fd_bytes, original_init);
+
     // Target file must have been updated AND retained 0600 permissions.
     let target_body = fs::read_to_string(&dotfiles_init).unwrap();
     assert!(target_body.contains("require(\"herdr-file-viewer\")"));
@@ -1107,7 +1325,7 @@ fn setup_rex_preserves_private_permissions_and_dotfiles_symlink() {
         0o600,
         "init.lua must retain 0600 permissions"
     );
-    // Backup must also be mode 0600.
+    // Backup must be mode 0600 AND hold the exact original bytes.
     let backup = fs::read_dir(&rex_dir)
         .unwrap()
         .filter_map(Result::ok)
@@ -1118,6 +1336,292 @@ fn setup_rex_preserves_private_permissions_and_dotfiles_symlink() {
         0o600,
         "backup must be 0600"
     );
+    assert_eq!(
+        fs::read_to_string(backup.path()).unwrap(),
+        original_init,
+        "backup must contain the exact original init.lua bytes"
+    );
+
+    // Symlinked managed module: a failed uninstall must restore the symlink itself (not detach
+    // it into a regular file).
+    let managed_body = fs::read_to_string(&managed).unwrap();
+    fs::write(&dotfiles_mod, &managed_body).unwrap();
+    fs::remove_file(&managed).unwrap();
+    symlink(&dotfiles_mod, &managed).unwrap();
+    let mut fail_host = |args: &[&str]| -> io::Result<RexOutput> {
+        match args {
+            ["config", "check"] => Ok(RexOutput {
+                ok: false,
+                stdout: r#"{"diagnostics":[{"severity":"error","message":"boom"}]}"#.into(),
+                stderr: String::new(),
+            }),
+            other => Err(io::Error::other(format!("unexpected: {other:?}"))),
+        }
+    };
+    let err = run_with(
+        &SetupRexArgs {
+            uninstall: true,
+            ..Default::default()
+        },
+        &config,
+        &bin,
+        &mut fail_host,
+        &mut Vec::new(),
+        &mut Vec::new(),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("restored previous files"), "{err}");
+    assert!(
+        fs::symlink_metadata(&managed)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "failed uninstall must preserve symlinked herdr-file-viewer.lua"
+    );
+    assert_eq!(fs::read_link(&managed).unwrap(), dotfiles_mod);
+
+    // Failed rollback (read-only directory prevents restoring init.lua): error must NOT claim
+    // rollback succeeded and must include the backup path for manual recovery.
+    let mut make_ro_host = |args: &[&str]| -> io::Result<RexOutput> {
+        match args {
+            ["config", "check"] => {
+                // Make dotfiles dir read-only so restoring `dotfiles_init` via atomic rename fails.
+                fs::set_permissions(
+                    dotfiles_init.parent().unwrap(),
+                    fs::Permissions::from_mode(0o555),
+                )
+                .unwrap();
+                Ok(RexOutput {
+                    ok: false,
+                    stdout: r#"{"diagnostics":[{"severity":"error","message":"boom"}]}"#.into(),
+                    stderr: String::new(),
+                })
+            }
+            other => Err(io::Error::other(format!("unexpected: {other:?}"))),
+        }
+    };
+    let rollback_err = run_with(
+        &SetupRexArgs {
+            uninstall: true,
+            ..Default::default()
+        },
+        &config,
+        &bin,
+        &mut make_ro_host,
+        &mut Vec::new(),
+        &mut Vec::new(),
+    )
+    .unwrap_err();
+    // Restore write permission immediately so TempDir cleanup succeeds.
+    fs::set_permissions(
+        dotfiles_init.parent().unwrap(),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    let msg = rollback_err.to_string();
+    assert!(
+        msg.contains("rollback incomplete") && msg.contains(".hfv-backup-"),
+        "failed rollback must report incomplete recovery and backup path: {msg}"
+    );
+    assert!(
+        !msg.contains("restored previous files"),
+        "failed rollback must not falsely claim previous files were restored: {msg}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn e2e_rex_viewer_wires_z_and_w_to_rex_and_ignores_bare_herdr_bin_path() {
+    use common::{init_repo_with_commit, viewer_command};
+    use expectrl::{Eof, Expect, Session};
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+
+    let repo = TempDir::new();
+    init_repo_with_commit(repo.path());
+    let tools = TempDir::new();
+    let rex_log = tools.path().join("rex.log");
+    let herdr_log = tools.path().join("herdr.log");
+
+    let fake_rex = tools.path().join("fake-rex");
+    fs::write(
+        &fake_rex,
+        format!(
+            "#!/bin/sh\n\
+             printf '%s\\n' \"$*\" >> '{}'\n\
+             case \"$2\" in\n\
+               zoom) exit 0 ;;\n\
+               block)\n\
+                 case \"$3\" in\n\
+                   ls) printf '{{\"blocks\":[{{\"block_id\":\"block:self\",\"flavor\":\"com.superlogical.terminal.shell\",\"placement\":\"placed\"}},{{\"block_id\":\"block:other\",\"flavor\":\"com.superlogical.terminal.shell\",\"placement\":\"placed\"}}]}}\\n' ;;\n\
+                   call) printf '{{\"records\":[]}}\\n' ;;\n\
+                 esac ;;\n\
+             esac\n",
+            rex_log.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_rex, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let fake_herdr = tools.path().join("fake-herdr");
+    fs::write(
+        &fake_herdr,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n",
+            herdr_log.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_herdr, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut cmd = viewer_command(repo.path());
+    cmd.env("REX_SESSION", "session:e2e-rex")
+        .env("REX_BLOCK", "block:self")
+        .env("REX_BIN", &fake_rex)
+        // Bare HERDR_BIN_PATH must NOT steal the host away from Rex.
+        .env("HERDR_BIN_PATH", &fake_herdr);
+
+    let mut s = Session::spawn(cmd).expect("spawn viewer in pty");
+    s.set_expect_timeout(Some(Duration::from_secs(15)));
+    s.expect("seed.txt").expect("tree renders");
+    // Z zooms on, Z zooms off, W queries Rex blocks, q closes picker, q quits.
+    s.send("Z").unwrap();
+    std::thread::sleep(Duration::from_millis(150));
+    s.send("Z").unwrap();
+    std::thread::sleep(Duration::from_millis(150));
+    s.send("W").unwrap();
+    s.expect("Switch").expect("worktree picker opens");
+    s.send("q").unwrap();
+    std::thread::sleep(Duration::from_millis(150));
+    s.send("q").unwrap();
+    s.expect(Eof).expect("viewer exits cleanly");
+
+    assert!(
+        !herdr_log.exists(),
+        "bare HERDR_BIN_PATH inside Rex must never invoke herdr"
+    );
+    let logged = fs::read_to_string(&rex_log).expect("rex was invoked");
+    assert!(logged.contains("--autostart=false zoom --on"), "{logged}");
+    assert!(logged.contains("--autostart=false zoom --off"), "{logged}");
+    assert!(
+        logged.contains("--autostart=false block ls --json -s session:e2e-rex"),
+        "{logged}"
+    );
+    assert!(
+        logged.contains("-b block:other"),
+        "other block must be queried: {logged}"
+    );
+    assert!(
+        !logged.contains("block:self"),
+        "viewer must never query its own REX_BLOCK: {logged}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn e2e_rex_pick_root_passes_anchor_neutral_cwd_root_and_file() {
+    use common::{canon, viewer_command};
+    use expectrl::{Eof, Expect, Session};
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+
+    let home = TempDir::new();
+    let proj = home.path().join("proj-rex");
+    fs::create_dir_all(&proj).unwrap();
+    fs::write(proj.join("notes.md"), "# hi\n").unwrap();
+    let tools = TempDir::new();
+    let split_out = tools.path().join("split-argv.txt");
+    let tab_out = tools.path().join("tab-argv.txt");
+
+    let make_fake_rex = |name: &str, out: &Path| {
+        let bin = tools.path().join(name);
+        fs::write(
+            &bin,
+            format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n", out.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        bin
+    };
+
+    // 1. Split placement picking a file: must pass -b <origin>, --cwd <home>, ROOT, and OPEN.
+    let fake_rex_split = make_fake_rex("fake-rex-split", &split_out);
+    let mut cmd = viewer_command(home.path());
+    cmd.arg("--pick-root")
+        .env("HOME", home.path())
+        .env("REX_SESSION", "session:e2e")
+        .env("REX_BLOCK", "block:picker-layer")
+        .env("REX_BIN", &fake_rex_split)
+        .env("HERDR_FILE_VIEWER_REX_ANCHOR", "block:origin")
+        .env_remove("HERDR_FILE_VIEWER_PICK_PLACEMENT");
+    let mut s = Session::spawn(cmd).expect("spawn --pick-root split");
+    s.set_expect_timeout(Some(Duration::from_secs(15)));
+    s.expect("viewer").expect("picker renders");
+    s.send("proj-rex/notes.md\r").unwrap();
+    s.expect(Eof).expect("picker exits after split handoff");
+
+    let split_lines: Vec<String> = fs::read_to_string(&split_out)
+        .expect("rex split invoked")
+        .lines()
+        .map(str::to_string)
+        .collect();
+    let root_canon = canon(&proj);
+    let file_canon = canon(&proj.join("notes.md"));
+    assert_eq!(split_lines[0], "--autostart=false");
+    assert_eq!(split_lines[1], "split");
+    assert!(
+        split_lines.windows(2).any(|w| w == ["-b", "block:origin"]),
+        "{split_lines:?}"
+    );
+    assert!(
+        split_lines
+            .windows(2)
+            .any(|w| w == ["--cwd", &home.path().to_string_lossy()]),
+        "{split_lines:?}"
+    );
+    assert!(
+        split_lines.contains(&format!("HERDR_FILE_VIEWER_ROOT={}", root_canon.display())),
+        "{split_lines:?}"
+    );
+    assert!(
+        split_lines.contains(&format!("HERDR_FILE_VIEWER_OPEN={}", file_canon.display())),
+        "{split_lines:?}"
+    );
+
+    // 2. Tab (window) placement: must invoke `rex run` with neutral --cwd and ROOT, no `-b`.
+    let fake_rex_tab = make_fake_rex("fake-rex-tab", &tab_out);
+    let mut cmd = viewer_command(home.path());
+    cmd.arg("--pick-root")
+        .env("HOME", home.path())
+        .env("REX_SESSION", "session:e2e")
+        .env("REX_BLOCK", "block:picker-layer")
+        .env("REX_BIN", &fake_rex_tab)
+        .env("HERDR_FILE_VIEWER_REX_ANCHOR", "block:origin")
+        .env("HERDR_FILE_VIEWER_PICK_PLACEMENT", "tab");
+    let mut s = Session::spawn(cmd).expect("spawn --pick-root tab");
+    s.set_expect_timeout(Some(Duration::from_secs(15)));
+    s.expect("viewer").expect("picker renders");
+    s.send("proj-rex\r").unwrap();
+    s.expect(Eof).expect("picker exits after tab handoff");
+
+    let tab_lines: Vec<String> = fs::read_to_string(&tab_out)
+        .expect("rex run invoked")
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(tab_lines[0], "--autostart=false");
+    assert_eq!(tab_lines[1], "run");
+    assert!(!tab_lines.contains(&"-b".to_string()), "{tab_lines:?}");
+    assert!(
+        tab_lines
+            .windows(2)
+            .any(|w| w == ["--cwd", &home.path().to_string_lossy()]),
+        "{tab_lines:?}"
+    );
+    assert!(
+        tab_lines.contains(&format!("HERDR_FILE_VIEWER_ROOT={}", root_canon.display())),
+        "{tab_lines:?}"
+    );
 }
 
 #[test]
@@ -1126,12 +1630,7 @@ fn print_root_binary_flag_resolves_git_worktree_toplevel() {
     let repo = dir.path().join("repo");
     let sub = repo.join("a/b/c");
     fs::create_dir_all(&sub).unwrap();
-    let init = Command::new("git")
-        .args(["init", "-q", "-b", "main"])
-        .current_dir(&repo)
-        .status()
-        .unwrap();
-    assert!(init.success());
+    git(&repo, &["init", "-q", "-b", "main"]);
 
     let out = Command::new(env!("CARGO_BIN_EXE_herdr-file-viewer"))
         .args(["--print-root", sub.to_str().unwrap()])

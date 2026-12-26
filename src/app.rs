@@ -2557,6 +2557,14 @@ mod tests {
             serde_json::from_str::<serde_json::Value>(&body).is_ok(),
             "embedded markdown style must be valid JSON"
         );
+        // Stale cached palette from an older version must be refreshed to EMBEDDED_MARKDOWN_STYLE.
+        std::fs::write(&path, r#"{"stale":true}"#).unwrap();
+        let refreshed = embedded_style_path(Some(&dir)).expect("refreshes stale cache file");
+        assert_eq!(refreshed, path);
+        assert_eq!(
+            std::fs::read_to_string(&refreshed).unwrap(),
+            EMBEDDED_MARKDOWN_STYLE
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2685,8 +2693,19 @@ mod tests {
         let root = tmp("attach-host");
         std::fs::write(root.join("a.txt"), "hi\n").unwrap();
         // Initialize git so `W` runs the Rex overlay query and proves REX_SESSION vs REX_BLOCK
-        // are not swapped!
-        let _ = std::process::Command::new("git")
+        // are not swapped! Scrub repo-redirecting env vars so git hooks/worktree vars never hijack it.
+        let mut git_cmd = std::process::Command::new("git");
+        for var in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_COMMON_DIR",
+            "GIT_INDEX_FILE",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_CONFIG",
+        ] {
+            git_cmd.env_remove(var);
+        }
+        let _ = git_cmd
             .args(["init", "-q", "-b", "main"])
             .current_dir(&root)
             .status();

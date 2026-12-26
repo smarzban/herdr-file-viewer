@@ -119,6 +119,14 @@ pub struct RealRexRunner {
 }
 
 impl RealRexRunner {
+    fn build_command(program: &OsString, args: &[&str]) -> Command {
+        let mut command = Command::new(program);
+        crate::proc::in_launch_dir(&mut command)
+            .arg("--autostart=false")
+            .args(args);
+        command
+    }
+
     fn exec(
         &self,
         program: &OsString,
@@ -130,10 +138,7 @@ impl RealRexRunner {
             (a, b) => a.or(b),
         };
         let started = Instant::now();
-        let mut command = Command::new(program);
-        crate::proc::in_launch_dir(&mut command)
-            .arg("--autostart=false")
-            .args(args);
+        let mut command = Self::build_command(program, args);
         let captured = crate::proc::capture(&mut command, u64::MAX, &|| {
             effective.is_some_and(|t| started.elapsed() >= t)
         })
@@ -444,6 +449,9 @@ pub fn worktree_overlay(
     worktrees: &[Worktree],
     agents: &[RexAgentPane],
 ) -> (Vec<Option<String>>, Option<PathBuf>) {
+    if agents.is_empty() {
+        return (vec![None; worktrees.len()], None);
+    }
     let canon_wts: Vec<(usize, PathBuf)> = worktrees
         .iter()
         .enumerate()
@@ -514,25 +522,27 @@ pub fn query_worktree_overlay(
     session_id: Option<&str>,
     our_block_id: Option<&str>,
 ) -> (Vec<Option<String>>, Option<PathBuf>) {
-    query_worktree_overlay_with_budget(
+    query_worktree_overlay_with_clock(
         rex,
         worktrees,
         session_id,
         our_block_id,
         OVERLAY_TOTAL_BUDGET,
+        &Instant::now,
     )
 }
 
-fn query_worktree_overlay_with_budget(
+fn query_worktree_overlay_with_clock(
     rex: &dyn RexCli,
     worktrees: &[Worktree],
     session_id: Option<&str>,
     our_block_id: Option<&str>,
     budget: Duration,
+    now: &dyn Fn() -> Instant,
 ) -> (Vec<Option<String>>, Option<PathBuf>) {
-    let deadline = Instant::now() + budget;
+    let deadline = now() + budget;
     let remaining = |deadline: Instant| {
-        let left = deadline.saturating_duration_since(Instant::now());
+        let left = deadline.saturating_duration_since(now());
         (!left.is_zero()).then_some(left)
     };
     let Some(rem) = remaining(deadline) else {
@@ -856,65 +866,171 @@ mod tests {
     }
 
     #[test]
-    fn query_worktree_overlay_skips_pwd_and_later_calls_when_budget_expires() {
-        let mut replies = HashMap::new();
-        replies.insert(
-            "block ls --json".into(),
-            r#"{"blocks":[{"block_id":"block:slow","flavor":"com.superlogical.terminal.shell","placement":"placed"}]}"#.into(),
-        );
-        replies.insert(
-            "block call -b block:slow program_status".into(),
-            r#"{"records":[{"state":"working"}]}"#.into(),
-        );
-        // `process` sleeps past the tiny budget and returns no cwd; `pwd` must NOT be called.
-        struct SlowProcessRex {
-            replies: HashMap<String, String>,
-            calls: RefCell<Vec<Vec<String>>>,
+    fn query_worktree_overlay_shrinks_timeouts_skips_pwd_and_later_blocks_on_expiry() {
+        use std::cell::Cell;
+
+        let t0 = Instant::now();
+        let clock = Cell::new(t0);
+        let budget = Duration::from_millis(1500);
+
+        // Recording RexRunner wired through real LiveRex to prove both shrinking per-call
+        // remaining budgets AND LiveRex::run_json_with_timeout forwarding them to RexRunner.
+        struct ClockRunner<'a> {
+            clock: &'a Cell<Instant>,
+            recorded: RefCell<Vec<(Vec<String>, Option<Duration>)>>,
         }
-        impl RexCli for SlowProcessRex {
-            fn run_json(&self, args: &[&str]) -> io::Result<String> {
-                self.run_json_with_timeout(args, OVERLAY_TOTAL_BUDGET)
+        impl RexRunner for ClockRunner<'_> {
+            fn run(&self, _program: &OsString, _args: &[&str]) -> io::Result<Output> {
+                panic!("overlay must call run_with_timeout, never unbounded run")
             }
-            fn run_json_with_timeout(
+            fn run_with_timeout(
                 &self,
+                _program: &OsString,
                 args: &[&str],
-                _timeout: Duration,
-            ) -> io::Result<String> {
+                timeout: Option<Duration>,
+            ) -> io::Result<Output> {
                 let owned: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-                let key = owned.join(" ");
-                self.calls.borrow_mut().push(owned);
-                if args.last() == Some(&"process") {
-                    std::thread::sleep(Duration::from_millis(25));
-                    return Ok(r#"{"foreground":{}}"#.into());
-                }
-                self.replies
-                    .get(&key)
-                    .cloned()
-                    .ok_or_else(|| io::Error::other(format!("unexpected call: {key}")))
+                self.recorded.borrow_mut().push((owned, timeout));
+                let stdout = match args {
+                    ["block", "ls", "--json"] => {
+                        self.clock
+                            .set(self.clock.get() + Duration::from_millis(400));
+                        r#"{"blocks":[
+                            {"block_id":"block:slow","flavor":"com.superlogical.terminal.shell","placement":"placed"},
+                            {"block_id":"block:second","flavor":"com.superlogical.terminal.shell","placement":"placed"}
+                        ]}"#
+                    }
+                    ["block", "call", "-b", "block:slow", "program_status"] => {
+                        self.clock
+                            .set(self.clock.get() + Duration::from_millis(300));
+                        r#"{"records":[{"state":"working"}]}"#
+                    }
+                    ["block", "call", "-b", "block:slow", "process"] => {
+                        // Exhaust the remaining 800 ms of the 1500 ms budget.
+                        self.clock
+                            .set(self.clock.get() + Duration::from_millis(900));
+                        r#"{"foreground":{}}"#
+                    }
+                    other => panic!("unexpected call after expiry: {other:?}"),
+                };
+                Ok(Output {
+                    status: successful_status(),
+                    stdout: stdout.as_bytes().to_vec(),
+                    stderr: Vec::new(),
+                })
             }
         }
-        let stub = SlowProcessRex {
-            replies,
-            calls: RefCell::new(Vec::new()),
+
+        let runner = ClockRunner {
+            clock: &clock,
+            recorded: RefCell::new(Vec::new()),
         };
+        let live = LiveRex::with_runner("rex", runner);
         let worktrees = vec![wt("/repo/main", true)];
-        let (statuses, preferred) = query_worktree_overlay_with_budget(
-            &stub,
-            &worktrees,
-            None,
-            None,
-            Duration::from_millis(15),
-        );
+        let (statuses, preferred) =
+            query_worktree_overlay_with_clock(&live, &worktrees, None, None, budget, &|| {
+                clock.get()
+            });
         assert_eq!(statuses, vec![None]);
         assert_eq!(preferred, None);
-        assert!(
-            !stub
-                .calls
-                .borrow()
-                .iter()
-                .any(|c| c.last().map(String::as_str) == Some("pwd")),
-            "pwd fallback must not run after budget expires: {:?}",
-            stub.calls.borrow()
+
+        let recorded = live.runner.recorded.borrow();
+        assert_eq!(
+            recorded.len(),
+            3,
+            "must stop after process exhausts budget: {recorded:?}"
         );
+        assert_eq!(recorded[0].1, Some(Duration::from_millis(1500)));
+        assert_eq!(recorded[1].1, Some(Duration::from_millis(1100)));
+        assert_eq!(recorded[2].1, Some(Duration::from_millis(800)));
+        // Neither `pwd` fallback nor `block:second` was queried after expiry.
+        assert!(
+            !recorded
+                .iter()
+                .any(|(c, _)| c.last().map(String::as_str) == Some("pwd"))
+        );
+        assert!(
+            !recorded
+                .iter()
+                .any(|(c, _)| c.contains(&"block:second".to_string()))
+        );
+    }
+
+    fn successful_status() -> std::process::ExitStatus {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            std::process::ExitStatus::from_raw(0)
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::ExitStatusExt;
+            std::process::ExitStatus::from_raw(0)
+        }
+    }
+
+    #[test]
+    fn real_rex_runner_prepends_autostart_false_and_configures_timeouts() {
+        // 1. LiveRex::from_env uses 5s timeout; LiveRex::patient_from_env has no short timeout.
+        assert_eq!(LiveRex::from_env().runner.timeout, Some(REX_TIMEOUT));
+        assert_eq!(LiveRex::patient_from_env().runner.timeout, None);
+
+        // 2. RealRexRunner always prepends `--autostart=false` ahead of caller args.
+        let cmd = RealRexRunner::build_command(&OsString::from("rex"), &["zoom", "--on"]);
+        let args: Vec<&std::ffi::OsStr> = cmd.get_args().collect();
+        assert_eq!(
+            args,
+            vec![
+                std::ffi::OsStr::new("--autostart=false"),
+                std::ffi::OsStr::new("zoom"),
+                std::ffi::OsStr::new("--on"),
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn real_rex_runner_executes_with_autostart_false_and_kills_stalled_child() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("hfv-rex-runner-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Live echo script proves `--autostart=false` is passed as arg 1 at runtime.
+        let echo_bin = dir.join("fake-rex-echo");
+        std::fs::write(&echo_bin, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n").unwrap();
+        std::fs::set_permissions(&echo_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let live = LiveRex::with_runner(
+            echo_bin.into_os_string(),
+            RealRexRunner {
+                timeout: Some(Duration::from_secs(5)),
+            },
+        );
+        let out = live.run_json(&["zoom", "--on"]).unwrap();
+        assert_eq!(out, "--autostart=false\nzoom\n--on\n");
+
+        // 2. Stalled child (60s sleep) is killed and returns TimedOut well below 2s.
+        let stall_bin = dir.join("fake-rex-stall");
+        std::fs::write(&stall_bin, "#!/bin/sh\nexec sleep 60\n").unwrap();
+        std::fs::set_permissions(&stall_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let live_stall = LiveRex::with_runner(
+            stall_bin.into_os_string(),
+            RealRexRunner {
+                timeout: Some(Duration::from_millis(120)),
+            },
+        );
+        let started = Instant::now();
+        let err = live_stall
+            .run_json(&["block", "ls", "--json"])
+            .expect_err("stalled rex must time out");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "timed out too slowly: {:?}",
+            started.elapsed()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

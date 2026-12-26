@@ -74,14 +74,21 @@ pub trait PickerFs {
     fn resolve(&self, path: &Path) -> Option<(PathBuf, bool)>;
 }
 
+/// Resolve the user's home directory from `HOME`, falling back to `USERPROFILE` (standard on
+/// Windows when `HOME` is unset).
+fn resolve_home_with(var_os: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .or_else(|| var_os("USERPROFILE").filter(|h| !h.is_empty()))
+        .map(PathBuf::from)
+}
+
 /// The real filesystem.
 pub struct RealFs;
 
 impl PickerFs for RealFs {
     fn home(&self) -> Option<PathBuf> {
-        std::env::var_os("HOME")
-            .filter(|h| !h.is_empty())
-            .map(PathBuf::from)
+        resolve_home_with(|k| std::env::var_os(k))
     }
 
     fn list_entries(&self, dir: &Path) -> Vec<String> {
@@ -128,7 +135,7 @@ pub fn normalize(input: &str) -> &str {
 /// `None` when the input is already absolute, or names home itself (`~`, `~/`, empty).
 pub fn from_root(input: &str) -> Option<String> {
     let input = normalize(input);
-    if input.starts_with('/') {
+    if input.starts_with('/') || is_windows_drive_abs(input) {
         return None;
     }
     let rest = input
@@ -142,12 +149,21 @@ pub fn from_root(input: &str) -> Option<String> {
     Some(format!("/{rest}"))
 }
 
+/// Whether `input` is a Windows drive-qualified absolute path (`C:\...` or `C:/...`).
+fn is_windows_drive_abs(input: &str) -> bool {
+    let bytes = input.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+}
+
 /// Expand the typed text into a path. `~`, `~/…`, and relative input resolve under `home`;
-/// an absolute path (or one pasted after the prefill, see [`normalize`]) is taken as typed.
-/// `~user` forms are not supported (`Err`).
+/// an absolute path (leading `/`, Windows drive path `C:\…`, or one pasted after the prefill,
+/// see [`normalize`]) is taken as typed. `~user` forms are not supported (`Err`).
 pub fn expand(input: &str, home: Option<&Path>) -> Result<PathBuf, String> {
     let input = normalize(input);
-    if input.starts_with('/') {
+    if input.starts_with('/') || is_windows_drive_abs(input) || Path::new(input).is_absolute() {
         return Ok(PathBuf::from(input));
     }
     let home = home.ok_or_else(|| "cannot find your home directory ($HOME)".to_string())?;
@@ -1599,5 +1615,30 @@ mod tests {
         )
         .unwrap();
         assert_eq!(p.error(), Some("herdr could not open the file viewer"));
+    }
+
+    #[test]
+    fn resolve_home_falls_back_to_userprofile_and_expand_accepts_windows_drive_paths() {
+        use std::ffi::OsString;
+        assert_eq!(
+            resolve_home_with(|k| match k {
+                "HOME" => Some(OsString::from("")),
+                "USERPROFILE" => Some(OsString::from(r"C:\Users\alice")),
+                _ => None,
+            }),
+            Some(PathBuf::from(r"C:\Users\alice"))
+        );
+        assert_eq!(
+            resolve_home_with(|k| match k {
+                "HOME" => Some(OsString::from("/home/alice")),
+                "USERPROFILE" => Some(OsString::from(r"C:\Users\alice")),
+                _ => None,
+            }),
+            Some(PathBuf::from("/home/alice"))
+        );
+        // Drive-qualified Windows paths must resolve even when no home directory is set.
+        assert_eq!(expand(r"C:\repo", None).unwrap(), PathBuf::from(r"C:\repo"));
+        assert_eq!(expand("C:/repo", None).unwrap(), PathBuf::from("C:/repo"));
+        assert_eq!(from_root(r"C:\repo"), None);
     }
 }

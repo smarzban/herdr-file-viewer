@@ -214,7 +214,12 @@ pub fn run_with(
 
     // 3. Query current Rex keymap and reject conflicts with user bindings.
     let keymap_json = rex_ok(host, &["keymap", "--json"])?;
-    check_keymap_conflicts(&keymap_json, &keys)?;
+    check_keymap_conflicts(
+        &keymap_json,
+        &keys,
+        &managed_path,
+        existing_managed.is_some(),
+    )?;
 
     // 4. Prepare new managed file + updated init.lua.
     let new_managed = render_lua(binary, &keys)?;
@@ -238,35 +243,63 @@ pub fn run_with(
         None
     };
 
-    // 5. Write files, validate with `rex config check`, restore byte-for-byte on failure
-    // (including timeouts or spawn errors).
+    // 5. Write files, validate with `rex config check`, and roll back ONLY files this invocation
+    // changed (never overwriting concurrent user edits, and reporting any rollback error + backup
+    // path explicitly).
     if managed_changed {
         write_atomic(&managed_path, &new_managed)?;
     }
     if init_changed && let Err(e) = write_atomic(config_path, &new_init) {
-        restore_file(&managed_path, existing_managed.as_deref());
-        return Err(e);
+        let mut rollback_errs = Vec::new();
+        if managed_changed
+            && let Err(re) = restore_file(
+                &managed_path,
+                Some(&new_managed),
+                existing_managed.as_deref(),
+            )
+        {
+            rollback_errs.push(format!("{}: {re}", managed_path.display()));
+        }
+        return Err(err(format_rollback_error(
+            &format!("could not update {}: {e}", config_path.display()),
+            &rollback_errs,
+            backup.as_deref(),
+        )));
     }
 
-    match host(&["config", "check"]) {
-        Ok(check) if check.ok && !config_check_has_errors(&check.stdout) => {}
-        Ok(check) => {
-            restore_file(&managed_path, existing_managed.as_deref());
-            restore_file(config_path, existing_init.as_deref());
-            return Err(err(format!(
-                "rex config check failed after updating {}; restored previous files:\n{}",
-                config_path.display(),
-                combined_output(&check)
-            )));
+    let check_failure = match host(&["config", "check"]) {
+        Ok(check) if check.ok && !config_check_has_errors(&check.stdout) => None,
+        Ok(check) => Some(format!(
+            "rex config check failed after updating {}:\n{}",
+            config_path.display(),
+            combined_output(&check)
+        )),
+        Err(e) => Some(format!(
+            "rex config check failed to run after updating {}: {e}",
+            config_path.display()
+        )),
+    };
+    if let Some(reason) = check_failure {
+        let mut rollback_errs = Vec::new();
+        if managed_changed
+            && let Err(re) = restore_file(
+                &managed_path,
+                Some(&new_managed),
+                existing_managed.as_deref(),
+            )
+        {
+            rollback_errs.push(format!("{}: {re}", managed_path.display()));
         }
-        Err(e) => {
-            restore_file(&managed_path, existing_managed.as_deref());
-            restore_file(config_path, existing_init.as_deref());
-            return Err(err(format!(
-                "rex config check failed to run after updating {}; restored previous files: {e}",
-                config_path.display()
-            )));
+        if init_changed
+            && let Err(re) = restore_file(config_path, Some(&new_init), existing_init.as_deref())
+        {
+            rollback_errs.push(format!("{}: {re}", config_path.display()));
         }
+        return Err(err(format_rollback_error(
+            &reason,
+            &rollback_errs,
+            backup.as_deref(),
+        )));
     }
 
     // 6. Reload Rex config unless `--no-reload`.
@@ -346,40 +379,63 @@ fn uninstall_with(
         None
     };
 
-    if existing_managed.is_some()
-        && let Err(e) = fs::remove_file(managed_path)
-        && e.kind() != io::ErrorKind::NotFound
-    {
-        return Err(err(format!(
-            "could not remove {}: {e}",
-            managed_path.display()
-        )));
-    }
+    // Move the managed entry aside by rename rather than unlinking upfront so that rolling back
+    // a failed uninstall restores the exact directory entry (including symlinks).
+    let stashed_managed = if existing_managed.is_some() {
+        Some(stash_for_uninstall(managed_path)?)
+    } else {
+        None
+    };
+
     if init_changed
         && let Some(ref content) = new_init
         && let Err(e) = write_atomic(config_path, content)
     {
-        restore_file(managed_path, existing_managed.as_deref());
-        return Err(e);
+        let mut rollback_errs = Vec::new();
+        if let Some(ref stashed) = stashed_managed
+            && let Err(re) = fs::rename(stashed, managed_path)
+        {
+            rollback_errs.push(format!("{}: {re}", managed_path.display()));
+        }
+        return Err(err(format_rollback_error(
+            &format!("could not update {}: {e}", config_path.display()),
+            &rollback_errs,
+            backup.as_deref(),
+        )));
     }
 
-    match host(&["config", "check"]) {
-        Ok(check) if check.ok && !config_check_has_errors(&check.stdout) => {}
-        Ok(check) => {
-            restore_file(managed_path, existing_managed.as_deref());
-            restore_file(config_path, existing_init.as_deref());
-            return Err(err(format!(
-                "rex config check failed after uninstalling; restored previous files:\n{}",
-                combined_output(&check)
-            )));
+    let check_failure = match host(&["config", "check"]) {
+        Ok(check) if check.ok && !config_check_has_errors(&check.stdout) => None,
+        Ok(check) => Some(format!(
+            "rex config check failed after uninstalling:\n{}",
+            combined_output(&check)
+        )),
+        Err(e) => Some(format!(
+            "rex config check failed to run after uninstalling: {e}"
+        )),
+    };
+    if let Some(reason) = check_failure {
+        let mut rollback_errs = Vec::new();
+        if let Some(ref stashed) = stashed_managed
+            && let Err(re) = fs::rename(stashed, managed_path)
+        {
+            rollback_errs.push(format!("{}: {re}", managed_path.display()));
         }
-        Err(e) => {
-            restore_file(managed_path, existing_managed.as_deref());
-            restore_file(config_path, existing_init.as_deref());
-            return Err(err(format!(
-                "rex config check failed to run after uninstalling; restored previous files: {e}"
-            )));
+        if init_changed
+            && let Err(re) =
+                restore_file(config_path, new_init.as_deref(), existing_init.as_deref())
+        {
+            rollback_errs.push(format!("{}: {re}", config_path.display()));
         }
+        return Err(err(format_rollback_error(
+            &reason,
+            &rollback_errs,
+            backup.as_deref(),
+        )));
+    }
+
+    if let Some(stashed) = stashed_managed {
+        let _ = fs::remove_file(stashed);
     }
 
     if !args.no_reload {
@@ -476,7 +532,15 @@ fn invoked_binary_path() -> io::Result<PathBuf> {
 
 fn live_rex_call(args: &[&str]) -> io::Result<RexOutput> {
     let program = crate::rex::resolve_program_from_env();
-    let mut cmd = Command::new(&program);
+    live_rex_call_with(&program, args, SETUP_CALL_TIMEOUT)
+}
+
+fn live_rex_call_with(
+    program: &OsString,
+    args: &[&str],
+    timeout: Duration,
+) -> io::Result<RexOutput> {
+    let mut cmd = Command::new(program);
     cmd.arg("--autostart=false")
         .args(args)
         .stdin(Stdio::null())
@@ -511,17 +575,20 @@ fn live_rex_call(args: &[&str]) -> io::Result<RexOutput> {
     } else {
         let _ = err_tx.send(Vec::new());
     }
-    let deadline = Instant::now() + SETUP_CALL_TIMEOUT;
+    let deadline = Instant::now() + timeout;
     let status = match crate::proc::wait_until(&mut child, deadline) {
         Some(s) => s,
         None => {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(err(format!(
-                "rex {} timed out after {}s",
-                args.join(" "),
-                SETUP_CALL_TIMEOUT.as_secs()
-            )));
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "rex {} timed out after {}s",
+                    args.join(" "),
+                    timeout.as_secs()
+                ),
+            ));
         }
     };
     let stdout = String::from_utf8_lossy(
@@ -592,8 +659,9 @@ pub fn require_min_rex(version_output: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// Canonicalize one Rex key chord so modifier order (`shift+alt+f` vs `alt+shift+f`) compares
-/// identically across duplicate and keymap conflict checks.
+/// Canonicalize one Rex key chord so both modifier order (`shift+alt+f` vs `alt+shift+f`) and
+/// modifier aliases (`option+f` / `opt+f` vs `alt+f`, `control` vs `ctrl`, `cmd`/`meta`/`win` vs
+/// `super`) compare identically across duplicate and keymap conflict checks.
 fn canonicalize_chord(chord: &str) -> Option<String> {
     let lower = chord.to_ascii_lowercase();
     if lower.is_empty() {
@@ -607,14 +675,23 @@ fn canonicalize_chord(chord: &str) -> Option<String> {
         return Some(lower);
     }
     let (mods, base) = parts.split_at(parts.len() - 1);
-    let mut mods: Vec<&str> = mods.to_vec();
+    fn canonical_mod(m: &str) -> &str {
+        match m {
+            "ctrl" | "control" => "ctrl",
+            "alt" | "opt" | "option" => "alt",
+            "shift" => "shift",
+            "super" | "cmd" | "command" | "meta" | "win" => "super",
+            other => other,
+        }
+    }
     let rank = |m: &str| match m {
-        "ctrl" | "control" => 0,
-        "alt" | "opt" | "option" => 1,
+        "ctrl" => 0,
+        "alt" => 1,
         "shift" => 2,
-        "super" | "cmd" | "command" | "meta" | "win" => 3,
+        "super" => 3,
         _ => 4,
     };
+    let mut mods: Vec<&str> = mods.iter().map(|m| canonical_mod(m)).collect();
     mods.sort_by(|a, b| rank(a).cmp(&rank(b)).then(a.cmp(b)));
     mods.push(base[0]);
     Some(mods.join("+"))
@@ -660,7 +737,12 @@ struct KeymapBinding {
     source: Option<String>,
 }
 
-fn check_keymap_conflicts(keymap_json: &str, keys: &KeySet) -> io::Result<()> {
+fn check_keymap_conflicts(
+    keymap_json: &str,
+    keys: &KeySet,
+    managed_path: &Path,
+    has_existing_managed: bool,
+) -> io::Result<()> {
     let parsed: KeymapOutput = serde_json::from_str(keymap_json)
         .map_err(|e| err(format!("could not parse `rex keymap --json`: {e}")))?;
 
@@ -668,7 +750,7 @@ fn check_keymap_conflicts(keymap_json: &str, keys: &KeySet) -> io::Result<()> {
         let Some(want) = requested else { continue };
         for b in &parsed.bindings {
             let source = b.source.as_deref().unwrap_or("");
-            if is_our_source(source) {
+            if has_existing_managed && is_our_source(source, managed_path) {
                 continue;
             }
             let bound = b
@@ -693,9 +775,15 @@ fn check_keymap_conflicts(keymap_json: &str, keys: &KeySet) -> io::Result<()> {
     Ok(())
 }
 
+/// Normalize a path string across `/` and `\` for cross-platform source comparison.
+fn normalize_source_path(s: &str) -> String {
+    s.replace('\\', "/")
+}
+
 /// Whether a Rex keymap `source` string (e.g. `/Users/u/.config/rex/herdr-file-viewer.lua:187`
-/// or `C:\Users\u\AppData\Roaming\rex\herdr-file-viewer.lua:187:1`) refers to our managed file.
-fn is_our_source(source: &str) -> bool {
+/// or `C:\Users\u\AppData\Roaming\rex\herdr-file-viewer.lua:187:1`) refers to our managed file
+/// at `managed_path` (never an unrelated `herdr-file-viewer.lua` in another directory).
+fn is_our_source(source: &str, managed_path: &Path) -> bool {
     // Strip up to two trailing `:<digits>` (`:line` or `:line:col`) suffixes from the right so
     // Windows drive colons (`C:\...`) are never split.
     let mut path_part = source.trim();
@@ -709,10 +797,24 @@ fn is_our_source(source: &str) -> bool {
             break;
         }
     }
-    path_part
-        .rsplit(['/', '\\'])
-        .next()
-        .is_some_and(|name| name == MANAGED_FILE)
+    if path_part.is_empty() {
+        return false;
+    }
+    // Relative bare filename reported by Rex inside its own config dir (no path separator).
+    if !path_part.contains('/') && !path_part.contains('\\') {
+        return path_part == MANAGED_FILE;
+    }
+    // Canonicalize both when present on disk (handles symlinks / `/tmp` vs `/private/tmp`).
+    if let (Ok(a), Ok(b)) = (fs::canonicalize(path_part), fs::canonicalize(managed_path)) {
+        return a == b;
+    }
+    let norm_src = normalize_source_path(path_part);
+    let norm_managed = normalize_source_path(&managed_path.to_string_lossy());
+    if cfg!(windows) {
+        norm_src.eq_ignore_ascii_case(&norm_managed)
+    } else {
+        norm_src == norm_managed
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -1468,14 +1570,74 @@ fn write_atomic(path: &Path, content: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn restore_file(path: &Path, original: Option<&str>) {
+fn stash_for_uninstall(path: &Path) -> io::Result<PathBuf> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static STASH_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(MANAGED_FILE);
+    let pid = std::process::id();
+    for _ in 0..32 {
+        let seq = STASH_SEQ.fetch_add(1, Ordering::Relaxed);
+        let stashed = path.with_file_name(format!(".{name}.{pid}.{seq}.uninstall-tmp"));
+        if stashed.exists() || fs::symlink_metadata(&stashed).is_ok() {
+            continue;
+        }
+        fs::rename(path, &stashed).map_err(|e| {
+            err(format!(
+                "could not stage {} for uninstall: {e}",
+                path.display()
+            ))
+        })?;
+        return Ok(stashed);
+    }
+    Err(err("could not pick a unique uninstall staging path"))
+}
+
+/// Restore `path` to `original` ONLY if `path` still contains `expected_written` (protecting
+/// concurrent user edits made while `rex config check` was running). Propagates I/O errors so
+/// callers never falsely claim rollback succeeded.
+fn restore_file(
+    path: &Path,
+    expected_written: Option<&str>,
+    original: Option<&str>,
+) -> io::Result<()> {
+    if let Some(expected) = expected_written {
+        match fs::read_to_string(path) {
+            Ok(current) if current == expected => {}
+            Ok(_) => {
+                return Err(err(
+                    "file was modified concurrently; skipped rollback to avoid losing edits",
+                ));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
     match original {
-        Some(content) => {
-            let _ = write_atomic(path, content);
+        Some(content) => write_atomic(path, content),
+        None => match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        },
+    }
+}
+
+fn format_rollback_error(reason: &str, rollback_errs: &[String], backup: Option<&Path>) -> String {
+    if rollback_errs.is_empty() {
+        format!("{reason}\nrestored previous files")
+    } else {
+        let mut msg = format!(
+            "{reason}\nrollback incomplete (manual recovery needed): {}",
+            rollback_errs.join("; ")
+        );
+        if let Some(bp) = backup {
+            msg.push_str(&format!("\nbackup of previous init.lua: {}", bp.display()));
         }
-        None => {
-            let _ = fs::remove_file(path);
-        }
+        msg
     }
 }
 
@@ -1511,6 +1673,19 @@ mod tests {
             "modifier order must canonicalize so shift+alt+f matches alt+shift+f"
         );
         assert_eq!(
+            parse_key("option+f", "--split-key").unwrap(),
+            Some("alt+f".into()),
+            "modifier alias option must canonicalize to alt"
+        );
+        assert_eq!(
+            parse_key("opt+shift+f", "--tab-key").unwrap(),
+            Some("alt+shift+f".into())
+        );
+        assert_eq!(
+            parse_key("control+b>cmd+f", "--split-key").unwrap(),
+            Some("ctrl+b>super+f".into())
+        );
+        assert_eq!(
             parse_key("ctrl+b>f", "--split-key").unwrap(),
             Some("ctrl+b>f".into())
         );
@@ -1523,20 +1698,78 @@ mod tests {
     }
 
     #[test]
-    fn is_our_source_handles_unix_and_windows_drive_paths() {
+    fn is_our_source_matches_only_the_managed_path_on_unix_and_windows() {
+        let unix_managed = Path::new("/Users/alice/.config/rex/herdr-file-viewer.lua");
         assert!(is_our_source(
-            "/Users/alice/.config/rex/herdr-file-viewer.lua:187"
+            "/Users/alice/.config/rex/herdr-file-viewer.lua:187",
+            unix_managed
         ));
-        assert!(is_our_source(
-            r"C:\Users\alice\AppData\Roaming\rex\herdr-file-viewer.lua:187"
-        ));
-        assert!(is_our_source(
-            r"C:\Users\alice\AppData\Roaming\rex\herdr-file-viewer.lua:187:12"
+        assert!(is_our_source("herdr-file-viewer.lua:12", unix_managed));
+        // An unrelated file with the same basename in another directory must NOT be exempted.
+        assert!(!is_our_source(
+            "/dotfiles/plugins/herdr-file-viewer.lua:10",
+            unix_managed
         ));
         assert!(!is_our_source(
-            r"C:\Users\alice\AppData\Roaming\rex\init.lua:10"
+            "/Users/alice/.config/rex/tsk.lua:42",
+            unix_managed
         ));
-        assert!(!is_our_source("/Users/alice/.config/rex/tsk.lua:42"));
+
+        let win_managed = Path::new(r"C:\Users\alice\AppData\Roaming\rex\herdr-file-viewer.lua");
+        assert!(is_our_source(
+            r"C:\Users\alice\AppData\Roaming\rex\herdr-file-viewer.lua:187",
+            win_managed
+        ));
+        assert!(is_our_source(
+            r"C:\Users\alice\AppData\Roaming\rex\herdr-file-viewer.lua:187:12",
+            win_managed
+        ));
+        assert!(!is_our_source(
+            r"C:\Users\alice\AppData\Roaming\rex\init.lua:10",
+            win_managed
+        ));
+        assert!(!is_our_source(
+            r"D:\other\herdr-file-viewer.lua:5",
+            win_managed
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn live_rex_call_with_kills_stalled_config_check_within_timeout() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("hfv-setup-timeout-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("entered");
+        let stall_rex = dir.join("fake-rex-stall");
+        fs::write(
+            &stall_rex,
+            format!(
+                "#!/bin/sh\n\
+                 printf 'entered' > '{}'\n\
+                 exec sleep 60\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&stall_rex, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let started = Instant::now();
+        let err = live_rex_call_with(
+            &stall_rex.into_os_string(),
+            &["config", "check"],
+            Duration::from_millis(150),
+        )
+        .expect_err("stalled config check must time out");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "live_rex_call_with waited too long: {:?}",
+            started.elapsed()
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
