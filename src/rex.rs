@@ -37,12 +37,15 @@ pub const BLOCK_ENV: &str = "REX_BLOCK";
 pub const BIN_ENV: &str = "REX_BIN";
 
 /// Whether the process environment indicates it was launched inside a herdr-managed pane or popup.
+///
+/// Deliberately excludes `HERDR_BIN_PATH` alone (which a user could export in a shell profile to
+/// locate the `herdr` binary) so a global binary-path override never misclassifies a Rex or
+/// standalone terminal as a herdr pane.
 pub fn is_herdr_env(get: impl Fn(&str) -> Option<String>) -> bool {
     let non_empty = |k: &str| get(k).is_some_and(|v| !v.is_empty());
     get("HERDR_ENV").as_deref() == Some("1")
         || non_empty("HERDR_PANE_ID")
         || non_empty("HERDR_PLUGIN_CONTEXT_JSON")
-        || non_empty("HERDR_BIN_PATH")
         || non_empty("HERDR_PLUGIN_CONFIG_DIR")
 }
 
@@ -650,12 +653,22 @@ mod tests {
         );
         assert_eq!(detect_host(|_| None), DetectedHost::Standalone);
         assert_eq!(
-            detect_host(|k| (k == "HERDR_BIN_PATH").then(|| "/usr/local/bin/herdr".into())),
-            DetectedHost::Herdr
-        );
-        assert_eq!(
             detect_host(|k| (k == "HERDR_PLUGIN_CONFIG_DIR").then(|| "/tmp/cfg".into())),
             DetectedHost::Herdr
+        );
+        // HERDR_BIN_PATH alone (a binary location override) must NOT claim a standalone or Rex
+        // terminal as a herdr pane.
+        assert_eq!(
+            detect_host(|k| (k == "HERDR_BIN_PATH").then(|| "/usr/local/bin/herdr".into())),
+            DetectedHost::Standalone
+        );
+        assert_eq!(
+            detect_host(|k| match k {
+                "HERDR_BIN_PATH" => Some("/usr/local/bin/herdr".into()),
+                "REX_SESSION" => Some("session:1".into()),
+                _ => None,
+            }),
+            DetectedHost::Rex
         );
         assert_eq!(
             detect_host(|k| (k == "HERDR_ENV").then(|| "0".into())),

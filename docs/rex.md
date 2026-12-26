@@ -72,6 +72,6 @@ herdr-file-viewer setup rex --uninstall
 - **Rex config path:** uses `$REX_CONFIG` if set, else `$XDG_CONFIG_HOME/rex/init.lua` /
   `~/.config/rex/init.lua` (or `%APPDATA%\rex\init.lua` on Windows).
 - **Host isolation:** the viewer only talks to `herdr` when launched inside herdr (`HERDR_ENV=1`,
-  `HERDR_PANE_ID`, `HERDR_PLUGIN_CONTEXT_JSON`, `HERDR_BIN_PATH`, or `HERDR_PLUGIN_CONFIG_DIR`)
+  `HERDR_PANE_ID`, `HERDR_PLUGIN_CONTEXT_JSON`, or `HERDR_PLUGIN_CONFIG_DIR`)
   and only talks to `rex` when launched inside Rex (`REX_SESSION` or `REX_BLOCK`), so running both
   on the same machine never cross-talks.

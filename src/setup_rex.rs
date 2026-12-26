@@ -882,19 +882,31 @@ fn remove_require_lines(init: &str) -> String {
 /// Find `(start, end)` byte spans of live, statement-level `require("herdr-file-viewer")` /
 /// `require 'herdr-file-viewer'` calls outside Lua comments and strings across the full file.
 ///
-/// Only matches calls at statement position (preceded on the line solely by whitespace or `;`),
-/// so value-producing expressions such as `local v = require("herdr-file-viewer")` or
-/// `if false then return require("herdr-file-viewer") end` are left intact.
+/// Tracks Lua statement boundaries across comments and newlines so:
+/// - Leading block comments (`--[[plugins]] require("herdr-file-viewer")`) still match.
+/// - Value-producing expressions — on one line (`local v = require("herdr-file-viewer")`) or
+///   spanning a newline (`local v =\nrequire("herdr-file-viewer")`, `return\nrequire(...)`) — are
+///   left intact.
 fn find_module_require_spans(text: &str) -> Vec<(usize, usize)> {
     let mut spans = Vec::new();
     let bytes = text.as_bytes();
     let mut i = 0usize;
-    let mut line_start = 0usize;
+    // True at start of file, after `;`, or at the start of a new line when the previous token did
+    // not leave an unfinished expression (`=`, `return`, `(`, `,`, binary/unary op). Comments do
+    // not clear `stmt_start`.
+    let mut stmt_start = true;
+    let mut expects_expr = false;
     while i < bytes.len() {
         let tail = &text[i..];
         if bytes[i] == b'\n' {
             i += 1;
-            line_start = i;
+            if !expects_expr {
+                stmt_start = true;
+            }
+            continue;
+        }
+        if matches!(bytes[i], b' ' | b'\t' | b'\r') {
+            i += 1;
             continue;
         }
         if let Some(after) = tail.strip_prefix("--") {
@@ -902,19 +914,13 @@ fn find_module_require_spans(text: &str) -> Vec<(usize, usize)> {
                 Some(level) => level + 2 + long_bracket_end(&after[level + 2..], level),
                 None => after.find('\n').unwrap_or(after.len()),
             };
-            let end = i + 2 + skip;
-            if let Some(last_nl) = text[i..end].rfind('\n') {
-                line_start = i + last_nl + 1;
-            }
-            i = end;
+            i += 2 + skip;
             continue;
         }
         if let Some(level) = long_bracket_level(tail) {
-            let end = i + level + 2 + long_bracket_end(&tail[level + 2..], level);
-            if let Some(last_nl) = text[i..end].rfind('\n') {
-                line_start = i + last_nl + 1;
-            }
-            i = end;
+            i += level + 2 + long_bracket_end(&tail[level + 2..], level);
+            stmt_start = false;
+            expects_expr = false;
             continue;
         }
         if matches!(bytes[i], b'"' | b'\'') {
@@ -935,18 +941,63 @@ fn find_module_require_spans(text: &str) -> Vec<(usize, usize)> {
                 }
                 i += text[i..].chars().next().map_or(1, char::len_utf8);
             }
+            stmt_start = false;
+            expects_expr = false;
             continue;
         }
-        if tail.starts_with("require") {
-            let before_on_line = text[line_start..i].trim_end_matches([' ', '\t']);
-            let at_stmt_start = before_on_line.is_empty() || before_on_line.ends_with(';');
-            if at_stmt_start && let Some(end) = match_module_require_end(text, i) {
-                spans.push((i, end));
+        if bytes[i] == b';' {
+            i += 1;
+            stmt_start = true;
+            expects_expr = false;
+            continue;
+        }
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let ident = &text[start..i];
+            if ident == "require"
+                && stmt_start
+                && let Some(end) = match_module_require_end(text, start)
+            {
+                spans.push((start, end));
                 i = end;
+                stmt_start = false;
+                expects_expr = false;
                 continue;
             }
+            stmt_start = false;
+            expects_expr = matches!(ident, "return" | "and" | "or" | "not");
+            continue;
+        }
+        if matches!(
+            bytes[i],
+            b'=' | b','
+                | b'('
+                | b'{'
+                | b'['
+                | b'+'
+                | b'-'
+                | b'*'
+                | b'/'
+                | b'%'
+                | b'^'
+                | b'#'
+                | b'.'
+                | b':'
+                | b'<'
+                | b'>'
+                | b'~'
+        ) {
+            i += 1;
+            stmt_start = false;
+            expects_expr = true;
+            continue;
         }
         i += tail.chars().next().map_or(1, char::len_utf8);
+        stmt_start = false;
+        expects_expr = false;
     }
     spans
 }
@@ -1525,9 +1576,18 @@ mod tests {
         let after_stmt = "setup(); require(\"herdr-file-viewer\")\n";
         assert_eq!(remove_require_lines(after_stmt), "setup()\n");
 
-        // Value-producing require expressions are NOT statement-level and must remain intact.
+        // Value-producing require expressions (single-line or across newlines) are NOT
+        // statement-level and must remain intact.
         let expr = "if false then local viewer = require(\"herdr-file-viewer\") end\n";
         assert_eq!(remove_require_lines(expr), expr);
+        let multiline_expr = "local viewer =\nrequire(\"herdr-file-viewer\")\n";
+        assert_eq!(remove_require_lines(multiline_expr), multiline_expr);
+
+        // A leading inline block comment before a live statement-level require is still detected
+        // and removed cleanly while leaving the comment intact.
+        let leading_block = "--[[plugins]] require(\"herdr-file-viewer\")\n";
+        assert!(requires_module(leading_block));
+        assert_eq!(remove_require_lines(leading_block), "--[[plugins]] \n");
 
         // Multi-byte UTF-8 outside comments/strings and escaped UTF-8 inside strings must never
         // panic on char boundaries.
