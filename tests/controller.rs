@@ -11852,24 +11852,32 @@ fn flatten_text(t: &ratatui::text::Text) -> String {
         .collect()
 }
 
-/// A Renderers whose markdown command UPPERCASES its stdin (`tr a-z A-Z`). The raw CHANGELOG
-/// has mixed-case `### Added` section headings, so a help body containing the UPPERCASED `### ADDED`
-/// proves the renderer actually ran and its OUTPUT — not the raw embedded text — reached the
-/// overlay (AC-14). A `cat` passthrough could not distinguish "rendered" from a plain `to_text`
-/// of the same string; a transforming command can. (`tr` is POSIX — Linux & macOS.)
+const HELP_UPPERCASE_FIXTURE_NAME: &str = "help_uppercasing_markdown_renderer_fixture";
+const HELP_UPPERCASE_FLAG: &str = "--hfv-help-uppercase";
+
+/// A Renderers whose markdown command UPPERCASES its stdin using this test binary itself (no POSIX
+/// shell dependency). The raw CHANGELOG has mixed-case `### Added` section headings, so a help body
+/// containing the UPPERCASED `### ADDED` proves the renderer actually ran and its OUTPUT — not the
+/// raw embedded text — reached the overlay (AC-14). A `cat` passthrough could not distinguish
+/// "rendered" from a plain `to_text` of the same string; a transforming command can.
 ///
-/// The command is wrapped in `sh -c '…'` and carries a trailing `-w 0` so it mirrors the real glow
-/// command's shape: `open_help` rewrites the `-w` value to the help-box body width
-/// (`with_wrap_width`), and the wrapper makes that flag harmlessly inert (it lands in `sh`'s ignored
-/// positional params `$1 $2`, while the `-c` body reads stdin). This keeps the test exercising the
-/// `-w`-replace path real glow takes, rather than a special-cased command with no `-w`.
+/// Using `current_exe()` avoids spawning MSYS2 `sh` + `tr` on Windows (two Cygwin/MSYS2 processes
+/// that routinely exceeded Help's 200 ms `WHATS_NEW_COMPOSE_TIMEOUT` under CI load). Keeping `-w 0`
+/// after `--` mirrors the real glow command's shape: `open_help` rewrites the `-w` value to the
+/// help-box body width (`with_wrap_width`), and libtest treats everything after `--` as fixture
+/// arguments rather than its own flags.
 fn uppercasing_markdown_renderers() -> Renderers {
     Renderers {
         markdown: vec![
-            "sh".into(),
-            "-c".into(),
-            "tr a-z A-Z".into(),
-            "sh".into(),
+            std::env::current_exe()
+                .expect("controller test binary path")
+                .display()
+                .to_string(),
+            "--exact".into(),
+            HELP_UPPERCASE_FIXTURE_NAME.into(),
+            "--nocapture".into(),
+            "--".into(),
+            HELP_UPPERCASE_FLAG.into(),
             "-w".into(),
             "0".into(),
         ],
@@ -11877,6 +11885,34 @@ fn uppercasing_markdown_renderers() -> Renderers {
         full_diff: vec!["cat".into()],
         syntax: vec!["cat".into()],
         timeout: Duration::from_secs(5),
+    }
+}
+
+#[test]
+fn help_uppercasing_markdown_renderer_fixture() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == HELP_UPPERCASE_FLAG) {
+        use std::io::{Read, Write};
+        let wrap_width = args
+            .windows(2)
+            .find_map(|pair| (pair[0] == "-w").then(|| pair[1].as_str()));
+        assert!(
+            wrap_width
+                .and_then(|w| w.parse::<u16>().ok())
+                .is_some_and(|w| w > 0),
+            "open_help must rewrite -w 0 to a positive wrap width, got {wrap_width:?}"
+        );
+        let mut input = String::new();
+        std::io::stdin()
+            .read_to_string(&mut input)
+            .expect("fixture reads markdown on stdin");
+        let out = input.to_ascii_uppercase();
+        let mut stdout = std::io::stdout().lock();
+        stdout
+            .write_all(out.as_bytes())
+            .expect("fixture writes uppercased markdown");
+        stdout.flush().expect("fixture flushes stdout");
+        std::process::exit(0);
     }
 }
 

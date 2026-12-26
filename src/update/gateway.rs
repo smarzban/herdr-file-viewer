@@ -1243,7 +1243,7 @@ mod tests {
             .stdout(Stdio::piped());
 
         assert!(matches!(
-            discover_with_command(command, Instant::now() + Duration::from_millis(180)),
+            discover_with_command(command, Instant::now() + FAKE_GIT_STARTUP_PATIENCE),
             Source::Available(_)
         ));
     }
