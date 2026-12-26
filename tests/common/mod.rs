@@ -207,6 +207,20 @@ pub fn viewer_command(dir: &Path) -> Command {
     // Tests must never reach the network: disable the once-a-day update check in every spawned
     // viewer (it would otherwise run `git ls-remote` against the real repo).
     cmd.env("HERDR_FILE_VIEWER_NO_UPDATE_CHECK", "1");
+    // Scrub ambient host env vars so e2e tests are hermetic whether cargo test runs inside herdr,
+    // inside Rex, or in a standalone shell. Individual tests re-add the host vars they want.
+    for var in [
+        "HERDR_ENV",
+        "HERDR_PANE_ID",
+        "HERDR_PLUGIN_CONTEXT_JSON",
+        "HERDR_BIN_PATH",
+        "HERDR_PLUGIN_CONFIG_DIR",
+        "REX_SESSION",
+        "REX_BLOCK",
+        "REX_BIN",
+    ] {
+        cmd.env_remove(var);
+    }
     cmd
 }
 

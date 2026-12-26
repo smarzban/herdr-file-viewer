@@ -26,9 +26,14 @@ use std::path::{Path, PathBuf};
 /// What the prompt starts with: the picker resolves from the home directory.
 pub const INITIAL_INPUT: &str = "~/";
 
-/// Env var the launcher (`scripts/open-file-viewer-at.sh`) sets on the popup to say where the
-/// viewer opens: `tab` for a new tab; anything else (or unset) for a split.
+/// Env var the launcher (`scripts/open-file-viewer-at.sh` / Rex Lua actions) sets on the popup to
+/// say where the viewer opens: `tab` for a new tab/window; anything else (or unset) for a split.
 pub const PLACEMENT_ENV: &str = "HERDR_FILE_VIEWER_PICK_PLACEMENT";
+
+/// Env var Rex's Lua launcher sets on the floating `--pick-root` layer naming the originating
+/// block id, so `rex split -b <anchor>` places the new viewer beside the calling pane rather than
+/// splitting inside the floating layer.
+pub const REX_ANCHOR_ENV: &str = "HERDR_FILE_VIEWER_REX_ANCHOR";
 
 /// Where the picked viewer opens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,14 +74,21 @@ pub trait PickerFs {
     fn resolve(&self, path: &Path) -> Option<(PathBuf, bool)>;
 }
 
+/// Resolve the user's home directory from `HOME`, falling back to `USERPROFILE` (standard on
+/// Windows when `HOME` is unset).
+fn resolve_home_with(var_os: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .or_else(|| var_os("USERPROFILE").filter(|h| !h.is_empty()))
+        .map(PathBuf::from)
+}
+
 /// The real filesystem.
 pub struct RealFs;
 
 impl PickerFs for RealFs {
     fn home(&self) -> Option<PathBuf> {
-        std::env::var_os("HOME")
-            .filter(|h| !h.is_empty())
-            .map(PathBuf::from)
+        resolve_home_with(|k| std::env::var_os(k))
     }
 
     fn list_entries(&self, dir: &Path) -> Vec<String> {
@@ -122,8 +134,12 @@ pub fn normalize(input: &str) -> &str {
 /// The same path read from `/` instead of `~`: `~/private/tmp`, `private/tmp` → `/private/tmp`.
 /// `None` when the input is already absolute, or names home itself (`~`, `~/`, empty).
 pub fn from_root(input: &str) -> Option<String> {
+    from_root_for(input, cfg!(windows))
+}
+
+fn from_root_for(input: &str, windows: bool) -> Option<String> {
     let input = normalize(input);
-    if input.starts_with('/') {
+    if input.starts_with('/') || (windows && is_windows_drive_abs(input)) {
         return None;
     }
     let rest = input
@@ -137,12 +153,28 @@ pub fn from_root(input: &str) -> Option<String> {
     Some(format!("/{rest}"))
 }
 
+/// Whether `input` is a Windows drive-qualified absolute path (`C:\...` or `C:/...`).
+fn is_windows_drive_abs(input: &str) -> bool {
+    let bytes = input.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+}
+
 /// Expand the typed text into a path. `~`, `~/…`, and relative input resolve under `home`;
-/// an absolute path (or one pasted after the prefill, see [`normalize`]) is taken as typed.
-/// `~user` forms are not supported (`Err`).
+/// an absolute path (leading `/`, Windows drive path `C:\…` on Windows, or one pasted after the
+/// prefill, see [`normalize`]) is taken as typed. `~user` forms are not supported (`Err`).
 pub fn expand(input: &str, home: Option<&Path>) -> Result<PathBuf, String> {
+    expand_for(input, home, cfg!(windows))
+}
+
+fn expand_for(input: &str, home: Option<&Path>, windows: bool) -> Result<PathBuf, String> {
     let input = normalize(input);
-    if input.starts_with('/') {
+    if input.starts_with('/')
+        || (windows && is_windows_drive_abs(input))
+        || Path::new(input).is_absolute()
+    {
         return Ok(PathBuf::from(input));
     }
     let home = home.ok_or_else(|| "cannot find your home directory ($HOME)".to_string())?;
@@ -567,6 +599,116 @@ fn opened_tab_id(json: &str) -> Option<String> {
     crate::launch::is_flag_safe(&tab).then_some(tab)
 }
 
+/// The Rex argv that opens a viewer on `target`, placed per `placement`.
+///
+/// Verified against Rex 1.0.1 (`rex split --help` and `rex run --help`):
+/// - Split: `split --shell=none --split <right|below> [-b <anchor>] [--cwd <neutral>]
+///   --label Files --env HERDR_FILE_VIEWER_ROOT=<root> [--env HERDR_FILE_VIEWER_OPEN=<file>]
+///   -- <exe>`
+/// - Tab (Rex window): `run --shell=none [--cwd <neutral>] --label Files
+///   --env HERDR_FILE_VIEWER_ROOT=<root> [--env HERDR_FILE_VIEWER_OPEN=<file>] -- <exe>`
+///
+/// `--shell=none` starts `<exe>` directly with no shell parsing. `anchor_block` is passed through
+/// `-b` only when flag-safe. `neutral_cwd` (e.g. `$HOME`) keeps the spawned viewer's initial
+/// `LAUNCH_DIR` out of any untrusted repository (even if `anchor_block` is sitting inside one).
+pub fn open_args_rex(
+    target: &Target,
+    placement: Placement,
+    exe: &Path,
+    anchor_block: Option<&str>,
+    neutral_cwd: Option<&Path>,
+) -> Result<Vec<String>, String> {
+    let utf8 = |p: &Path| {
+        p.to_str()
+            .map(str::to_string)
+            .ok_or_else(|| "path is not valid UTF-8".to_string())
+    };
+    let root = utf8(&target.root)?;
+    let file = target.file.as_deref().map(utf8).transpose()?;
+    let exe_str = utf8(exe)?;
+    let cwd_str = neutral_cwd.map(utf8).transpose()?;
+    let mut args = Vec::new();
+    match placement {
+        Placement::Split(direction) => {
+            let rex_dir = match direction {
+                crate::config::OpenDirection::Right => "right",
+                crate::config::OpenDirection::Down => "below",
+            };
+            args.extend(["split", "--shell=none", "--split", rex_dir].map(String::from));
+            if let Some(anchor) =
+                anchor_block.filter(|s| !s.is_empty() && crate::launch::is_flag_safe(s))
+            {
+                args.push("-b".to_string());
+                args.push(anchor.to_string());
+            }
+        }
+        Placement::Tab => {
+            args.extend(["run", "--shell=none"].map(String::from));
+        }
+    }
+    if let Some(cwd) = cwd_str {
+        args.push("--cwd".to_string());
+        args.push(cwd);
+    }
+    args.extend(["--label", TAB_LABEL, "--env"].map(String::from));
+    args.push(format!("{}={root}", crate::host::ROOT_ENV));
+    if let Some(file) = file {
+        args.push("--env".to_string());
+        args.push(format!("{}={file}", crate::open_target::OPEN_ENV));
+    }
+    args.push("--".to_string());
+    args.push(exe_str);
+    Ok(args)
+}
+
+/// Ask Rex to open the viewer on `target` in a new split or window (tab).
+pub fn open_viewer_rex(
+    rex: &dyn crate::rex::RexCli,
+    target: &Target,
+    placement: Placement,
+    exe: &Path,
+    anchor_block: Option<&str>,
+    neutral_cwd: Option<&Path>,
+) -> Result<(), String> {
+    let args = open_args_rex(target, placement, exe, anchor_block, neutral_cwd)?;
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    rex.run(&args)
+        .map_err(|_| "Rex could not open the file viewer".to_string())
+}
+
+/// Dispatch opening `target` to the active multiplexer host (herdr or Rex).
+///
+/// Outside both hosts (`Standalone`), returns an error instead of talking to an unrelated
+/// background herdr server.
+#[allow(clippy::too_many_arguments)]
+pub fn open_viewer_for_host(
+    host: crate::rex::DetectedHost,
+    herdr: &dyn HerdrCli,
+    rex: &dyn crate::rex::RexCli,
+    target: &Target,
+    placement: Placement,
+    exe: &Path,
+    anchor_block: Option<&str>,
+    neutral_cwd: Option<&Path>,
+) -> Result<(), String> {
+    match host {
+        crate::rex::DetectedHost::Herdr => open_viewer(herdr, target, placement),
+        crate::rex::DetectedHost::Rex => {
+            open_viewer_rex(rex, target, placement, exe, anchor_block, neutral_cwd)
+        }
+        crate::rex::DetectedHost::Standalone => {
+            Err("--pick-root requires running inside herdr or Rex".to_string())
+        }
+    }
+}
+
+/// Terminal event fed into [`drive_with_opener`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PickerEvent {
+    Key(KeyEvent),
+    Resize,
+}
+
 /// Drive the picker until the user opens a directory or cancels. The loop is split from
 /// [`run`] so a test could drive it with scripted events; `next_key` returns `None` at EOF.
 pub fn drive(
@@ -574,18 +716,38 @@ pub fn drive(
     fs: &dyn PickerFs,
     herdr: &dyn HerdrCli,
     placement: Placement,
-    mut draw: impl FnMut(&RootPicker) -> io::Result<()>,
+    draw: impl FnMut(&RootPicker) -> io::Result<()>,
     mut next_key: impl FnMut() -> io::Result<Option<KeyEvent>>,
+) -> io::Result<()> {
+    drive_with_opener(
+        picker,
+        fs,
+        |target| open_viewer(herdr, target, placement),
+        draw,
+        || Ok(next_key()?.map(PickerEvent::Key)),
+    )
+}
+
+/// Host-agnostic picker loop taking a custom `open` callback (used by both Herdr and Rex).
+pub fn drive_with_opener(
+    picker: &mut RootPicker,
+    fs: &dyn PickerFs,
+    mut open: impl FnMut(&Target) -> Result<(), String>,
+    mut draw: impl FnMut(&RootPicker) -> io::Result<()>,
+    mut next_event: impl FnMut() -> io::Result<Option<PickerEvent>>,
 ) -> io::Result<()> {
     loop {
         draw(picker)?;
-        let Some(key) = next_key()? else {
+        let Some(ev) = next_event()? else {
             return Ok(());
+        };
+        let PickerEvent::Key(key) = ev else {
+            continue;
         };
         match picker.handle_key(key, fs) {
             Outcome::Continue => {}
             Outcome::Cancel => return Ok(()),
-            Outcome::Open(target) => match open_viewer(herdr, &target, placement) {
+            Outcome::Open(target) => match open(&target) {
                 Ok(()) => return Ok(()),
                 Err(e) => picker.set_error(e),
             },
@@ -597,7 +759,6 @@ pub fn drive(
 pub fn run() -> io::Result<()> {
     let mut terminal = ratatui::try_init()?;
     let mut picker = RootPicker::new();
-    let herdr = crate::herdr::LiveHerdr::patient_from_env();
     // The split direction is the same `open_direction` the split launcher honours; the popup gets
     // the plugin's HERDR_PLUGIN_CONFIG_DIR, so the config resolves exactly as it does there.
     let (config, _) = crate::config::load_config_from_env();
@@ -606,17 +767,37 @@ pub fn run() -> io::Result<()> {
         std::env::var(PLACEMENT_ENV).ok().as_deref(),
         eff.open_direction,
     );
-    let outcome = drive(
+    let host = crate::rex::detect_host(|k| std::env::var(k).ok());
+    let herdr = crate::herdr::LiveHerdr::patient_from_env();
+    let rex = crate::rex::LiveRex::patient_from_env();
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("herdr-file-viewer"));
+    let rex_anchor = std::env::var(REX_ANCHOR_ENV).ok();
+    let neutral_cwd = RealFs.home();
+    let outcome = drive_with_opener(
         &mut picker,
         &RealFs,
-        &herdr,
-        placement,
+        |target| {
+            open_viewer_for_host(
+                host,
+                &herdr,
+                &rex,
+                target,
+                placement,
+                &exe,
+                rex_anchor.as_deref(),
+                neutral_cwd.as_deref(),
+            )
+        },
         |p| terminal.draw(|f| draw(f, p, placement)).map(|_| ()),
         || loop {
-            if let Event::Key(key) = event::read()?
-                && key.kind == KeyEventKind::Press
-            {
-                return Ok(Some(key));
+            match event::read()? {
+                Event::Key(key)
+                    if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
+                {
+                    return Ok(Some(PickerEvent::Key(key)));
+                }
+                Event::Resize(_, _) => return Ok(Some(PickerEvent::Resize)),
+                _ => {}
             }
         },
     );
@@ -1445,5 +1626,50 @@ mod tests {
         )
         .unwrap();
         assert_eq!(p.error(), Some("herdr could not open the file viewer"));
+    }
+
+    #[test]
+    fn resolve_home_falls_back_to_userprofile_and_expand_accepts_windows_drive_paths() {
+        use std::ffi::OsString;
+        assert_eq!(
+            resolve_home_with(|k| match k {
+                "HOME" => Some(OsString::from("")),
+                "USERPROFILE" => Some(OsString::from(r"C:\Users\alice")),
+                _ => None,
+            }),
+            Some(PathBuf::from(r"C:\Users\alice"))
+        );
+        assert_eq!(
+            resolve_home_with(|k| match k {
+                "HOME" => Some(OsString::from("/home/alice")),
+                "USERPROFILE" => Some(OsString::from(r"C:\Users\alice")),
+                _ => None,
+            }),
+            Some(PathBuf::from("/home/alice"))
+        );
+        // On Windows, drive-qualified paths resolve directly even when no home directory is set.
+        assert_eq!(
+            expand_for(r"C:\repo", None, true).unwrap(),
+            PathBuf::from(r"C:\repo")
+        );
+        assert_eq!(
+            expand_for("C:/repo", None, true).unwrap(),
+            PathBuf::from("C:/repo")
+        );
+        assert_eq!(from_root_for(r"C:\repo", true), None);
+
+        // On Unix, `C:/repo` is a relative path under `$HOME` (not a Windows drive root), so it
+        // joins onto `home` instead of resolving against the process launch directory.
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                expand_for("C:/repo", Some(Path::new("/home/alice")), false).unwrap(),
+                PathBuf::from("/home/alice/C:/repo")
+            );
+            assert_eq!(
+                from_root_for("C:/repo", false),
+                Some("/C:/repo".to_string())
+            );
+        }
     }
 }

@@ -426,7 +426,7 @@ fn a_herdr_that_hangs_does_not_freeze_the_worktree_picker() {
     std::fs::set_permissions(&herdr, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     let mut cmd = viewer_command(repo.path());
-    cmd.env("HERDR_BIN_PATH", &herdr);
+    cmd.env("HERDR_ENV", "1").env("HERDR_BIN_PATH", &herdr);
     let mut s = Session::spawn(cmd).expect("spawn the viewer in a pty");
     s.set_expect_timeout(Some(Duration::from_secs(30)));
     s.expect("seed.txt").expect("the tree is up");

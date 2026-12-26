@@ -55,8 +55,15 @@ pub enum CliAction {
     /// launcher scripts ask for it so the herdr split goes where `config.toml` says; reading no
     /// stdin and touching no layout, it is safe for them to call on every summon.
     PrintOpenDirection,
+    /// Resolve `path` to its canonical tree root (worktree top level, else directory) and print
+    /// it on one line, then exit. Used by Rex's window launcher for root-aware deduplication.
+    /// `None` when `--print-root` was passed without a directory (prints a usage error instead of
+    /// launching the TUI).
+    PrintRoot(Option<PathBuf>),
     /// Run the root-picker popup (`--pick-root`): ask for a directory, open a viewer tab there.
     PickRoot,
+    /// Configure Rex terminal actions and keybindings (`setup rex [...]`).
+    SetupRex(crate::setup_rex::SetupRexArgs),
     /// Start the TUI; `open` is the raw `--open` value when present (env is layered in `app::run`).
     Run { open: Option<String> },
 }
@@ -78,14 +85,22 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
+    let raw: Vec<String> = args.into_iter().map(|s| s.as_ref().to_string()).collect();
+    if raw.first().map(String::as_str) == Some("setup")
+        && raw.get(1).map(String::as_str) == Some("rex")
+    {
+        return CliAction::SetupRex(parse_setup_rex_args(&raw[2..]));
+    }
+
     let mut open_flag: Option<String> = None;
     let mut launch_tab = false;
     let mut launch = false;
     let mut print_direction = false;
+    let mut print_root: Option<Option<PathBuf>> = None;
     let mut pick_root = false;
-    let mut args = args.into_iter().peekable();
-    while let Some(arg) = args.next() {
-        let arg = arg.as_ref();
+    let mut iter = raw.iter().peekable();
+    while let Some(arg) = iter.next() {
+        let arg = arg.as_str();
         match arg {
             "--launch-decision" => {
                 launch = true;
@@ -98,19 +113,27 @@ where
             "--open-direction" => {
                 print_direction = true;
             }
+            "--print-root" => {
+                if let Some(dir) = iter.peek().filter(|s| !s.is_empty()) {
+                    print_root = Some(Some(PathBuf::from(dir.as_str())));
+                    iter.next();
+                } else {
+                    print_root = Some(None);
+                }
+            }
+            a if let Some(v) = a.strip_prefix("--print-root=") => {
+                print_root = Some((!v.is_empty()).then(|| PathBuf::from(v)));
+            }
             "--pick-root" => {
                 pick_root = true;
             }
             "--open" => {
-                let take = args
+                let take = iter
                     .peek()
-                    .map(|s| {
-                        let s = s.as_ref();
-                        !s.is_empty() && !s.starts_with('-')
-                    })
+                    .map(|s| !s.is_empty() && !s.starts_with('-'))
                     .unwrap_or(false);
                 if take {
-                    open_flag = Some(args.next().unwrap().as_ref().to_string());
+                    open_flag = Some(iter.next().unwrap().clone());
                 }
                 // else: bare `--open` or `--open -something` → no open target
             }
@@ -132,11 +155,74 @@ where
         }
     } else if print_direction {
         CliAction::PrintOpenDirection
+    } else if let Some(dir) = print_root {
+        CliAction::PrintRoot(dir)
     } else if pick_root {
         CliAction::PickRoot
     } else {
         CliAction::Run { open: open_flag }
     }
+}
+
+fn parse_setup_rex_args(rest: &[String]) -> crate::setup_rex::SetupRexArgs {
+    let mut out = crate::setup_rex::SetupRexArgs::default();
+    let mut i = 0;
+    while i < rest.len() {
+        let a = rest[i].as_str();
+        let take_val = |flag: &str, idx: &mut usize| -> Result<String, String> {
+            if let Some(v) = rest.get(*idx + 1) {
+                *idx += 1;
+                Ok(v.clone())
+            } else {
+                Err(format!("{flag} requires a value (e.g. `alt+f` or `none`)"))
+            }
+        };
+        match a {
+            "--check" => out.check = true,
+            "--uninstall" => out.uninstall = true,
+            "--no-reload" => out.no_reload = true,
+            "--split-key" => match take_val("--split-key", &mut i) {
+                Ok(v) => out.split_key = Some(v),
+                Err(e) => {
+                    out.usage_error = Some(e);
+                    break;
+                }
+            },
+            "--tab-key" => match take_val("--tab-key", &mut i) {
+                Ok(v) => out.tab_key = Some(v),
+                Err(e) => {
+                    out.usage_error = Some(e);
+                    break;
+                }
+            },
+            "--at-key" => match take_val("--at-key", &mut i) {
+                Ok(v) => out.at_key = Some(v),
+                Err(e) => {
+                    out.usage_error = Some(e);
+                    break;
+                }
+            },
+            "--at-tab-key" => match take_val("--at-tab-key", &mut i) {
+                Ok(v) => out.at_tab_key = Some(v),
+                Err(e) => {
+                    out.usage_error = Some(e);
+                    break;
+                }
+            },
+            s if let Some(v) = s.strip_prefix("--split-key=") => out.split_key = Some(v.into()),
+            s if let Some(v) = s.strip_prefix("--tab-key=") => out.tab_key = Some(v.into()),
+            s if let Some(v) = s.strip_prefix("--at-key=") => out.at_key = Some(v.into()),
+            s if let Some(v) = s.strip_prefix("--at-tab-key=") => out.at_tab_key = Some(v.into()),
+            other => {
+                out.usage_error = Some(format!(
+                    "unknown `setup rex` flag `{other}`; supported: --check, --uninstall, --no-reload, --split-key, --tab-key, --at-key, --at-tab-key"
+                ));
+                break;
+            }
+        }
+        i += 1;
+    }
+    out
 }
 
 /// [`parse_open_target`], except that a raw value naming an existing file is taken literally.

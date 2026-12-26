@@ -36,10 +36,13 @@ herdr plugin link /path/to/herdr-file-viewer
 
 > You don't need `--ref` to stay current. A bare install pulls the latest. See [Updating](#updating).
 
-Confirm it registered with `herdr plugin list`. To build manually outside herdr:
+Confirm it registered with `herdr plugin list`. To build manually outside herdr (or install for
+[Rex terminal](rex.md)):
 
 ```bash
 cargo build --release
+# optional: configure native Rex terminal actions & shortcuts
+./target/release/herdr-file-viewer setup rex
 ```
 
 ## After installing

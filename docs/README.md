@@ -22,6 +22,7 @@ herdr TUI pane. Start with the [README](../README.md) for an overview and quick 
 | [Keys & mouse](keys.md) | The complete key table, mouse gestures, and the editor hand-off (`$EDITOR` troubleshooting). |
 | [Configuration](configuration.md) | The full `config.toml` reference for editor, renderer, and opener commands, startup toggles, tree layout, and `[keys]` remapping. |
 | [External renderers](renderers.md) | The optional `glow` / `delta` / `bat` integrations and the plain-text fallback when they're absent. |
+| [Rex terminal](rex.md) | Native Rex terminal setup (`setup rex`), actions, default shortcuts, `Z` zoom, `W` agent badges, and floating `--pick-root`. |
 | [Windows (preview)](windows.md) | Native-Windows specifics: the `-windows` action ids, preview-channel requirement, and WSL. |
 
 ## Beyond the essentials

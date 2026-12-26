@@ -1,9 +1,10 @@
 # Summoning the viewer
 
 This page explains the open actions, idempotent launcher, split and tab layouts, opening at another
-directory, and the `--remote` caveat. For a short installation and keybinding example, see the [Quick
-start](../README.md#quick-start). After opening the viewer, see the [usage guide](usage.md) and
-[keys reference](keys.md).
+directory, and the `--remote` caveat. Using **Rex terminal** instead of herdr? See
+[Using with Rex terminal](rex.md) (`herdr-file-viewer setup rex`). For a short installation and
+keybinding example, see the [Quick start](../README.md#quick-start). After opening the viewer, see
+the [usage guide](usage.md) and [keys reference](keys.md).
 
 The viewer opens **only** in response to an explicit action. There are no event hooks and no
 automatic invocation. The manifest declares `[[panes]]` entries (the viewer and the root-picker
