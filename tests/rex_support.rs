@@ -769,11 +769,23 @@ fn setup_rex_install_rerun_conflict_rollback_and_uninstall() {
     };
     let viewer_block_fn = fn_block("local function viewer_block(");
     assert!(
+        viewer_block_fn.contains("local opts = { command = argv }"),
+        "{viewer_block_fn}"
+    );
+    assert!(
+        viewer_block_fn.contains("local neutral = home_dir()"),
+        "{viewer_block_fn}"
+    );
+    assert!(
         viewer_block_fn.contains("opts.cwd = neutral"),
         "{viewer_block_fn}"
     );
     assert!(
         viewer_block_fn.contains("opts.env = env"),
+        "{viewer_block_fn}"
+    );
+    assert!(
+        viewer_block_fn.contains("options = opts"),
         "{viewer_block_fn}"
     );
 
@@ -786,8 +798,10 @@ fn setup_rex_install_rerun_conflict_rollback_and_uninstall() {
         picker_fn.contains("env.HERDR_FILE_VIEWER_REX_ANCHOR = block_id"),
         "{picker_fn}"
     );
+    assert!(picker_fn.contains("rex.session.new_layer"), "{picker_fn}");
     assert!(
-        picker_fn.contains("{ HFV_BIN, \"--pick-root\" }"),
+        picker_fn
+            .contains("layout = viewer_block(PICKER_LABEL, { HFV_BIN, \"--pick-root\" }, env)"),
         "{picker_fn}"
     );
 
@@ -805,15 +819,25 @@ fn setup_rex_install_rerun_conflict_rollback_and_uninstall() {
     };
     let split_blk = action_block("file_viewer_split");
     assert!(split_blk.contains("rex.session.new_split"), "{split_blk}");
+    assert!(split_blk.contains("anchor_id = block_id"), "{split_blk}");
     assert!(
         split_blk.contains("HERDR_FILE_VIEWER_ROOT = root"),
+        "{split_blk}"
+    );
+    assert!(
+        split_blk.contains("layout = viewer_block(VIEWER_LABEL, { HFV_BIN }, env)"),
         "{split_blk}"
     );
     let tab_blk = action_block("file_viewer_tab");
     assert!(tab_blk.contains("find_viewer_for_root"), "{tab_blk}");
     assert!(tab_blk.contains("rex.session.new_window"), "{tab_blk}");
+    assert!(tab_blk.contains("window_label = VIEWER_LABEL"), "{tab_blk}");
     assert!(
         tab_blk.contains("HERDR_FILE_VIEWER_ROOT = root"),
+        "{tab_blk}"
+    );
+    assert!(
+        tab_blk.contains("layout = viewer_block(VIEWER_LABEL, { HFV_BIN }, env)"),
         "{tab_blk}"
     );
     let at_blk = action_block("file_viewer_at");
@@ -1178,9 +1202,24 @@ fn setup_rex_cli_binary_honors_no_reload_and_normal_reload() {
     .unwrap();
     fs::set_permissions(&fake_rex, fs::Permissions::from_mode(0o755)).unwrap();
 
-    // 1. Fresh install with `--no-reload` writes files, validates, and skips `config reload`.
+    // 1. Fresh install via CLI binary with explicit key overrides (`--split-key`, `--tab-key`,
+    // `--at-key`, `--at-tab-key none`) and `--no-reload` writes those exact bindings, validates,
+    // and skips `config reload`.
+    let managed = config.with_file_name("herdr-file-viewer.lua");
     let out = Command::new(env!("CARGO_BIN_EXE_herdr-file-viewer"))
-        .args(["setup", "rex", "--no-reload"])
+        .args([
+            "setup",
+            "rex",
+            "--split-key",
+            "alt+v",
+            "--tab-key",
+            "alt+g",
+            "--at-key",
+            "alt+p",
+            "--at-tab-key",
+            "none",
+            "--no-reload",
+        ])
         .env("REX_CONFIG", &config)
         .env("REX_BIN", &fake_rex)
         .output()
@@ -1190,6 +1229,11 @@ fn setup_rex_cli_binary_honors_no_reload_and_normal_reload() {
         "setup rex --no-reload failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+    let written_lua = fs::read_to_string(&managed).unwrap();
+    assert!(written_lua.contains("rex.bind(\"alt+v\", \"file_viewer_split\")"));
+    assert!(written_lua.contains("rex.bind(\"alt+g\", \"file_viewer_tab\")"));
+    assert!(written_lua.contains("rex.bind(\"alt+p\", \"file_viewer_at\")"));
+    assert!(!written_lua.contains("file_viewer_at_tab\")\n"));
     let logged = fs::read_to_string(&log).unwrap();
     assert!(
         logged.contains("--autostart=false config check"),
@@ -1380,17 +1424,14 @@ fn setup_rex_preserves_private_permissions_dotfiles_symlinks_and_atomic_write() 
     );
     assert_eq!(fs::read_link(&managed).unwrap(), dotfiles_mod);
 
-    // Failed rollback (read-only directory prevents restoring init.lua): error must NOT claim
+    // Failed rollback (replacing `dotfiles_init` with a directory during `config check` makes
+    // atomic rename fail with EISDIR on Unix even when tests run as root): error must NOT claim
     // rollback succeeded and must include the backup path for manual recovery.
-    let mut make_ro_host = |args: &[&str]| -> io::Result<RexOutput> {
+    let mut make_rollback_fail_host = |args: &[&str]| -> io::Result<RexOutput> {
         match args {
             ["config", "check"] => {
-                // Make dotfiles dir read-only so restoring `dotfiles_init` via atomic rename fails.
-                fs::set_permissions(
-                    dotfiles_init.parent().unwrap(),
-                    fs::Permissions::from_mode(0o555),
-                )
-                .unwrap();
+                fs::remove_file(&dotfiles_init).unwrap();
+                fs::create_dir(&dotfiles_init).unwrap();
                 Ok(RexOutput {
                     ok: false,
                     stdout: r#"{"diagnostics":[{"severity":"error","message":"boom"}]}"#.into(),
@@ -1407,17 +1448,11 @@ fn setup_rex_preserves_private_permissions_dotfiles_symlinks_and_atomic_write() 
         },
         &config,
         &bin,
-        &mut make_ro_host,
+        &mut make_rollback_fail_host,
         &mut Vec::new(),
         &mut Vec::new(),
     )
     .unwrap_err();
-    // Restore write permission immediately so TempDir cleanup succeeds.
-    fs::set_permissions(
-        dotfiles_init.parent().unwrap(),
-        fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
     let msg = rollback_err.to_string();
     assert!(
         msg.contains("rollback incomplete") && msg.contains(".hfv-backup-"),

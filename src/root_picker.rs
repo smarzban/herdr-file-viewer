@@ -134,8 +134,12 @@ pub fn normalize(input: &str) -> &str {
 /// The same path read from `/` instead of `~`: `~/private/tmp`, `private/tmp` → `/private/tmp`.
 /// `None` when the input is already absolute, or names home itself (`~`, `~/`, empty).
 pub fn from_root(input: &str) -> Option<String> {
+    from_root_for(input, cfg!(windows))
+}
+
+fn from_root_for(input: &str, windows: bool) -> Option<String> {
     let input = normalize(input);
-    if input.starts_with('/') || is_windows_drive_abs(input) {
+    if input.starts_with('/') || (windows && is_windows_drive_abs(input)) {
         return None;
     }
     let rest = input
@@ -159,11 +163,18 @@ fn is_windows_drive_abs(input: &str) -> bool {
 }
 
 /// Expand the typed text into a path. `~`, `~/…`, and relative input resolve under `home`;
-/// an absolute path (leading `/`, Windows drive path `C:\…`, or one pasted after the prefill,
-/// see [`normalize`]) is taken as typed. `~user` forms are not supported (`Err`).
+/// an absolute path (leading `/`, Windows drive path `C:\…` on Windows, or one pasted after the
+/// prefill, see [`normalize`]) is taken as typed. `~user` forms are not supported (`Err`).
 pub fn expand(input: &str, home: Option<&Path>) -> Result<PathBuf, String> {
+    expand_for(input, home, cfg!(windows))
+}
+
+fn expand_for(input: &str, home: Option<&Path>, windows: bool) -> Result<PathBuf, String> {
     let input = normalize(input);
-    if input.starts_with('/') || is_windows_drive_abs(input) || Path::new(input).is_absolute() {
+    if input.starts_with('/')
+        || (windows && is_windows_drive_abs(input))
+        || Path::new(input).is_absolute()
+    {
         return Ok(PathBuf::from(input));
     }
     let home = home.ok_or_else(|| "cannot find your home directory ($HOME)".to_string())?;
@@ -1636,9 +1647,29 @@ mod tests {
             }),
             Some(PathBuf::from("/home/alice"))
         );
-        // Drive-qualified Windows paths must resolve even when no home directory is set.
-        assert_eq!(expand(r"C:\repo", None).unwrap(), PathBuf::from(r"C:\repo"));
-        assert_eq!(expand("C:/repo", None).unwrap(), PathBuf::from("C:/repo"));
-        assert_eq!(from_root(r"C:\repo"), None);
+        // On Windows, drive-qualified paths resolve directly even when no home directory is set.
+        assert_eq!(
+            expand_for(r"C:\repo", None, true).unwrap(),
+            PathBuf::from(r"C:\repo")
+        );
+        assert_eq!(
+            expand_for("C:/repo", None, true).unwrap(),
+            PathBuf::from("C:/repo")
+        );
+        assert_eq!(from_root_for(r"C:\repo", true), None);
+
+        // On Unix, `C:/repo` is a relative path under `$HOME` (not a Windows drive root), so it
+        // joins onto `home` instead of resolving against the process launch directory.
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                expand_for("C:/repo", Some(Path::new("/home/alice")), false).unwrap(),
+                PathBuf::from("/home/alice/C:/repo")
+            );
+            assert_eq!(
+                from_root_for("C:/repo", false),
+                Some("/C:/repo".to_string())
+            );
+        }
     }
 }

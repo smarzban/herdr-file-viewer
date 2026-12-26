@@ -434,8 +434,14 @@ fn uninstall_with(
         )));
     }
 
-    if let Some(stashed) = stashed_managed {
-        let _ = fs::remove_file(stashed);
+    if let Some(stashed) = stashed_managed
+        && let Err(e) = fs::remove_file(&stashed)
+        && e.kind() != io::ErrorKind::NotFound
+    {
+        return Err(err(format!(
+            "uninstalled Rex config, but could not delete staged module {}: {e}",
+            stashed.display()
+        )));
     }
 
     if !args.no_reload {
