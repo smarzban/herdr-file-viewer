@@ -204,14 +204,25 @@ pub fn run(open_flag: Option<String>) -> io::Result<()> {
         ));
     }
     controller.set_update(crate::update::start_default_with(!update_check_enabled));
-    // Inject the herdr query channel + the viewer's own workspace id for the worktree picker's
-    // agent-active overlay (AC-3) — the first real use of the host seam. `ctx` is still in
-    // scope (only borrowed by `root::resolve`). A missing/failing herdr degrades to a git-only
-    // picker (AC-15).
-    controller.set_host(
-        Box::new(crate::herdr::LiveHerdr::from_env()),
-        ctx.workspace_id.clone(),
-    );
+    // Wire the active multiplexer host (herdr or Rex) only when its environment signals it owns
+    // this pane. Leaving host unset in a standalone terminal prevents pressing `Z` or `W` outside
+    // herdr from talking to an unrelated background herdr server.
+    match crate::rex::detect_host(|k| std::env::var(k).ok()) {
+        crate::rex::DetectedHost::Herdr => {
+            controller.set_host(
+                Box::new(crate::herdr::LiveHerdr::from_env()),
+                ctx.workspace_id.clone(),
+            );
+        }
+        crate::rex::DetectedHost::Rex => {
+            controller.set_rex_host(
+                Box::new(crate::rex::LiveRex::from_env()),
+                std::env::var(crate::rex::SESSION_ENV).ok(),
+                std::env::var(crate::rex::BLOCK_ENV).ok(),
+            );
+        }
+        crate::rex::DetectedHost::Standalone => {}
+    }
     // Inject the live OS opener for the `O` / `R` hand-offs (AC-13). Non-blocking: unlike the
     // editor hand-off it does NOT suspend the TUI; the opener runs with stdio redirected to null
     // so it cannot draw onto our screen. `with_overrides` layers the config's `open`/`reveal`
@@ -1150,9 +1161,42 @@ fn resume_tui() -> io::Result<()> {
 /// relative to the executable, **never the cwd**: the viewed repo is untrusted and could
 /// otherwise plant an `assets/markdown-style.json` for the cwd fallback to pick up, turning
 /// repo content into the (trusted) renderer's config.
+/// Bundled WCAG AA markdown palette embedded at compile time so standalone installs (e.g.
+/// `~/.local/bin/herdr-file-viewer` used from Rex without a plugin checkout) still render glow
+/// with the exact bundled theme instead of falling back to glow's default.
+const EMBEDDED_MARKDOWN_STYLE: &str = include_str!("../assets/markdown-style.json");
+
 fn markdown_style() -> String {
     bundled_style_path(std::env::current_exe().ok().as_deref())
+        .or_else(|| embedded_style_path(crate::update::cache::cache_dir().as_deref()))
         .unwrap_or_else(|| "dark".to_string())
+}
+
+/// Materialize [`EMBEDDED_MARKDOWN_STYLE`] into `<cache_dir>/markdown-style.json` (only rewriting
+/// if absent or stale) so standalone installs can pass a real file path to `glow -s`. Never reads
+/// or writes inside the viewed repository.
+fn embedded_style_path(cache_dir: Option<&Path>) -> Option<String> {
+    let dir = cache_dir?;
+    if !dir.is_absolute() {
+        return None;
+    }
+    let target = dir.join("markdown-style.json");
+    let up_to_date = std::fs::read_to_string(&target)
+        .map(|existing| existing == EMBEDDED_MARKDOWN_STYLE)
+        .unwrap_or(false);
+    if !up_to_date {
+        std::fs::create_dir_all(dir).ok()?;
+        let tmp = dir.join(format!(".markdown-style.{}.tmp", std::process::id()));
+        if std::fs::write(&tmp, EMBEDDED_MARKDOWN_STYLE).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            return None;
+        }
+        if std::fs::rename(&tmp, &target).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            return None;
+        }
+    }
+    Some(target.to_string_lossy().into_owned())
 }
 
 /// Find `assets/markdown-style.json` among the ancestors of the executable — the trusted
@@ -2435,6 +2479,23 @@ mod tests {
     #[test]
     fn missing_executable_path_yields_none() {
         assert_eq!(bundled_style_path(None), None);
+    }
+
+    #[test]
+    fn embedded_style_path_materializes_into_absolute_cache_dir_and_rejects_relative() {
+        assert_eq!(embedded_style_path(None), None);
+        assert_eq!(embedded_style_path(Some(Path::new("relative/cache"))), None);
+
+        let dir = tmp("embedded-style");
+        let path = embedded_style_path(Some(&dir)).expect("materializes into absolute cache dir");
+        assert!(path.ends_with("markdown-style.json"), "{path}");
+        let body = std::fs::read_to_string(&path).expect("style file written");
+        assert_eq!(body, EMBEDDED_MARKDOWN_STYLE);
+        assert!(
+            serde_json::from_str::<serde_json::Value>(&body).is_ok(),
+            "embedded markdown style must be valid JSON"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

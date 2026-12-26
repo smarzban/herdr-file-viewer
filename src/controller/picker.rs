@@ -114,21 +114,31 @@ impl Controller {
             self.action_notice = Some("could not list worktrees".into());
             return Effects::redraw();
         }
-        // Fetch the herdr overlay ONCE (the two read-only list queries, AC-20) and feed BOTH the
-        // per-row status badges (AC-19) and the agent-active pre-select (AC-3) from it. With no
-        // overlay (herdr absent / query failed), rows carry no badge and the cursor falls back to
-        // the current root (AC-4, AC-15).
+        // Fetch the host agent overlay ONCE (herdr or Rex) and feed BOTH the per-row status badges
+        // (AC-19) and the agent-active pre-select (AC-3) from it. With no host or a failed query,
+        // rows carry no badge and the cursor falls back to the current root (AC-4, AC-15).
         let current_idx = rows.iter().position(|w| w.is_current).unwrap_or(0);
-        let overlay = self.herdr_overlay();
-        let agent_statuses = match &overlay {
-            Some((wt, ag)) => crate::worktree::agent_statuses(&rows, wt, ag),
-            None => vec![None; rows.len()],
-        };
-        let cursor = overlay
-            .as_ref()
-            .and_then(|(wt, ag)| {
+        let (agent_statuses, preferred) = if self.herdr.is_some() {
+            let overlay = self.herdr_overlay();
+            let statuses = match &overlay {
+                Some((wt, ag)) => crate::worktree::agent_statuses(&rows, wt, ag),
+                None => vec![None; rows.len()],
+            };
+            let pref = overlay.as_ref().and_then(|(wt, ag)| {
                 crate::worktree::agent_active(&rows, wt, ag, self.our_workspace_id.as_deref())
-            })
+            });
+            (statuses, pref)
+        } else if let Some(rex) = self.rex.as_ref() {
+            crate::rex::query_worktree_overlay(
+                rex.as_ref(),
+                &rows,
+                self.rex_session_id.as_deref(),
+                self.rex_block_id.as_deref(),
+            )
+        } else {
+            (vec![None; rows.len()], None)
+        };
+        let cursor = preferred
             .and_then(|active| rows.iter().position(|w| w.path == active))
             .unwrap_or(current_idx);
         self.modal = Modal::Picker(PickerState {

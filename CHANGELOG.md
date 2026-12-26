@@ -8,6 +8,7 @@ All notable changes to this project are documented here. The format is based on
 ## [Unreleased]
 
 ### Added
+- Native [Rex terminal](docs/rex.md) support via `herdr-file-viewer setup rex` (`alt+f` split, `alt+shift+f` root-aware window, `alt+d` / `alt+shift+d` floating directory picker), native `Z` block zoom, `W` worktree agent badges/pre-select, `--print-root`, host-environment isolation (so running outside herdr never talks to a background herdr server), and an embedded `markdown-style.json` fallback for standalone installs. → [Rex terminal](docs/rex.md)
 - `double_click_file` configures what double-clicking a file in the tree does: `"activate"` (default zoom, same as `Enter`), `"open_with_app"` (same as `O`), or `"open_in_editor"` (same as `e`); folders always keep expand/collapse. Thanks @erkobg for the request (#232) → [configuration](docs/configuration.md) · [keys](docs/keys.md#mouse)
 
 ### Changed

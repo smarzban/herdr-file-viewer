@@ -44,7 +44,18 @@ fn main() -> std::io::Result<()> {
             println!("{}", eff.open_direction.label());
             Ok(())
         }
+        CliAction::PrintRoot(dir) => {
+            let ctx = herdr_file_viewer::context::LaunchContext {
+                cwd: dir,
+                ..Default::default()
+            };
+            let root = herdr_file_viewer::root::resolve(&ctx).root;
+            let canonical = root.canonicalize().unwrap_or(root);
+            println!("{}", canonical.display());
+            Ok(())
+        }
         CliAction::PickRoot => herdr_file_viewer::root_picker::run(),
+        CliAction::SetupRex(args) => herdr_file_viewer::setup_rex::run(args),
         CliAction::Run { open } => herdr_file_viewer::run(open),
     }
 }

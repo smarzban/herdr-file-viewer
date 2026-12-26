@@ -26,9 +26,14 @@ use std::path::{Path, PathBuf};
 /// What the prompt starts with: the picker resolves from the home directory.
 pub const INITIAL_INPUT: &str = "~/";
 
-/// Env var the launcher (`scripts/open-file-viewer-at.sh`) sets on the popup to say where the
-/// viewer opens: `tab` for a new tab; anything else (or unset) for a split.
+/// Env var the launcher (`scripts/open-file-viewer-at.sh` / Rex Lua actions) sets on the popup to
+/// say where the viewer opens: `tab` for a new tab/window; anything else (or unset) for a split.
 pub const PLACEMENT_ENV: &str = "HERDR_FILE_VIEWER_PICK_PLACEMENT";
+
+/// Env var Rex's Lua launcher sets on the floating `--pick-root` layer naming the originating
+/// block id, so `rex split -b <anchor>` places the new viewer beside the calling pane rather than
+/// splitting inside the floating layer.
+pub const REX_ANCHOR_ENV: &str = "HERDR_FILE_VIEWER_REX_ANCHOR";
 
 /// Where the picked viewer opens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -567,6 +572,81 @@ fn opened_tab_id(json: &str) -> Option<String> {
     crate::launch::is_flag_safe(&tab).then_some(tab)
 }
 
+/// The Rex argv that opens a viewer on `target`, placed per `placement`.
+///
+/// Verified against Rex 1.0.1 (`rex split --help` and `rex run --help`):
+/// - Split: `split --shell=none --split <right|below> [-b <anchor>] --label Files
+///   --env HERDR_FILE_VIEWER_ROOT=<root> [--env HERDR_FILE_VIEWER_OPEN=<file>] -- <exe>`
+/// - Tab (Rex window): `run --shell=none --label Files
+///   --env HERDR_FILE_VIEWER_ROOT=<root> [--env HERDR_FILE_VIEWER_OPEN=<file>] -- <exe>`
+///
+/// `--shell=none` starts `<exe>` directly with no shell parsing. `anchor_block` is passed through
+/// `-b` only when flag-safe.
+pub fn open_args_rex(
+    target: &Target,
+    placement: Placement,
+    exe: &Path,
+    anchor_block: Option<&str>,
+) -> Result<Vec<String>, String> {
+    let utf8 = |p: &Path| {
+        p.to_str()
+            .map(str::to_string)
+            .ok_or_else(|| "path is not valid UTF-8".to_string())
+    };
+    let root = utf8(&target.root)?;
+    let file = target.file.as_deref().map(utf8).transpose()?;
+    let exe_str = utf8(exe)?;
+    let mut args = Vec::new();
+    match placement {
+        Placement::Split(direction) => {
+            let rex_dir = match direction {
+                crate::config::OpenDirection::Right => "right",
+                crate::config::OpenDirection::Down => "below",
+            };
+            args.extend(["split", "--shell=none", "--split", rex_dir].map(String::from));
+            if let Some(anchor) =
+                anchor_block.filter(|s| !s.is_empty() && crate::launch::is_flag_safe(s))
+            {
+                args.push("-b".to_string());
+                args.push(anchor.to_string());
+            }
+        }
+        Placement::Tab => {
+            args.extend(["run", "--shell=none"].map(String::from));
+        }
+    }
+    args.extend(["--label", TAB_LABEL, "--env"].map(String::from));
+    args.push(format!("{}={root}", crate::host::ROOT_ENV));
+    if let Some(file) = file {
+        args.push("--env".to_string());
+        args.push(format!("{}={file}", crate::open_target::OPEN_ENV));
+    }
+    args.push("--".to_string());
+    args.push(exe_str);
+    Ok(args)
+}
+
+/// Ask Rex to open the viewer on `target` in a new split or window (tab).
+pub fn open_viewer_rex(
+    rex: &dyn crate::rex::RexCli,
+    target: &Target,
+    placement: Placement,
+    exe: &Path,
+    anchor_block: Option<&str>,
+) -> Result<(), String> {
+    let args = open_args_rex(target, placement, exe, anchor_block)?;
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    rex.run(&args)
+        .map_err(|_| "Rex could not open the file viewer".to_string())
+}
+
+/// Terminal event fed into [`drive_with_opener`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PickerEvent {
+    Key(KeyEvent),
+    Resize,
+}
+
 /// Drive the picker until the user opens a directory or cancels. The loop is split from
 /// [`run`] so a test could drive it with scripted events; `next_key` returns `None` at EOF.
 pub fn drive(
@@ -574,18 +654,38 @@ pub fn drive(
     fs: &dyn PickerFs,
     herdr: &dyn HerdrCli,
     placement: Placement,
-    mut draw: impl FnMut(&RootPicker) -> io::Result<()>,
+    draw: impl FnMut(&RootPicker) -> io::Result<()>,
     mut next_key: impl FnMut() -> io::Result<Option<KeyEvent>>,
+) -> io::Result<()> {
+    drive_with_opener(
+        picker,
+        fs,
+        |target| open_viewer(herdr, target, placement),
+        draw,
+        || Ok(next_key()?.map(PickerEvent::Key)),
+    )
+}
+
+/// Host-agnostic picker loop taking a custom `open` callback (used by both Herdr and Rex).
+pub fn drive_with_opener(
+    picker: &mut RootPicker,
+    fs: &dyn PickerFs,
+    mut open: impl FnMut(&Target) -> Result<(), String>,
+    mut draw: impl FnMut(&RootPicker) -> io::Result<()>,
+    mut next_event: impl FnMut() -> io::Result<Option<PickerEvent>>,
 ) -> io::Result<()> {
     loop {
         draw(picker)?;
-        let Some(key) = next_key()? else {
+        let Some(ev) = next_event()? else {
             return Ok(());
+        };
+        let PickerEvent::Key(key) = ev else {
+            continue;
         };
         match picker.handle_key(key, fs) {
             Outcome::Continue => {}
             Outcome::Cancel => return Ok(()),
-            Outcome::Open(target) => match open_viewer(herdr, &target, placement) {
+            Outcome::Open(target) => match open(&target) {
                 Ok(()) => return Ok(()),
                 Err(e) => picker.set_error(e),
             },
@@ -597,7 +697,6 @@ pub fn drive(
 pub fn run() -> io::Result<()> {
     let mut terminal = ratatui::try_init()?;
     let mut picker = RootPicker::new();
-    let herdr = crate::herdr::LiveHerdr::patient_from_env();
     // The split direction is the same `open_direction` the split launcher honours; the popup gets
     // the plugin's HERDR_PLUGIN_CONFIG_DIR, so the config resolves exactly as it does there.
     let (config, _) = crate::config::load_config_from_env();
@@ -606,17 +705,30 @@ pub fn run() -> io::Result<()> {
         std::env::var(PLACEMENT_ENV).ok().as_deref(),
         eff.open_direction,
     );
-    let outcome = drive(
+    let host = crate::rex::detect_host(|k| std::env::var(k).ok());
+    let herdr = crate::herdr::LiveHerdr::patient_from_env();
+    let rex = crate::rex::LiveRex::patient_from_env();
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("herdr-file-viewer"));
+    let rex_anchor = std::env::var(REX_ANCHOR_ENV).ok();
+    let outcome = drive_with_opener(
         &mut picker,
         &RealFs,
-        &herdr,
-        placement,
+        |target| match host {
+            crate::rex::DetectedHost::Rex => {
+                open_viewer_rex(&rex, target, placement, &exe, rex_anchor.as_deref())
+            }
+            _ => open_viewer(&herdr, target, placement),
+        },
         |p| terminal.draw(|f| draw(f, p, placement)).map(|_| ()),
         || loop {
-            if let Event::Key(key) = event::read()?
-                && key.kind == KeyEventKind::Press
-            {
-                return Ok(Some(key));
+            match event::read()? {
+                Event::Key(key)
+                    if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
+                {
+                    return Ok(Some(PickerEvent::Key(key)));
+                }
+                Event::Resize(_, _) => return Ok(Some(PickerEvent::Resize)),
+                _ => {}
             }
         },
     );

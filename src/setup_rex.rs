@@ -1,0 +1,1163 @@
+//! `herdr-file-viewer setup rex`: installs managed Rex terminal actions and keybindings.
+//!
+//! Owns one Lua module (`herdr-file-viewer.lua`) beside Rex's `init.lua` and adds one
+//! `require("herdr-file-viewer")` line to the end of `init.lua`. Every validation (Rex API
+//! revision, key notation, keymap conflicts) completes before any file is written; after writing,
+//! `rex --autostart=false config check` verifies the merged config and restores both files
+//! byte-for-byte if Rex rejects it, then calls `rex --autostart=false config reload`.
+
+use serde::Deserialize;
+use std::collections::HashSet;
+use std::env;
+use std::ffi::OsString;
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+pub const SPLIT_ACTION: &str = "file_viewer_split";
+pub const TAB_ACTION: &str = "file_viewer_tab";
+pub const AT_ACTION: &str = "file_viewer_at";
+pub const AT_TAB_ACTION: &str = "file_viewer_at_tab";
+
+pub const DEFAULT_SPLIT_KEY: &str = "alt+f";
+pub const DEFAULT_TAB_KEY: &str = "alt+shift+f";
+pub const DEFAULT_AT_KEY: &str = "alt+d";
+pub const DEFAULT_AT_TAB_KEY: &str = "alt+shift+d";
+
+/// Minimum Rex server API revision (`rex version`) required by the managed Lua actions
+/// (`rex.action`, `rex.session.new_split`, `rex.session.new_window`, `rex.session.new_layer`,
+/// and `com.superlogical.terminal` block calls).
+pub const MIN_REX_API_REVISION: u64 = 10;
+
+const MANAGED_FILE: &str = "herdr-file-viewer.lua";
+const MODULE_NAME: &str = "herdr-file-viewer";
+const MARKER: &str = "-- Managed by herdr-file-viewer setup rex.";
+const REQUIRE_LINE: &str =
+    "require(\"herdr-file-viewer\") -- herdr-file-viewer setup rex: file viewer actions and keys";
+
+const SPLIT_KEY_HEADER: &str = "-- split-key: ";
+const TAB_KEY_HEADER: &str = "-- tab-key: ";
+const AT_KEY_HEADER: &str = "-- at-key: ";
+const AT_TAB_KEY_HEADER: &str = "-- at-tab-key: ";
+const NONE: &str = "none";
+
+const SETUP_CALL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Parsed CLI options for `herdr-file-viewer setup rex`.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct SetupRexArgs {
+    pub check: bool,
+    pub uninstall: bool,
+    pub no_reload: bool,
+    pub split_key: Option<String>,
+    pub tab_key: Option<String>,
+    pub at_key: Option<String>,
+    pub at_tab_key: Option<String>,
+    pub usage_error: Option<String>,
+}
+
+/// Output from one `rex --autostart=false <args…>` invocation.
+#[derive(Debug, Clone)]
+pub struct RexOutput {
+    pub ok: bool,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct KeySet {
+    split: Option<String>,
+    tab: Option<String>,
+    at: Option<String>,
+    at_tab: Option<String>,
+}
+
+impl KeySet {
+    fn iter(&self) -> [(&'static str, &'static str, &'static str, Option<&str>); 4] {
+        [
+            ("--split-key", "split", SPLIT_ACTION, self.split.as_deref()),
+            ("--tab-key", "window", TAB_ACTION, self.tab.as_deref()),
+            ("--at-key", "open at", AT_ACTION, self.at.as_deref()),
+            (
+                "--at-tab-key",
+                "open at (window)",
+                AT_TAB_ACTION,
+                self.at_tab.as_deref(),
+            ),
+        ]
+    }
+}
+
+/// Entry point invoked from `main.rs` for `herdr-file-viewer setup rex …`.
+pub fn run(args: SetupRexArgs) -> io::Result<()> {
+    let mut stdout = io::stdout().lock();
+    let mut stderr = io::stderr().lock();
+    let config_path = resolve_rex_config_path()?;
+    let binary = invoked_binary_path()?;
+    let result = run_with(
+        &args,
+        &config_path,
+        &binary,
+        &mut live_rex_call,
+        &mut stdout,
+        &mut stderr,
+    );
+    match result {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = writeln!(stderr, "error: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+/// Testable core for `setup rex`. Runs without touching the real environment when given an
+/// explicit `config_path`, `binary`, and `host` closure.
+pub fn run_with(
+    args: &SetupRexArgs,
+    config_path: &Path,
+    binary: &Path,
+    host: &mut impl FnMut(&[&str]) -> io::Result<RexOutput>,
+    stdout: &mut impl Write,
+    _stderr: &mut impl Write,
+) -> io::Result<()> {
+    if let Some(msg) = &args.usage_error {
+        return Err(err(msg));
+    }
+
+    let managed_path = managed_path_for(config_path);
+
+    if args.check {
+        let init = fs::read_to_string(config_path).unwrap_or_default();
+        let managed = fs::read_to_string(&managed_path).unwrap_or_default();
+        let bound = requires_module(strip_bom(&init)) && is_managed(strip_bom(&managed));
+        writeln!(stdout, "{}", if bound { "bound" } else { "unbound" })?;
+        return Ok(());
+    }
+
+    if args.uninstall {
+        return uninstall_with(args, config_path, &managed_path, host, stdout);
+    }
+
+    // 1. Check Rex CLI & API revision before touching any files.
+    let version_out = rex_ok(host, &["version"])?;
+    require_min_rex(&version_out)?;
+
+    // 2. Resolve effective keybindings: explicit flag > existing managed header > default.
+    let existing_managed = fs::read_to_string(&managed_path).ok();
+    if let Some(ref text) = existing_managed
+        && !is_managed(strip_bom(text))
+    {
+        return Err(err(format!(
+            "{} exists but is not managed by `herdr-file-viewer setup rex`; move or remove it first",
+            managed_path.display()
+        )));
+    }
+    let recorded = existing_managed
+        .as_deref()
+        .map(|t| recorded_keys(strip_bom(t)));
+
+    let resolve_one = |flag_val: &Option<String>,
+                       flag_name: &str,
+                       rec: Option<&Option<String>>,
+                       default_key: &str|
+     -> io::Result<Option<String>> {
+        match flag_val {
+            Some(raw) => parse_key(raw, flag_name),
+            None => match rec {
+                Some(prev) => Ok(prev.clone()),
+                None => parse_key(default_key, flag_name),
+            },
+        }
+    };
+
+    let keys = KeySet {
+        split: resolve_one(
+            &args.split_key,
+            "--split-key",
+            recorded.as_ref().map(|r| &r.split),
+            DEFAULT_SPLIT_KEY,
+        )?,
+        tab: resolve_one(
+            &args.tab_key,
+            "--tab-key",
+            recorded.as_ref().map(|r| &r.tab),
+            DEFAULT_TAB_KEY,
+        )?,
+        at: resolve_one(
+            &args.at_key,
+            "--at-key",
+            recorded.as_ref().map(|r| &r.at),
+            DEFAULT_AT_KEY,
+        )?,
+        at_tab: resolve_one(
+            &args.at_tab_key,
+            "--at-tab-key",
+            recorded.as_ref().map(|r| &r.at_tab),
+            DEFAULT_AT_TAB_KEY,
+        )?,
+    };
+
+    // Reject duplicate keys among our own four actions.
+    let mut seen_ours: HashSet<&str> = HashSet::new();
+    for (flag, _, _, key) in keys.iter() {
+        if let Some(k) = key
+            && !seen_ours.insert(k)
+        {
+            return Err(err(format!(
+                "duplicate key `{k}` assigned via {flag}; give each action a distinct key or `none`"
+            )));
+        }
+    }
+
+    // 3. Query current Rex keymap and reject conflicts with user bindings.
+    let keymap_json = rex_ok(host, &["keymap", "--json"])?;
+    check_keymap_conflicts(&keymap_json, &keys)?;
+
+    // 4. Prepare new managed file + updated init.lua.
+    let new_managed = render_lua(binary, &keys)?;
+    let existing_init = fs::read_to_string(config_path).ok();
+    let new_init = match &existing_init {
+        Some(text) if requires_module(strip_bom(text)) => text.clone(),
+        Some(text) => append_require(text),
+        None => format!("{REQUIRE_LINE}\n"),
+    };
+
+    let managed_changed = existing_managed.as_deref() != Some(new_managed.as_str());
+    let init_changed = existing_init.as_deref() != Some(new_init.as_str());
+
+    if let Some(parent) = config_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    let backup = if init_changed && let Some(ref old_init) = existing_init {
+        let bp = backup_path_for(config_path);
+        fs::write(&bp, old_init)?;
+        Some(bp)
+    } else {
+        None
+    };
+
+    // 5. Write files, validate with `rex config check`, restore byte-for-byte on failure.
+    if managed_changed {
+        write_atomic(&managed_path, &new_managed)?;
+    }
+    if init_changed && let Err(e) = write_atomic(config_path, &new_init) {
+        restore_file(&managed_path, existing_managed.as_deref());
+        return Err(e);
+    }
+
+    let check = host(&["config", "check"])?;
+    if !check.ok || config_check_has_errors(&check.stdout) {
+        restore_file(&managed_path, existing_managed.as_deref());
+        restore_file(config_path, existing_init.as_deref());
+        return Err(err(format!(
+            "rex config check failed after updating {}; restored previous files:\n{}",
+            config_path.display(),
+            combined_output(&check)
+        )));
+    }
+
+    // 6. Reload Rex config unless `--no-reload`.
+    let reloaded = if args.no_reload {
+        false
+    } else {
+        let r = host(&["config", "reload"])?;
+        if !r.ok {
+            return Err(err(format!(
+                "config was written and validated, but `rex config reload` failed:\n{}",
+                combined_output(&r)
+            )));
+        }
+        true
+    };
+
+    // 7. Print concise summary.
+    writeln!(stdout, "Rex config:     {}", config_path.display())?;
+    writeln!(stdout, "Managed module: {}", managed_path.display())?;
+    writeln!(stdout, "Binary:         {}", binary.display())?;
+    if let Some(bp) = backup {
+        writeln!(stdout, "Backup:         {}", bp.display())?;
+    }
+    let shortcuts: Vec<String> = keys
+        .iter()
+        .into_iter()
+        .filter_map(|(_, label, _, k)| k.map(|k| format!("{k} {label}")))
+        .collect();
+    if shortcuts.is_empty() {
+        writeln!(
+            stdout,
+            "Shortcuts:      none (actions available in Rex command palette)"
+        )?;
+    } else {
+        writeln!(stdout, "Shortcuts:      {}", shortcuts.join(", "))?;
+    }
+    writeln!(
+        stdout,
+        "Reloaded:       {}",
+        if reloaded {
+            "yes"
+        } else {
+            "skipped (--no-reload)"
+        }
+    )?;
+    Ok(())
+}
+
+fn uninstall_with(
+    args: &SetupRexArgs,
+    config_path: &Path,
+    managed_path: &Path,
+    host: &mut impl FnMut(&[&str]) -> io::Result<RexOutput>,
+    stdout: &mut impl Write,
+) -> io::Result<()> {
+    let existing_managed = fs::read_to_string(managed_path).ok();
+    if let Some(ref text) = existing_managed
+        && !is_managed(strip_bom(text))
+    {
+        return Err(err(format!(
+            "{} is not managed by `herdr-file-viewer setup rex`; refusing to remove it",
+            managed_path.display()
+        )));
+    }
+    let existing_init = fs::read_to_string(config_path).ok();
+    let new_init = existing_init.as_deref().map(remove_require_lines);
+    let init_changed = existing_init.as_deref() != new_init.as_deref();
+
+    if existing_managed.is_none() && !init_changed {
+        writeln!(stdout, "herdr-file-viewer is not configured in Rex.")?;
+        return Ok(());
+    }
+
+    let backup = if init_changed && let Some(ref old_init) = existing_init {
+        let bp = backup_path_for(config_path);
+        fs::write(&bp, old_init)?;
+        Some(bp)
+    } else {
+        None
+    };
+
+    if existing_managed.is_some() {
+        let _ = fs::remove_file(managed_path);
+    }
+    if init_changed
+        && let Some(ref content) = new_init
+        && let Err(e) = write_atomic(config_path, content)
+    {
+        restore_file(managed_path, existing_managed.as_deref());
+        return Err(e);
+    }
+
+    let check = host(&["config", "check"])?;
+    if !check.ok || config_check_has_errors(&check.stdout) {
+        restore_file(managed_path, existing_managed.as_deref());
+        restore_file(config_path, existing_init.as_deref());
+        return Err(err(format!(
+            "rex config check failed after uninstalling; restored previous files:\n{}",
+            combined_output(&check)
+        )));
+    }
+
+    if !args.no_reload {
+        let r = host(&["config", "reload"])?;
+        if !r.ok {
+            return Err(err(format!(
+                "uninstalled, but `rex config reload` failed:\n{}",
+                combined_output(&r)
+            )));
+        }
+    }
+
+    writeln!(
+        stdout,
+        "Removed Rex integration from {}",
+        config_path.display()
+    )?;
+    if let Some(bp) = backup {
+        writeln!(stdout, "Backup: {}", bp.display())?;
+    }
+    Ok(())
+}
+
+/// Resolve Rex's `init.lua` path: `$REX_CONFIG`, else `$XDG_CONFIG_HOME/rex/init.lua` or
+/// `~/.config/rex/init.lua` on Unix, or `%APPDATA%\rex\init.lua` on Windows.
+pub fn resolve_rex_config_path() -> io::Result<PathBuf> {
+    resolve_rex_config_path_with(cfg!(windows), |k| env::var_os(k))
+}
+
+fn resolve_rex_config_path_with(
+    windows: bool,
+    var_os: impl Fn(&str) -> Option<OsString>,
+) -> io::Result<PathBuf> {
+    let var = |name: &str| var_os(name).filter(|v| !v.is_empty());
+    if let Some(p) = var("REX_CONFIG") {
+        let pb = PathBuf::from(p);
+        return if pb.is_absolute() {
+            Ok(pb)
+        } else {
+            Ok(env::current_dir()?.join(pb))
+        };
+    }
+    let root = if windows {
+        var("APPDATA")
+            .map(PathBuf::from)
+            .or_else(|| {
+                var("USERPROFILE").map(|p| PathBuf::from(p).join("AppData").join("Roaming"))
+            })
+            .ok_or_else(|| err("APPDATA or USERPROFILE is required to locate the Rex config"))?
+    } else {
+        var("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| var("HOME").map(|h| PathBuf::from(h).join(".config")))
+            .ok_or_else(|| err("HOME or XDG_CONFIG_HOME is required to locate the Rex config"))?
+    };
+    Ok(root.join("rex").join("init.lua"))
+}
+
+fn managed_path_for(config_path: &Path) -> PathBuf {
+    config_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(MANAGED_FILE)
+}
+
+/// Prefer the invoked symlink path (e.g. `~/.local/bin/herdr-file-viewer`) when argv[0] resolves
+/// to a file so upgrades in place don't break the Lua path; otherwise fall back to `current_exe()`.
+fn invoked_binary_path() -> io::Result<PathBuf> {
+    if let Some(arg0) = env::args_os().next().filter(|s| !s.is_empty()) {
+        let p = PathBuf::from(&arg0);
+        if p.is_absolute() && p.is_file() {
+            return Ok(p);
+        }
+        if p.components().count() > 1 {
+            let joined = env::current_dir()?.join(&p);
+            if joined.is_file() {
+                return Ok(joined);
+            }
+        } else if let Some(path_var) = env::var_os("PATH") {
+            for dir in env::split_paths(&path_var) {
+                let cand = dir.join(&p);
+                if cand.is_file() {
+                    return Ok(cand);
+                }
+            }
+        }
+    }
+    env::current_exe()
+}
+
+fn live_rex_call(args: &[&str]) -> io::Result<RexOutput> {
+    let program = crate::rex::resolve_program_from_env();
+    let mut cmd = Command::new(&program);
+    cmd.arg("--autostart=false")
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    crate::proc::in_launch_dir(&mut cmd);
+    let mut child = cmd.spawn().map_err(|e| {
+        err(format!(
+            "could not start `rex` ({}): {e}. Install Rex and ensure `rex` is on PATH (or set REX_BIN)",
+            program.to_string_lossy()
+        ))
+    })?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let (out_tx, out_rx) = std::sync::mpsc::channel();
+    let (err_tx, err_rx) = std::sync::mpsc::channel();
+    if let Some(mut out) = stdout_pipe {
+        let _ = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = io::Read::read_to_end(&mut out, &mut buf);
+            let _ = out_tx.send(buf);
+        });
+    } else {
+        let _ = out_tx.send(Vec::new());
+    }
+    if let Some(mut err_p) = stderr_pipe {
+        let _ = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = io::Read::read_to_end(&mut err_p, &mut buf);
+            let _ = err_tx.send(buf);
+        });
+    } else {
+        let _ = err_tx.send(Vec::new());
+    }
+    let deadline = Instant::now() + SETUP_CALL_TIMEOUT;
+    let status = match crate::proc::wait_until(&mut child, deadline) {
+        Some(s) => s,
+        None => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(err(format!(
+                "rex {} timed out after {}s",
+                args.join(" "),
+                SETUP_CALL_TIMEOUT.as_secs()
+            )));
+        }
+    };
+    let stdout = String::from_utf8_lossy(
+        &out_rx
+            .recv_timeout(Duration::from_millis(200))
+            .unwrap_or_default(),
+    )
+    .into_owned();
+    let stderr = String::from_utf8_lossy(
+        &err_rx
+            .recv_timeout(Duration::from_millis(200))
+            .unwrap_or_default(),
+    )
+    .into_owned();
+    Ok(RexOutput {
+        ok: status.success(),
+        stdout,
+        stderr,
+    })
+}
+
+fn rex_ok(
+    host: &mut impl FnMut(&[&str]) -> io::Result<RexOutput>,
+    args: &[&str],
+) -> io::Result<String> {
+    let output = host(args)?;
+    if !output.ok {
+        return Err(err(format!(
+            "rex {} failed: {}",
+            args.join(" "),
+            combined_output(&output)
+        )));
+    }
+    Ok(output.stdout)
+}
+
+fn combined_output(output: &RexOutput) -> String {
+    let mut parts = Vec::new();
+    let out = output.stdout.trim();
+    let err_s = output.stderr.trim();
+    if !out.is_empty() {
+        parts.push(out);
+    }
+    if !err_s.is_empty() {
+        parts.push(err_s);
+    }
+    parts.join("\n")
+}
+
+/// Parse `api: revision N` from `rex version` and require `>= MIN_REX_API_REVISION`.
+pub fn require_min_rex(version_output: &str) -> io::Result<()> {
+    let revision = version_output
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("api: revision "))
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|n| n.parse::<u64>().ok())
+        .ok_or_else(|| {
+            err(format!(
+                "could not read the Rex API revision from `rex version` ({})",
+                version_output.trim()
+            ))
+        })?;
+    if revision < MIN_REX_API_REVISION {
+        return Err(err(format!(
+            "Rex API revision {revision} found; herdr-file-viewer needs revision {MIN_REX_API_REVISION} or newer. Update Rex, then rerun `herdr-file-viewer setup rex`"
+        )));
+    }
+    Ok(())
+}
+
+/// Validate a key in Rex notation (`alt+f`, `alt+shift+f`, `ctrl+b>f`) or `none`.
+pub fn parse_key(raw: &str, flag: &str) -> io::Result<Option<String>> {
+    let key = raw.trim();
+    if key.eq_ignore_ascii_case(NONE) {
+        return Ok(None);
+    }
+    let bad = key.is_empty()
+        || key
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | '\\'));
+    let chords: Vec<String> = key.split('>').map(|c| c.to_ascii_lowercase()).collect();
+    if bad || chords.iter().any(String::is_empty) {
+        return Err(err(format!(
+            "{flag} {raw:?}: expected a Rex key such as alt+f, alt+shift+f, or none"
+        )));
+    }
+    Ok(Some(chords.join(">")))
+}
+
+#[derive(Deserialize, Default)]
+struct KeymapOutput {
+    #[serde(default)]
+    bindings: Vec<KeymapBinding>,
+}
+
+#[derive(Deserialize)]
+struct KeymapBinding {
+    #[serde(default)]
+    keys: Vec<String>,
+    #[serde(default)]
+    action: String,
+    #[serde(default)]
+    source: Option<String>,
+}
+
+fn check_keymap_conflicts(keymap_json: &str, keys: &KeySet) -> io::Result<()> {
+    let parsed: KeymapOutput = serde_json::from_str(keymap_json)
+        .map_err(|e| err(format!("could not parse `rex keymap --json`: {e}")))?;
+
+    for (flag, _, _, requested) in keys.iter() {
+        let Some(want) = requested else { continue };
+        for b in &parsed.bindings {
+            let source = b.source.as_deref().unwrap_or("");
+            if is_our_source(source) {
+                continue;
+            }
+            let bound = b
+                .keys
+                .iter()
+                .map(|c| c.to_ascii_lowercase())
+                .collect::<Vec<_>>()
+                .join(">");
+            if bound == want {
+                let loc = if source.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({source})")
+                };
+                return Err(err(format!(
+                    "{want} is already bound in the Rex config: {bound} -> {}{loc}. Pass `{flag} <other-key>` or `{flag} none` to choose another shortcut",
+                    b.action
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_our_source(source: &str) -> bool {
+    let path_part = source.split(':').next().unwrap_or(source);
+    Path::new(path_part)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| name == MANAGED_FILE)
+}
+
+#[derive(Deserialize, Default)]
+struct ConfigCheckOutput {
+    #[serde(default)]
+    diagnostics: Vec<ConfigDiagnostic>,
+}
+
+#[derive(Deserialize)]
+struct ConfigDiagnostic {
+    #[serde(default)]
+    severity: Option<String>,
+}
+
+fn config_check_has_errors(stdout: &str) -> bool {
+    serde_json::from_str::<ConfigCheckOutput>(stdout)
+        .map(|out| {
+            out.diagnostics.iter().any(|d| {
+                d.severity
+                    .as_deref()
+                    .is_none_or(|s| s.eq_ignore_ascii_case("error"))
+            })
+        })
+        .unwrap_or(false)
+}
+
+fn recorded_keys(managed: &str) -> KeySet {
+    let find = |prefix: &str| {
+        managed
+            .lines()
+            .find_map(|line| line.strip_prefix(prefix))
+            .map(str::trim)
+            .filter(|k| !k.is_empty() && !k.eq_ignore_ascii_case(NONE))
+            .map(|k| k.to_ascii_lowercase())
+    };
+    KeySet {
+        split: find(SPLIT_KEY_HEADER),
+        tab: find(TAB_KEY_HEADER),
+        at: find(AT_KEY_HEADER),
+        at_tab: find(AT_TAB_KEY_HEADER),
+    }
+}
+
+fn is_managed(text: &str) -> bool {
+    text.starts_with(MARKER)
+}
+
+fn strip_bom(text: &str) -> &str {
+    text.strip_prefix('\u{feff}').unwrap_or(text)
+}
+
+/// Whether an uncommented line of `init.lua` already calls `require("herdr-file-viewer")`.
+pub fn requires_module(init: &str) -> bool {
+    strip_lua_comments(init).lines().any(|line| {
+        let line = line.trim_start();
+        let Some(rest) = line.strip_prefix("require") else {
+            return false;
+        };
+        let rest = rest.trim_start();
+        let rest = rest.strip_prefix('(').unwrap_or(rest).trim_start();
+        rest.starts_with(&format!("\"{MODULE_NAME}\""))
+            || rest.starts_with(&format!("'{MODULE_NAME}'"))
+    })
+}
+
+fn append_require(init: &str) -> String {
+    let mut out = init.to_string();
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    if !out.is_empty() && !out.ends_with("\n\n") {
+        out.push('\n');
+    }
+    out.push_str(REQUIRE_LINE);
+    out.push('\n');
+    out
+}
+
+fn remove_require_lines(init: &str) -> String {
+    let kept: Vec<&str> = init.lines().filter(|line| !requires_module(line)).collect();
+    if kept.is_empty() {
+        String::new()
+    } else {
+        let mut out = kept.join("\n");
+        out.push('\n');
+        out
+    }
+}
+
+fn long_bracket_level(text: &str) -> Option<usize> {
+    let open = text.strip_prefix('[')?;
+    let level = open.len() - open.trim_start_matches('=').len();
+    open[level..].starts_with('[').then_some(level)
+}
+
+fn long_bracket_end(body: &str, level: usize) -> usize {
+    let close = format!("]{}]", "=".repeat(level));
+    body.find(&close)
+        .map_or(body.len(), |end| end + close.len())
+}
+
+fn strip_lua_comments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(['-', '"', '\'', '[']) {
+        out.push_str(&rest[..at]);
+        let tail = &rest[at..];
+        let taken = if let Some(after) = tail.strip_prefix("--") {
+            let skipped = match long_bracket_level(after) {
+                Some(level) => {
+                    let body = &after[level + 2..];
+                    let end = level + 2 + long_bracket_end(body, level);
+                    out.extend(after[..end].chars().filter(|&c| c == '\n'));
+                    end
+                }
+                None => after.find('\n').unwrap_or(after.len()),
+            };
+            rest = &after[skipped..];
+            continue;
+        } else if let Some(level) = long_bracket_level(tail) {
+            level + 2 + long_bracket_end(&tail[level + 2..], level)
+        } else if let Some(quote) = tail.chars().next().filter(|c| matches!(c, '"' | '\'')) {
+            let mut chars = tail.char_indices().skip(1);
+            let mut end = tail.len();
+            while let Some((index, ch)) = chars.next() {
+                match ch {
+                    '\\' => {
+                        chars.next();
+                    }
+                    '\n' => {
+                        end = index;
+                        break;
+                    }
+                    c if c == quote => {
+                        end = index + 1;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            end
+        } else {
+            1
+        };
+        out.push_str(&tail[..taken]);
+        rest = &tail[taken..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn lua_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\{}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn hdr(k: &Option<String>) -> &str {
+    k.as_deref().unwrap_or(NONE)
+}
+
+fn render_lua(binary: &Path, keys: &KeySet) -> io::Result<String> {
+    let bin_str = binary
+        .to_str()
+        .ok_or_else(|| err("binary path is not valid UTF-8"))?;
+
+    let mut binds = String::new();
+    for (_, _, action, key) in keys.iter() {
+        if let Some(k) = key {
+            binds.push_str(&format!(
+                "rex.bind({}, {})\n",
+                lua_quote(k),
+                lua_quote(action)
+            ));
+        }
+    }
+
+    Ok(format!(
+        r#"{MARKER} Rerun `herdr-file-viewer setup rex` to update it; edits here are overwritten.
+{SPLIT_KEY_HEADER}{split_hdr}
+{TAB_KEY_HEADER}{tab_hdr}
+{AT_KEY_HEADER}{at_hdr}
+{AT_TAB_KEY_HEADER}{at_tab_hdr}
+
+-- Absolute path: Rex's login shell may not have the install directory on PATH.
+local HFV_BIN = {bin_lua}
+
+---------------------------------------------------------------------------
+-- herdr-file-viewer actions for Rex terminal.
+-- Split opens beside the focused pane (honouring `open_direction` in
+-- config.toml); Window opens in its own Rex window or switches to an
+-- existing viewer showing the same repo root; Open-at runs `--pick-root`
+-- in a centred floating layer.
+---------------------------------------------------------------------------
+
+local TERMINAL = "com.superlogical.terminal"
+local SHELL = "com.superlogical.terminal.shell"
+local VIEWER_LABEL = "Files"
+local PICKER_LABEL = "Files-picker"
+
+local function must(result, err)
+  if err ~= nil then error(err, 0) end
+  return result
+end
+
+local function trim(s)
+  return (s or ""):gsub("^%s+", ""):gsub("%s+$", "")
+end
+
+local function url_path(s)
+  s = s:gsub("^file://[^/]*", "")
+  return (s:gsub("%%(%x%x)", function(h) return string.char(tonumber(h, 16)) end))
+end
+
+-- The block the action runs for: the caller's, else the focused block of the session's
+-- active window (`rex do` from a script has no block), else nil.
+local function target_block(ctx)
+  if ctx.block_id ~= nil then return ctx.block_id end
+  local view = rex.session.view{{}}
+  if not view or not view.windows then return nil end
+  for _, w in ipairs(view.windows) do
+    if w.window_id == view.active_window_id and w.focused_block_id then
+      return w.focused_block_id
+    end
+  end
+  return nil
+end
+
+-- Working directory of the focused pane: foreground process, else reported pwd, else $HOME.
+local function block_cwd(block_id)
+  if block_id ~= nil then
+    local p = rex.block.call(TERMINAL, "process", {{ block_id = block_id }})
+    if p and p.foreground and p.foreground.cwd then return p.foreground.cwd end
+    local d = rex.block.call(TERMINAL, "pwd", {{ block_id = block_id }})
+    if d and d.pwd then return url_path(d.pwd) end
+  end
+  return os.getenv("HOME")
+end
+
+-- Read `open_direction` (`right` | `down`) from the viewer's own config resolver.
+local function split_direction()
+  local ok, r = pcall(rex.exec, {{ HFV_BIN, "--open-direction" }}, {{ timeout = 3 }})
+  if ok and r and r.code == 0 and trim(r.stdout) == "down" then
+    return "vertical"
+  end
+  return "horizontal"
+end
+
+-- Resolve a directory to its canonical git worktree root (same logic as the viewer).
+local function resolve_root(dir)
+  if not dir or dir == "" then return nil end
+  local ok, r = pcall(rex.exec, {{ HFV_BIN, "--print-root", dir }}, {{ timeout = 3 }})
+  if ok and r and r.code == 0 then
+    local out = trim(r.stdout)
+    if out ~= "" then return out end
+  end
+  return dir
+end
+
+-- First placed viewer block in this session whose root matches `target_root`, or nil.
+local function find_viewer_for_root(target_root)
+  if not target_root then return nil end
+  local list = must(rex.session.list_blocks{{}})
+  for _, b in ipairs(list.blocks or {{}}) do
+    if b.label == VIEWER_LABEL and b.placement == "placed" then
+      local b_root = resolve_root(block_cwd(b.block_id))
+      if b_root == target_root then return b end
+    end
+  end
+  return nil
+end
+
+-- Approximate window size in cells so the floating picker sizes to ~82x19 cells.
+local function window_cells(block_id)
+  local size = block_id and rex.block.call(TERMINAL, "size", {{ block_id = block_id }})
+  if not size or not size.columns then return nil end
+  local view = rex.session.view{{}}
+  local function find(node)
+    if type(node) ~= "table" then return nil end
+    if node.block_id == block_id and node.rect then return node.rect end
+    for _, v in pairs(node) do
+      local r = find(v)
+      if r then return r end
+    end
+    return nil
+  end
+  local rect = view and find(view.windows) or {{ 0, 0, 1, 1 }}
+  return size.columns / rect[3], size.rows / rect[4]
+end
+
+local function viewer_block(label, cwd, argv, env)
+  local opts = {{ command = argv, cwd = cwd }}
+  if env ~= nil then opts.env = env end
+  return {{
+    block = {{
+      flavor = SHELL,
+      label = label,
+      options = opts,
+    }},
+  }}
+end
+
+local function open_picker_layer(ctx, placement)
+  local block_id = target_block(ctx)
+  local cwd = block_cwd(block_id)
+  local cols, rows = window_cells(block_id)
+  local w = cols and math.min(0.9, 82 / cols) or 0.6
+  local h = rows and math.min(0.9, 19 / rows) or 0.4
+  local env = {{ HERDR_FILE_VIEWER_PICK_PLACEMENT = placement }}
+  if block_id ~= nil then env.HERDR_FILE_VIEWER_REX_ANCHOR = block_id end
+  local r = must(rex.session.new_layer{{
+    bounds = {{ (1 - w) / 2, (1 - h) / 2, w, h }},
+    focus = true,
+    layout = viewer_block(PICKER_LABEL, cwd, {{ HFV_BIN, "--pick-root" }}, env),
+  }})
+  return {{ block_id = r.block_ids and r.block_ids[1], opened = true }}
+end
+
+rex.action{{
+  name = {split_action},
+  title = "File Viewer: Open in Split",
+  description = "Open the git-aware file viewer in a split beside the focused pane.",
+  category = "File Viewer",
+  keywords = "file viewer tree diff git split",
+  run = function(ctx, args)
+    local block_id = target_block(ctx)
+    local cwd = block_cwd(block_id)
+    local r = must(rex.session.new_split{{
+      anchor_id = block_id,
+      direction = split_direction(),
+      side = "after",
+      focus = true,
+      layout = viewer_block(VIEWER_LABEL, cwd, {{ HFV_BIN }}, nil),
+    }})
+    return {{ block_id = r.block_ids and r.block_ids[1], opened = true }}
+  end,
+}}
+
+rex.action{{
+  name = {tab_action},
+  title = "File Viewer: Open in Window",
+  description = "Open the file viewer in its own window, or focus an existing one for this repo.",
+  category = "File Viewer",
+  keywords = "file viewer tree diff git tab window",
+  run = function(ctx, args)
+    local block_id = target_block(ctx)
+    local cwd = block_cwd(block_id)
+    local existing = find_viewer_for_root(resolve_root(cwd))
+    if existing then
+      must(rex.session.focus_block{{ block_id = existing.block_id }})
+      return {{ block_id = existing.block_id, opened = false }}
+    end
+    local r = must(rex.session.new_window{{
+      window_label = VIEWER_LABEL,
+      focus = true,
+      layout = viewer_block(VIEWER_LABEL, cwd, {{ HFV_BIN }}, nil),
+    }})
+    return {{ block_id = r.block_ids and r.block_ids[1], opened = true }}
+  end,
+}}
+
+rex.action{{
+  name = {at_action},
+  title = "File Viewer: Open at Directory…",
+  description = "Pick a directory in a floating popup, then open the file viewer there in a split.",
+  category = "File Viewer",
+  keywords = "file viewer open directory path split",
+  run = function(ctx, args)
+    return open_picker_layer(ctx, "split")
+  end,
+}}
+
+rex.action{{
+  name = {at_tab_action},
+  title = "File Viewer: Open at Directory… (Window)",
+  description = "Pick a directory in a floating popup, then open the file viewer there in a new window.",
+  category = "File Viewer",
+  keywords = "file viewer open directory path tab window",
+  run = function(ctx, args)
+    return open_picker_layer(ctx, "tab")
+  end,
+}}
+
+{binds}"#,
+        split_hdr = hdr(&keys.split),
+        tab_hdr = hdr(&keys.tab),
+        at_hdr = hdr(&keys.at),
+        at_tab_hdr = hdr(&keys.at_tab),
+        bin_lua = lua_quote(bin_str),
+        split_action = lua_quote(SPLIT_ACTION),
+        tab_action = lua_quote(TAB_ACTION),
+        at_action = lua_quote(AT_ACTION),
+        at_tab_action = lua_quote(AT_TAB_ACTION),
+    ))
+}
+
+fn backup_path_for(config_path: &Path) -> PathBuf {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let name = config_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("init.lua");
+    config_path.with_file_name(format!("{name}.hfv-backup-{secs}-{}", std::process::id()))
+}
+
+fn write_atomic(path: &Path, content: &str) -> io::Result<()> {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let tmp = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
+    fs::write(&tmp, content)?;
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn restore_file(path: &Path, original: Option<&str>) {
+    match original {
+        Some(content) => {
+            let _ = write_atomic(path, content);
+        }
+        None => {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn err(msg: impl Into<String>) -> io::Error {
+    io::Error::other(msg.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn require_min_rex_accepts_current_and_rejects_old() {
+        assert!(require_min_rex("rex 1.0.1\napi: revision 31 (supports 0 to 31)\n").is_ok());
+        assert!(require_min_rex("rex 0.1.0\napi: revision 10 (supports 0 to 10)\n").is_ok());
+        let err = require_min_rex("rex 0.0.1\napi: revision 9 (supports 0 to 9)\n").unwrap_err();
+        assert!(err.to_string().contains("revision 9"));
+    }
+
+    #[test]
+    fn parse_key_validates_rex_notation_and_none() {
+        assert_eq!(
+            parse_key("alt+f", "--split-key").unwrap(),
+            Some("alt+f".into())
+        );
+        assert_eq!(
+            parse_key("Alt+Shift+F", "--tab-key").unwrap(),
+            Some("alt+shift+f".into())
+        );
+        assert_eq!(
+            parse_key("ctrl+b>f", "--split-key").unwrap(),
+            Some("ctrl+b>f".into())
+        );
+        assert_eq!(parse_key("none", "--at-key").unwrap(), None);
+        assert!(parse_key("", "--split-key").is_err());
+        assert!(parse_key("alt + f", "--split-key").is_err());
+        assert!(parse_key("alt+\"f", "--split-key").is_err());
+        assert!(parse_key("ctrl+b>", "--split-key").is_err());
+    }
+
+    #[test]
+    fn requires_module_ignores_comments_and_matches_live_require() {
+        assert!(!requires_module("-- require(\"herdr-file-viewer\")\n"));
+        assert!(!requires_module("--[[ require(\"herdr-file-viewer\") ]]\n"));
+        assert!(requires_module("require(\"herdr-file-viewer\")\n"));
+        assert!(requires_module("require 'herdr-file-viewer'\n"));
+        assert!(requires_module(
+            "  require(\"herdr-file-viewer\") -- comment\n"
+        ));
+    }
+
+    #[test]
+    fn lua_quote_escapes_special_characters() {
+        assert_eq!(lua_quote(r#"C:\Users\a "b""#), r#""C:\\Users\\a \"b\"""#);
+    }
+
+    #[test]
+    fn config_path_honors_rex_config_then_xdg_then_home() {
+        let p = resolve_rex_config_path_with(false, |k| match k {
+            "REX_CONFIG" => Some(OsString::from("/custom/rex/init.lua")),
+            "XDG_CONFIG_HOME" => Some(OsString::from("/xdg")),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(p, PathBuf::from("/custom/rex/init.lua"));
+
+        let p = resolve_rex_config_path_with(false, |k| match k {
+            "XDG_CONFIG_HOME" => Some(OsString::from("/xdg")),
+            "HOME" => Some(OsString::from("/home/u")),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(p, PathBuf::from("/xdg/rex/init.lua"));
+
+        let p = resolve_rex_config_path_with(false, |k| match k {
+            "HOME" => Some(OsString::from("/home/u")),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(p, PathBuf::from("/home/u/.config/rex/init.lua"));
+    }
+}

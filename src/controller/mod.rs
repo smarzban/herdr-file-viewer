@@ -54,6 +54,7 @@ use crate::preview::{
 };
 use crate::project_search::ProjectSearchState;
 use crate::render::Renderers;
+use crate::rex::RexCli;
 use crate::root::Resolved;
 use crate::text_layout::{MarkedLines, RowMap, WrapIndex};
 use crate::tree::{Node, NodeKind, TreeModel};
@@ -1204,6 +1205,13 @@ pub struct Controller {
     /// The viewer's own herdr workspace id (the agent-overlay's Tier-1 hint). Session-level —
     /// survives a re-root unchanged.
     our_workspace_id: Option<String>,
+    /// The Rex CLI query/layout channel when running inside a Rex terminal block. Session-level —
+    /// survives a re-root unchanged.
+    rex: Option<Box<dyn RexCli>>,
+    /// The Rex session id (`REX_SESSION`) when running inside Rex. Session-level.
+    rex_session_id: Option<String>,
+    /// The Rex block id (`REX_BLOCK`) when running inside Rex. Session-level.
+    rex_block_id: Option<String>,
     /// The launch base-branch hint (the branch a worktree forked from), carried into a re-root's
     /// re-resolution so the post-switch Base-mode baseline can recover the common shared-base case.
     /// Session-level — survives a re-root unchanged: the herdr per-worktree
@@ -1398,6 +1406,9 @@ impl Controller {
             applied_seq: 0,
             herdr: None,
             our_workspace_id: None,
+            rex: None,
+            rex_session_id: None,
+            rex_block_id: None,
             base_branch,
             // Read with the rest of the git state by `refresh_git_state` below.
             current_branch: None,
@@ -1926,6 +1937,20 @@ impl Controller {
     pub fn set_host(&mut self, herdr: Box<dyn HerdrCli>, workspace_id: Option<String>) {
         self.herdr = Some(herdr);
         self.our_workspace_id = workspace_id;
+    }
+
+    /// Inject the Rex host channel + session/block identifiers for `Z` pane zoom and the `W`
+    /// worktree picker's agent overlay when running inside Rex terminal. Session-level — NOT reset
+    /// on a re-root.
+    pub fn set_rex_host(
+        &mut self,
+        rex: Box<dyn RexCli>,
+        session_id: Option<String>,
+        block_id: Option<String>,
+    ) {
+        self.rex = Some(rex);
+        self.rex_session_id = session_id;
+        self.rex_block_id = block_id;
     }
 
     /// Inject the OS opener seam used by the `O` / `R` hand-offs (open-with-default-app /
@@ -3323,9 +3348,11 @@ impl Controller {
     /// tracks intent so `Z` stays a toggle (and teardown still fires) even with no herdr present.
     fn host_zoom(&mut self, on: bool) {
         self.host_zoomed = on;
+        let flag = if on { "--on" } else { "--off" };
         if let Some(herdr) = self.herdr.as_ref() {
-            let flag = if on { "--on" } else { "--off" };
             let _ = herdr.run(&["pane", "zoom", "--current", flag]);
+        } else if let Some(rex) = self.rex.as_ref() {
+            let _ = rex.run(&["zoom", flag]);
         }
     }
 

@@ -116,8 +116,8 @@ Herdr's default shortcut for its own Settings screen. Viewer keys do not use the
 
 The docs cover [installing and updating](docs/install.md),
 [summoning the viewer](docs/summoning.md) (split vs. tab, opening at another directory, the
-launcher, `--remote`), [external renderers](docs/renderers.md), and the
-[keys reference](docs/keys.md).
+launcher, `--remote`), [Rex terminal setup](docs/rex.md) (`herdr-file-viewer setup rex`),
+[external renderers](docs/renderers.md), and the [keys reference](docs/keys.md).
 
 ## Configuration
 
