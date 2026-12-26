@@ -207,22 +207,13 @@ pub fn run(open_flag: Option<String>) -> io::Result<()> {
     // Wire the active multiplexer host (herdr or Rex) only when its environment signals it owns
     // this pane. Leaving host unset in a standalone terminal prevents pressing `Z` or `W` outside
     // herdr from talking to an unrelated background herdr server.
-    match crate::rex::detect_host(|k| std::env::var(k).ok()) {
-        crate::rex::DetectedHost::Herdr => {
-            controller.set_host(
-                Box::new(crate::herdr::LiveHerdr::from_env()),
-                ctx.workspace_id.clone(),
-            );
-        }
-        crate::rex::DetectedHost::Rex => {
-            controller.set_rex_host(
-                Box::new(crate::rex::LiveRex::from_env()),
-                std::env::var(crate::rex::SESSION_ENV).ok(),
-                std::env::var(crate::rex::BLOCK_ENV).ok(),
-            );
-        }
-        crate::rex::DetectedHost::Standalone => {}
-    }
+    attach_host_with(
+        &mut controller,
+        ctx.workspace_id.clone(),
+        |k| std::env::var(k).ok(),
+        || Box::new(crate::herdr::LiveHerdr::from_env()),
+        || Box::new(crate::rex::LiveRex::from_env()),
+    );
     // Inject the live OS opener for the `O` / `R` hand-offs (AC-13). Non-blocking: unlike the
     // editor hand-off it does NOT suspend the TUI; the opener runs with stdio redirected to null
     // so it cannot draw onto our screen. `with_overrides` layers the config's `open`/`reveal`
@@ -252,10 +243,40 @@ pub fn run(open_flag: Option<String>) -> io::Result<()> {
         prev_hook(info);
     }));
     let outcome = event_loop(&mut terminal, &mut controller);
+    // Release host zoom on EVERY exit path (including terminal I/O errors), so a failed draw or
+    // read never leaves the host pane stuck zoomed.
+    controller.leave_host_zoom();
     let _ = execute!(io::stdout(), DisableMouseCapture);
     let _ = execute!(io::stdout(), DisableFocusChange);
     ratatui::try_restore()?;
     outcome
+}
+
+/// Wire the active host adapter onto `controller` according to `env_get`. Split from `run` so
+/// startup host dispatch (Herdr vs Rex vs Standalone, and exact session/block ID wiring) is
+/// directly unit-testable without booting a real terminal or spawning host binaries.
+pub(crate) fn attach_host_with(
+    controller: &mut Controller,
+    workspace_id: Option<String>,
+    env_get: impl Fn(&str) -> Option<String>,
+    make_herdr: impl FnOnce() -> Box<dyn crate::herdr::HerdrCli>,
+    make_rex: impl FnOnce() -> Box<dyn crate::rex::RexCli>,
+) -> crate::rex::DetectedHost {
+    let host = crate::rex::detect_host(&env_get);
+    match host {
+        crate::rex::DetectedHost::Herdr => {
+            controller.set_host(make_herdr(), workspace_id);
+        }
+        crate::rex::DetectedHost::Rex => {
+            controller.set_rex_host(
+                make_rex(),
+                env_get(crate::rex::SESSION_ENV),
+                env_get(crate::rex::BLOCK_ENV),
+            );
+        }
+        crate::rex::DetectedHost::Standalone => {}
+    }
+    host
 }
 
 type PanicHook = Box<dyn Fn(&std::panic::PanicHookInfo<'_>) + Send + Sync>;
@@ -1167,8 +1188,15 @@ fn resume_tui() -> io::Result<()> {
 const EMBEDDED_MARKDOWN_STYLE: &str = include_str!("../assets/markdown-style.json");
 
 fn markdown_style() -> String {
-    bundled_style_path(std::env::current_exe().ok().as_deref())
-        .or_else(|| embedded_style_path(crate::update::cache::cache_dir().as_deref()))
+    markdown_style_with(
+        std::env::current_exe().ok().as_deref(),
+        crate::update::cache::cache_dir().as_deref(),
+    )
+}
+
+fn markdown_style_with(exe: Option<&Path>, cache_dir: Option<&Path>) -> String {
+    bundled_style_path(exe)
+        .or_else(|| embedded_style_path(cache_dir))
         .unwrap_or_else(|| "dark".to_string())
 }
 
@@ -1176,27 +1204,53 @@ fn markdown_style() -> String {
 /// if absent or stale) so standalone installs can pass a real file path to `glow -s`. Never reads
 /// or writes inside the viewed repository.
 fn embedded_style_path(cache_dir: Option<&Path>) -> Option<String> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
     let dir = cache_dir?;
     if !dir.is_absolute() {
         return None;
     }
     let target = dir.join("markdown-style.json");
+    let target_str = target.to_str()?.to_owned();
     let up_to_date = std::fs::read_to_string(&target)
         .map(|existing| existing == EMBEDDED_MARKDOWN_STYLE)
         .unwrap_or(false);
     if !up_to_date {
         std::fs::create_dir_all(dir).ok()?;
-        let tmp = dir.join(format!(".markdown-style.{}.tmp", std::process::id()));
-        if std::fs::write(&tmp, EMBEDDED_MARKDOWN_STYLE).is_err() {
+        let pid = std::process::id();
+        let mut created = None;
+        for _ in 0..16 {
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp = dir.join(format!(".markdown-style.{pid}.{seq}.tmp"));
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)
+            {
+                Ok(f) => {
+                    created = Some((tmp, f));
+                    break;
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(_) => return None,
+            }
+        }
+        let (tmp, mut file) = created?;
+        if file.write_all(EMBEDDED_MARKDOWN_STYLE.as_bytes()).is_err() {
+            drop(file);
             let _ = std::fs::remove_file(&tmp);
             return None;
         }
+        drop(file);
         if std::fs::rename(&tmp, &target).is_err() {
             let _ = std::fs::remove_file(&tmp);
             return None;
         }
     }
-    Some(target.to_string_lossy().into_owned())
+    Some(target_str)
 }
 
 /// Find `assets/markdown-style.json` among the ancestors of the executable — the trusted
@@ -2496,6 +2550,214 @@ mod tests {
             "embedded markdown style must be valid JSON"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn markdown_style_with_falls_back_to_embedded_palette_for_standalone_binary() {
+        let exe_dir = tmp("standalone-exe");
+        let cache_dir = tmp("standalone-cache");
+        let exe = exe_dir.join("bin/herdr-file-viewer");
+        let chosen = markdown_style_with(Some(&exe), Some(&cache_dir));
+        assert_ne!(
+            chosen, "dark",
+            "standalone binary with a valid cache dir must use materialized palette, not dark"
+        );
+        assert!(chosen.ends_with("markdown-style.json"), "{chosen}");
+        assert_eq!(
+            std::fs::read_to_string(&chosen).unwrap(),
+            EMBEDDED_MARKDOWN_STYLE
+        );
+        // When both bundled and cache are unavailable, degrades to glow's built-in `dark`.
+        assert_eq!(markdown_style_with(Some(&exe), None), "dark");
+        let _ = std::fs::remove_dir_all(&exe_dir);
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn attach_host_with_wires_rex_herdr_and_standalone_without_cross_talk() {
+        use std::sync::{Arc, Mutex};
+
+        struct RecordingHerdr(Arc<Mutex<Vec<Vec<String>>>>);
+        impl crate::herdr::HerdrCli for RecordingHerdr {
+            fn run(&self, args: &[&str]) -> io::Result<()> {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push(args.iter().map(|s| s.to_string()).collect());
+                Ok(())
+            }
+            fn run_json(&self, args: &[&str]) -> io::Result<String> {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push(args.iter().map(|s| s.to_string()).collect());
+                Ok("[]".into())
+            }
+        }
+
+        struct RecordingRex(Arc<Mutex<Vec<Vec<String>>>>);
+        impl crate::rex::RexCli for RecordingRex {
+            fn run_json(&self, args: &[&str]) -> io::Result<String> {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push(args.iter().map(|s| s.to_string()).collect());
+                Ok(r#"{"blocks":[]}"#.into())
+            }
+        }
+
+        struct StubGit;
+        impl crate::controller::GitService for StubGit {
+            fn status(&self) -> std::collections::BTreeMap<PathBuf, crate::git::Status> {
+                std::collections::BTreeMap::new()
+            }
+            fn changed_set(
+                &self,
+                _baseline: crate::git::Baseline,
+            ) -> std::collections::BTreeMap<PathBuf, crate::git::Status> {
+                std::collections::BTreeMap::new()
+            }
+            fn diff(&self, _path: &Path, _baseline: crate::git::Baseline, _full: bool) -> String {
+                String::new()
+            }
+            fn diff_directory(&self, _rel: &Path, _baseline: crate::git::Baseline) -> String {
+                String::new()
+            }
+        }
+        struct StubContent;
+        impl crate::controller::ContentProvider for StubContent {
+            fn render(
+                &self,
+                _path: &Path,
+                _mode: crate::view_policy::ViewMode,
+                _diff: Option<&str>,
+            ) -> crate::controller::RenderResult {
+                crate::controller::RenderResult {
+                    content: ratatui::text::Text::raw("ok"),
+                    notices: Vec::new(),
+                    source: Some(vec!["ok".into()]),
+                }
+            }
+        }
+        struct StubEditor;
+        impl crate::controller::EditorHandoff for StubEditor {
+            fn open(&mut self, _file: &Path) -> crate::controller::EditorOutcome {
+                crate::controller::EditorOutcome::NoTakeover
+            }
+        }
+        struct StubClipboard;
+        impl crate::controller::Clipboard for StubClipboard {
+            fn copy(&mut self, _text: &str) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let make_ctrl = |root: &Path, is_git: bool| {
+            let components = crate::controller::Components {
+                providers: Box::new(move |_| crate::controller::RootProviders {
+                    git: std::sync::Arc::new(StubGit),
+                    content: Box::new(StubContent),
+                }),
+                editor: Box::new(StubEditor),
+                clipboard: Box::new(StubClipboard),
+                renderers: None,
+            };
+            Controller::new(
+                crate::root::Resolved {
+                    root: root.to_path_buf(),
+                    is_git_repo: is_git,
+                    repo_root: is_git.then(|| root.to_path_buf()),
+                    is_worktree: false,
+                    base_branch: None,
+                },
+                crate::git::Baseline::Head,
+                components,
+            )
+        };
+        let root = tmp("attach-host");
+        std::fs::write(root.join("a.txt"), "hi\n").unwrap();
+        // Initialize git so `W` runs the Rex overlay query and proves REX_SESSION vs REX_BLOCK
+        // are not swapped!
+        let _ = std::process::Command::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .current_dir(&root)
+            .status();
+
+        // 1. Rex environment: wires Rex (NOT Herdr), preserves session_id vs block_id order.
+        let herdr_calls = Arc::new(Mutex::new(Vec::new()));
+        let rex_calls = Arc::new(Mutex::new(Vec::new()));
+        let mut ctrl = make_ctrl(&root, true);
+        let detected = attach_host_with(
+            &mut ctrl,
+            None,
+            |k| match k {
+                "REX_SESSION" => Some("session:abc".into()),
+                "REX_BLOCK" => Some("block:xyz".into()),
+                _ => None,
+            },
+            || Box::new(RecordingHerdr(Arc::clone(&herdr_calls))),
+            || Box::new(RecordingRex(Arc::clone(&rex_calls))),
+        );
+        assert_eq!(detected, crate::rex::DetectedHost::Rex);
+        ctrl.handle(crate::intent::Intent::OpenFullscreen);
+        assert!(herdr_calls.lock().unwrap().is_empty());
+        assert_eq!(
+            rex_calls.lock().unwrap().as_slice(),
+            &[vec!["zoom".to_string(), "--on".to_string()]]
+        );
+        // Teardown helper releases Rex zoom without needing an explicit key intent.
+        ctrl.leave_host_zoom();
+        // `W` queries `block ls --json -s session:abc` (proving session_id and block_id were not
+        // swapped during startup wiring).
+        ctrl.handle(crate::intent::Intent::SwitchWorktree);
+        assert_eq!(
+            rex_calls.lock().unwrap().as_slice(),
+            &[
+                vec!["zoom".to_string(), "--on".to_string()],
+                vec!["zoom".to_string(), "--off".to_string()],
+                vec![
+                    "block".to_string(),
+                    "ls".to_string(),
+                    "--json".to_string(),
+                    "-s".to_string(),
+                    "session:abc".to_string(),
+                ],
+            ]
+        );
+
+        // 2. Standalone environment: wires neither Herdr nor Rex.
+        let herdr_calls = Arc::new(Mutex::new(Vec::new()));
+        let rex_calls = Arc::new(Mutex::new(Vec::new()));
+        let mut ctrl = make_ctrl(&root, false);
+        let detected = attach_host_with(
+            &mut ctrl,
+            None,
+            |_| None,
+            || Box::new(RecordingHerdr(Arc::clone(&herdr_calls))),
+            || Box::new(RecordingRex(Arc::clone(&rex_calls))),
+        );
+        assert_eq!(detected, crate::rex::DetectedHost::Standalone);
+        ctrl.handle(crate::intent::Intent::OpenFullscreen);
+        assert!(herdr_calls.lock().unwrap().is_empty());
+        assert!(rex_calls.lock().unwrap().is_empty());
+
+        // 3. Herdr environment: wires Herdr (NOT Rex).
+        let herdr_calls = Arc::new(Mutex::new(Vec::new()));
+        let rex_calls = Arc::new(Mutex::new(Vec::new()));
+        let mut ctrl = make_ctrl(&root, false);
+        let detected = attach_host_with(
+            &mut ctrl,
+            Some("ws-1".into()),
+            |k| (k == "HERDR_ENV").then(|| "1".into()),
+            || Box::new(RecordingHerdr(Arc::clone(&herdr_calls))),
+            || Box::new(RecordingRex(Arc::clone(&rex_calls))),
+        );
+        assert_eq!(detected, crate::rex::DetectedHost::Herdr);
+        ctrl.handle(crate::intent::Intent::OpenFullscreen);
+        assert!(rex_calls.lock().unwrap().is_empty());
+        assert_eq!(herdr_calls.lock().unwrap().len(), 1);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

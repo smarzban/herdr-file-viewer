@@ -28,10 +28,12 @@ assume that this content is hostile.
   combined release-details text); `404` withdraws a spotlight, while every other failure
   becomes typed, fail-silent outcomes. Remote Markdown reaches the configured renderer only on
   stdin and passes the terminal-control neutralizer, with no content-triggered actions. The
-  complete, atomic, safe-to-delete cache (`update-check.json`) and explicit spotlight dismissal
-  record (`spotlight-dismissal.json`) are the only viewer-owned persistent writes. The bounded
+  complete, atomic, safe-to-delete cache (`update-check.json`), explicit spotlight dismissal
+  record (`spotlight-dismissal.json`), and (for standalone installs outside a plugin checkout) the
+  materialized bundled Glow style (`markdown-style.json`) are the only viewer-owned persistent
+  writes. The bounded
   dismissal record stores the last dismissed accepted title/body separately, so remote refreshes
-  cannot overwrite it. Neither file affects the viewed root or Git repository.
+  cannot overwrite it. None of these files affects the viewed root or Git repository.
 
 - **Git invocations are hardened in untrusted repositories.** Because the opened repo may be
   hostile, queries disable configured clean, smudge, and process filters, and use `--no-ext-diff` /

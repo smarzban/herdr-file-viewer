@@ -575,18 +575,21 @@ fn opened_tab_id(json: &str) -> Option<String> {
 /// The Rex argv that opens a viewer on `target`, placed per `placement`.
 ///
 /// Verified against Rex 1.0.1 (`rex split --help` and `rex run --help`):
-/// - Split: `split --shell=none --split <right|below> [-b <anchor>] --label Files
-///   --env HERDR_FILE_VIEWER_ROOT=<root> [--env HERDR_FILE_VIEWER_OPEN=<file>] -- <exe>`
-/// - Tab (Rex window): `run --shell=none --label Files
+/// - Split: `split --shell=none --split <right|below> [-b <anchor>] [--cwd <neutral>]
+///   --label Files --env HERDR_FILE_VIEWER_ROOT=<root> [--env HERDR_FILE_VIEWER_OPEN=<file>]
+///   -- <exe>`
+/// - Tab (Rex window): `run --shell=none [--cwd <neutral>] --label Files
 ///   --env HERDR_FILE_VIEWER_ROOT=<root> [--env HERDR_FILE_VIEWER_OPEN=<file>] -- <exe>`
 ///
 /// `--shell=none` starts `<exe>` directly with no shell parsing. `anchor_block` is passed through
-/// `-b` only when flag-safe.
+/// `-b` only when flag-safe. `neutral_cwd` (e.g. `$HOME`) keeps the spawned viewer's initial
+/// `LAUNCH_DIR` out of any untrusted repository (even if `anchor_block` is sitting inside one).
 pub fn open_args_rex(
     target: &Target,
     placement: Placement,
     exe: &Path,
     anchor_block: Option<&str>,
+    neutral_cwd: Option<&Path>,
 ) -> Result<Vec<String>, String> {
     let utf8 = |p: &Path| {
         p.to_str()
@@ -596,6 +599,7 @@ pub fn open_args_rex(
     let root = utf8(&target.root)?;
     let file = target.file.as_deref().map(utf8).transpose()?;
     let exe_str = utf8(exe)?;
+    let cwd_str = neutral_cwd.map(utf8).transpose()?;
     let mut args = Vec::new();
     match placement {
         Placement::Split(direction) => {
@@ -615,6 +619,10 @@ pub fn open_args_rex(
             args.extend(["run", "--shell=none"].map(String::from));
         }
     }
+    if let Some(cwd) = cwd_str {
+        args.push("--cwd".to_string());
+        args.push(cwd);
+    }
     args.extend(["--label", TAB_LABEL, "--env"].map(String::from));
     args.push(format!("{}={root}", crate::host::ROOT_ENV));
     if let Some(file) = file {
@@ -633,11 +641,38 @@ pub fn open_viewer_rex(
     placement: Placement,
     exe: &Path,
     anchor_block: Option<&str>,
+    neutral_cwd: Option<&Path>,
 ) -> Result<(), String> {
-    let args = open_args_rex(target, placement, exe, anchor_block)?;
+    let args = open_args_rex(target, placement, exe, anchor_block, neutral_cwd)?;
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     rex.run(&args)
         .map_err(|_| "Rex could not open the file viewer".to_string())
+}
+
+/// Dispatch opening `target` to the active multiplexer host (herdr or Rex).
+///
+/// Outside both hosts (`Standalone`), returns an error instead of talking to an unrelated
+/// background herdr server.
+#[allow(clippy::too_many_arguments)]
+pub fn open_viewer_for_host(
+    host: crate::rex::DetectedHost,
+    herdr: &dyn HerdrCli,
+    rex: &dyn crate::rex::RexCli,
+    target: &Target,
+    placement: Placement,
+    exe: &Path,
+    anchor_block: Option<&str>,
+    neutral_cwd: Option<&Path>,
+) -> Result<(), String> {
+    match host {
+        crate::rex::DetectedHost::Herdr => open_viewer(herdr, target, placement),
+        crate::rex::DetectedHost::Rex => {
+            open_viewer_rex(rex, target, placement, exe, anchor_block, neutral_cwd)
+        }
+        crate::rex::DetectedHost::Standalone => {
+            Err("--pick-root requires running inside herdr or Rex".to_string())
+        }
+    }
 }
 
 /// Terminal event fed into [`drive_with_opener`].
@@ -710,14 +745,21 @@ pub fn run() -> io::Result<()> {
     let rex = crate::rex::LiveRex::patient_from_env();
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("herdr-file-viewer"));
     let rex_anchor = std::env::var(REX_ANCHOR_ENV).ok();
+    let neutral_cwd = RealFs.home();
     let outcome = drive_with_opener(
         &mut picker,
         &RealFs,
-        |target| match host {
-            crate::rex::DetectedHost::Rex => {
-                open_viewer_rex(&rex, target, placement, &exe, rex_anchor.as_deref())
-            }
-            _ => open_viewer(&herdr, target, placement),
+        |target| {
+            open_viewer_for_host(
+                host,
+                &herdr,
+                &rex,
+                target,
+                placement,
+                &exe,
+                rex_anchor.as_deref(),
+                neutral_cwd.as_deref(),
+            )
         },
         |p| terminal.draw(|f| draw(f, p, placement)).map(|_| ()),
         || loop {

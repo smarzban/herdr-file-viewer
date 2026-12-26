@@ -146,7 +146,7 @@ pub fn run_with(
     require_min_rex(&version_out)?;
 
     // 2. Resolve effective keybindings: explicit flag > existing managed header > default.
-    let existing_managed = fs::read_to_string(&managed_path).ok();
+    let existing_managed = read_optional_file(&managed_path)?;
     if let Some(ref text) = existing_managed
         && !is_managed(strip_bom(text))
     {
@@ -218,7 +218,7 @@ pub fn run_with(
 
     // 4. Prepare new managed file + updated init.lua.
     let new_managed = render_lua(binary, &keys)?;
-    let existing_init = fs::read_to_string(config_path).ok();
+    let existing_init = read_optional_file(config_path)?;
     let new_init = match &existing_init {
         Some(text) if requires_module(strip_bom(text)) => text.clone(),
         Some(text) => append_require(text),
@@ -233,14 +233,13 @@ pub fn run_with(
     }
 
     let backup = if init_changed && let Some(ref old_init) = existing_init {
-        let bp = backup_path_for(config_path);
-        fs::write(&bp, old_init)?;
-        Some(bp)
+        Some(write_backup_for(config_path, old_init)?)
     } else {
         None
     };
 
-    // 5. Write files, validate with `rex config check`, restore byte-for-byte on failure.
+    // 5. Write files, validate with `rex config check`, restore byte-for-byte on failure
+    // (including timeouts or spawn errors).
     if managed_changed {
         write_atomic(&managed_path, &new_managed)?;
     }
@@ -249,15 +248,25 @@ pub fn run_with(
         return Err(e);
     }
 
-    let check = host(&["config", "check"])?;
-    if !check.ok || config_check_has_errors(&check.stdout) {
-        restore_file(&managed_path, existing_managed.as_deref());
-        restore_file(config_path, existing_init.as_deref());
-        return Err(err(format!(
-            "rex config check failed after updating {}; restored previous files:\n{}",
-            config_path.display(),
-            combined_output(&check)
-        )));
+    match host(&["config", "check"]) {
+        Ok(check) if check.ok && !config_check_has_errors(&check.stdout) => {}
+        Ok(check) => {
+            restore_file(&managed_path, existing_managed.as_deref());
+            restore_file(config_path, existing_init.as_deref());
+            return Err(err(format!(
+                "rex config check failed after updating {}; restored previous files:\n{}",
+                config_path.display(),
+                combined_output(&check)
+            )));
+        }
+        Err(e) => {
+            restore_file(&managed_path, existing_managed.as_deref());
+            restore_file(config_path, existing_init.as_deref());
+            return Err(err(format!(
+                "rex config check failed to run after updating {}; restored previous files: {e}",
+                config_path.display()
+            )));
+        }
     }
 
     // 6. Reload Rex config unless `--no-reload`.
@@ -313,7 +322,7 @@ fn uninstall_with(
     host: &mut impl FnMut(&[&str]) -> io::Result<RexOutput>,
     stdout: &mut impl Write,
 ) -> io::Result<()> {
-    let existing_managed = fs::read_to_string(managed_path).ok();
+    let existing_managed = read_optional_file(managed_path)?;
     if let Some(ref text) = existing_managed
         && !is_managed(strip_bom(text))
     {
@@ -322,7 +331,7 @@ fn uninstall_with(
             managed_path.display()
         )));
     }
-    let existing_init = fs::read_to_string(config_path).ok();
+    let existing_init = read_optional_file(config_path)?;
     let new_init = existing_init.as_deref().map(remove_require_lines);
     let init_changed = existing_init.as_deref() != new_init.as_deref();
 
@@ -332,15 +341,19 @@ fn uninstall_with(
     }
 
     let backup = if init_changed && let Some(ref old_init) = existing_init {
-        let bp = backup_path_for(config_path);
-        fs::write(&bp, old_init)?;
-        Some(bp)
+        Some(write_backup_for(config_path, old_init)?)
     } else {
         None
     };
 
-    if existing_managed.is_some() {
-        let _ = fs::remove_file(managed_path);
+    if existing_managed.is_some()
+        && let Err(e) = fs::remove_file(managed_path)
+        && e.kind() != io::ErrorKind::NotFound
+    {
+        return Err(err(format!(
+            "could not remove {}: {e}",
+            managed_path.display()
+        )));
     }
     if init_changed
         && let Some(ref content) = new_init
@@ -350,14 +363,23 @@ fn uninstall_with(
         return Err(e);
     }
 
-    let check = host(&["config", "check"])?;
-    if !check.ok || config_check_has_errors(&check.stdout) {
-        restore_file(managed_path, existing_managed.as_deref());
-        restore_file(config_path, existing_init.as_deref());
-        return Err(err(format!(
-            "rex config check failed after uninstalling; restored previous files:\n{}",
-            combined_output(&check)
-        )));
+    match host(&["config", "check"]) {
+        Ok(check) if check.ok && !config_check_has_errors(&check.stdout) => {}
+        Ok(check) => {
+            restore_file(managed_path, existing_managed.as_deref());
+            restore_file(config_path, existing_init.as_deref());
+            return Err(err(format!(
+                "rex config check failed after uninstalling; restored previous files:\n{}",
+                combined_output(&check)
+            )));
+        }
+        Err(e) => {
+            restore_file(managed_path, existing_managed.as_deref());
+            restore_file(config_path, existing_init.as_deref());
+            return Err(err(format!(
+                "rex config check failed to run after uninstalling; restored previous files: {e}"
+            )));
+        }
     }
 
     if !args.no_reload {
@@ -440,7 +462,11 @@ fn invoked_binary_path() -> io::Result<PathBuf> {
             for dir in env::split_paths(&path_var) {
                 let cand = dir.join(&p);
                 if cand.is_file() {
-                    return Ok(cand);
+                    return if cand.is_absolute() {
+                        Ok(cand)
+                    } else {
+                        Ok(env::current_dir()?.join(cand))
+                    };
                 }
             }
         }
@@ -566,6 +592,34 @@ pub fn require_min_rex(version_output: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// Canonicalize one Rex key chord so modifier order (`shift+alt+f` vs `alt+shift+f`) compares
+/// identically across duplicate and keymap conflict checks.
+fn canonicalize_chord(chord: &str) -> Option<String> {
+    let lower = chord.to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = lower.split('+').collect();
+    if parts.iter().any(|p| p.is_empty()) {
+        return None;
+    }
+    if parts.len() == 1 {
+        return Some(lower);
+    }
+    let (mods, base) = parts.split_at(parts.len() - 1);
+    let mut mods: Vec<&str> = mods.to_vec();
+    let rank = |m: &str| match m {
+        "ctrl" | "control" => 0,
+        "alt" | "opt" | "option" => 1,
+        "shift" => 2,
+        "super" | "cmd" | "command" | "meta" | "win" => 3,
+        _ => 4,
+    };
+    mods.sort_by(|a, b| rank(a).cmp(&rank(b)).then(a.cmp(b)));
+    mods.push(base[0]);
+    Some(mods.join("+"))
+}
+
 /// Validate a key in Rex notation (`alt+f`, `alt+shift+f`, `ctrl+b>f`) or `none`.
 pub fn parse_key(raw: &str, flag: &str) -> io::Result<Option<String>> {
     let key = raw.trim();
@@ -576,12 +630,17 @@ pub fn parse_key(raw: &str, flag: &str) -> io::Result<Option<String>> {
         || key
             .chars()
             .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | '\\'));
-    let chords: Vec<String> = key.split('>').map(|c| c.to_ascii_lowercase()).collect();
-    if bad || chords.iter().any(String::is_empty) {
+    if bad {
         return Err(err(format!(
             "{flag} {raw:?}: expected a Rex key such as alt+f, alt+shift+f, or none"
         )));
     }
+    let chords: Option<Vec<String>> = key.split('>').map(canonicalize_chord).collect();
+    let Some(chords) = chords else {
+        return Err(err(format!(
+            "{flag} {raw:?}: expected a Rex key such as alt+f, alt+shift+f, or none"
+        )));
+    };
     Ok(Some(chords.join(">")))
 }
 
@@ -615,7 +674,7 @@ fn check_keymap_conflicts(keymap_json: &str, keys: &KeySet) -> io::Result<()> {
             let bound = b
                 .keys
                 .iter()
-                .map(|c| c.to_ascii_lowercase())
+                .map(|c| canonicalize_chord(c).unwrap_or_else(|| c.to_ascii_lowercase()))
                 .collect::<Vec<_>>()
                 .join(">");
             if bound == want {
@@ -634,11 +693,25 @@ fn check_keymap_conflicts(keymap_json: &str, keys: &KeySet) -> io::Result<()> {
     Ok(())
 }
 
+/// Whether a Rex keymap `source` string (e.g. `/Users/u/.config/rex/herdr-file-viewer.lua:187`
+/// or `C:\Users\u\AppData\Roaming\rex\herdr-file-viewer.lua:187:1`) refers to our managed file.
 fn is_our_source(source: &str) -> bool {
-    let path_part = source.split(':').next().unwrap_or(source);
-    Path::new(path_part)
-        .file_name()
-        .and_then(|n| n.to_str())
+    // Strip up to two trailing `:<digits>` (`:line` or `:line:col`) suffixes from the right so
+    // Windows drive colons (`C:\...`) are never split.
+    let mut path_part = source.trim();
+    for _ in 0..2 {
+        if let Some((head, tail)) = path_part.rsplit_once(':')
+            && !tail.is_empty()
+            && tail.bytes().all(|b| b.is_ascii_digit())
+        {
+            path_part = head;
+        } else {
+            break;
+        }
+    }
+    path_part
+        .rsplit(['/', '\\'])
+        .next()
         .is_some_and(|name| name == MANAGED_FILE)
 }
 
@@ -719,14 +792,193 @@ fn append_require(init: &str) -> String {
 }
 
 fn remove_require_lines(init: &str) -> String {
-    let kept: Vec<&str> = init.lines().filter(|line| !requires_module(line)).collect();
-    if kept.is_empty() {
-        String::new()
-    } else {
-        let mut out = kept.join("\n");
-        out.push('\n');
-        out
+    let has_bom = init.starts_with('\u{feff}');
+    let body = strip_bom(init);
+    let spans = find_module_require_spans(body);
+    if spans.is_empty() {
+        return init.to_string();
     }
+
+    // Group matched require spans per physical line (preserving exact `\r\n` vs `\n` and
+    // whether the file ends with a newline).
+    let mut out = String::with_capacity(init.len());
+    if has_bom {
+        out.push('\u{feff}');
+    }
+    let mut offset = 0usize;
+    let bytes = body.as_bytes();
+    while offset < body.len() {
+        let line_start = offset;
+        let line_end = match body[offset..].find('\n') {
+            Some(rel) => offset + rel + 1,
+            None => body.len(),
+        };
+        offset = line_end;
+
+        let line = &body[line_start..line_end];
+        let (line_no_nl, eol) = if let Some(s) = line.strip_suffix("\r\n") {
+            (s, "\r\n")
+        } else if let Some(s) = line.strip_suffix('\n') {
+            (s, "\n")
+        } else {
+            (line, "")
+        };
+
+        let line_spans: Vec<(usize, usize)> = spans
+            .iter()
+            .copied()
+            .filter(|&(s, e)| s >= line_start && e <= line_start + line_no_nl.len())
+            .map(|(s, e)| (s - line_start, e - line_start))
+            .collect();
+
+        if line_spans.is_empty() {
+            out.push_str(line);
+            continue;
+        }
+
+        // Remove each matched `require("herdr-file-viewer")` plus any immediately trailing `;`
+        // and horizontal spaces from `line_no_nl`. If what remains is only whitespace and/or a
+        // trailing single-line `--` comment, drop the whole line; otherwise keep the remaining
+        // user statements on that line verbatim.
+        let mut rebuilt = String::with_capacity(line_no_nl.len());
+        let mut pos = 0usize;
+        for (s, mut e) in line_spans {
+            if s > pos {
+                rebuilt.push_str(&line_no_nl[pos..s]);
+            }
+            // Consume optional horizontal whitespace + `;` + horizontal whitespace after the call.
+            let after = &line_no_nl[e..];
+            let trimmed = after.trim_start_matches([' ', '\t']);
+            if let Some(after_semi) = trimmed.strip_prefix(';') {
+                let after_ws = after_semi.trim_start_matches([' ', '\t']);
+                e = line_no_nl.len() - after_ws.len();
+            }
+            pos = e;
+        }
+        rebuilt.push_str(&line_no_nl[pos..]);
+
+        let rest_trimmed = rebuilt.trim();
+        let line_now_empty = rest_trimmed.is_empty()
+            || rest_trimmed == ";"
+            || rest_trimmed.starts_with("--")
+            || rest_trimmed
+                .strip_prefix(';')
+                .is_some_and(|r| r.trim().is_empty() || r.trim().starts_with("--"));
+        if !line_now_empty {
+            // Trim any leftover trailing `;` that separated a preceding statement from our require.
+            let cleaned = rebuilt.trim_end_matches([' ', '\t']);
+            let cleaned = cleaned.strip_suffix(';').unwrap_or(cleaned);
+            out.push_str(cleaned);
+            out.push_str(eol);
+        } else if bytes.get(line_start..line_end).is_some() {
+            // Whole line was solely our require (+ optional comment); drop it.
+        }
+    }
+    out
+}
+
+/// Find `(start, end)` byte spans of live `require("herdr-file-viewer")` /
+/// `require 'herdr-file-viewer'` calls outside Lua comments and strings across the full file.
+fn find_module_require_spans(text: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let tail = &text[i..];
+        if let Some(after) = tail.strip_prefix("--") {
+            let skip = match long_bracket_level(after) {
+                Some(level) => level + 2 + long_bracket_end(&after[level + 2..], level),
+                None => after.find('\n').unwrap_or(after.len()),
+            };
+            i += 2 + skip;
+            continue;
+        }
+        if let Some(level) = long_bracket_level(tail) {
+            i += level + 2 + long_bracket_end(&tail[level + 2..], level);
+            continue;
+        }
+        if matches!(bytes[i], b'"' | b'\'') {
+            let quote = bytes[i];
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                    continue;
+                }
+                if bytes[i] == b'\n' {
+                    break;
+                }
+                if bytes[i] == quote {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if tail.starts_with("require") {
+            let prev_is_ident = i > 0
+                && matches!(
+                    bytes[i - 1],
+                    b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'.' | b':'
+                );
+            if !prev_is_ident && let Some(end) = match_module_require_end(text, i) {
+                spans.push((i, end));
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    spans
+}
+
+/// If `text[start..]` is `require("herdr-file-viewer")` or `require 'herdr-file-viewer'`,
+/// return the byte offset immediately after the closing `)` or quote.
+fn match_module_require_end(text: &str, start: usize) -> Option<usize> {
+    let mut pos = start + "require".len();
+    let bytes = text.as_bytes();
+    // Must not be part of a longer identifier (e.g. `require_all`).
+    if bytes
+        .get(pos)
+        .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+    {
+        return None;
+    }
+    while bytes.get(pos).is_some_and(|b| matches!(b, b' ' | b'\t')) {
+        pos += 1;
+    }
+    let has_paren = bytes.get(pos) == Some(&b'(');
+    if has_paren {
+        pos += 1;
+        while bytes.get(pos).is_some_and(|b| matches!(b, b' ' | b'\t')) {
+            pos += 1;
+        }
+    }
+    let quote = *bytes.get(pos)?;
+    if !matches!(quote, b'"' | b'\'') {
+        return None;
+    }
+    pos += 1;
+    let rest = text.get(pos..)?;
+    if !rest.starts_with(MODULE_NAME) {
+        return None;
+    }
+    pos += MODULE_NAME.len();
+    if bytes.get(pos) != Some(&quote) {
+        return None;
+    }
+    pos += 1;
+    if has_paren {
+        while bytes.get(pos).is_some_and(|b| matches!(b, b' ' | b'\t')) {
+            pos += 1;
+        }
+        if bytes.get(pos) != Some(&b')') {
+            return None;
+        }
+        pos += 1;
+    }
+    Some(pos)
 }
 
 fn long_bracket_level(text: &str) -> Option<usize> {
@@ -801,7 +1053,7 @@ fn lua_quote(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if c.is_control() => out.push_str(&format!("\\{}", c as u32)),
+            c if c.is_ascii_control() => out.push_str(&format!("\\{:03}", c as u32)),
             c => out.push(c),
         }
     }
@@ -861,9 +1113,22 @@ local function trim(s)
   return (s or ""):gsub("^%s+", ""):gsub("%s+$", "")
 end
 
+local function home_dir()
+  return os.getenv("HOME") or os.getenv("USERPROFILE")
+end
+
 local function url_path(s)
-  s = s:gsub("^file://[^/]*", "")
-  return (s:gsub("%%(%x%x)", function(h) return string.char(tonumber(h, 16)) end))
+  if type(s) ~= "string" or s == "" then return nil end
+  if s:sub(1, 7) == "file://" then
+    local rest = s:sub(8)
+    local slash = rest:find("/", 1, true)
+    if not slash then return nil end
+    s = rest:sub(slash)
+    s = s:gsub("%%(%x%x)", function(h) return string.char(tonumber(h, 16)) end)
+    -- Normalize `/C:/Users/...` file URLs on Windows to `C:/Users/...`.
+    s = s:gsub("^/(%a:/)", "%1")
+  end
+  return s ~= "" and s or nil
 end
 
 -- The block the action runs for: the caller's, else the focused block of the session's
@@ -880,15 +1145,23 @@ local function target_block(ctx)
   return nil
 end
 
--- Working directory of the focused pane: foreground process, else reported pwd, else $HOME.
-local function block_cwd(block_id)
+-- Working directory of a block: foreground process, else reported pwd, else nil (no $HOME
+-- fallback, so an unreadable block never falsely matches a summon from $HOME).
+local function block_cwd_exact(block_id)
   if block_id ~= nil then
     local p = rex.block.call(TERMINAL, "process", {{ block_id = block_id }})
-    if p and p.foreground and p.foreground.cwd then return p.foreground.cwd end
+    if p and p.foreground and p.foreground.cwd and p.foreground.cwd ~= "" then
+      return p.foreground.cwd
+    end
     local d = rex.block.call(TERMINAL, "pwd", {{ block_id = block_id }})
     if d and d.pwd then return url_path(d.pwd) end
   end
-  return os.getenv("HOME")
+  return nil
+end
+
+-- Working directory of the focused pane, falling back to $HOME / $USERPROFILE.
+local function block_cwd(block_id)
+  return block_cwd_exact(block_id) or home_dir()
 end
 
 -- Read `open_direction` (`right` | `down`) from the viewer's own config resolver.
@@ -903,22 +1176,34 @@ end
 -- Resolve a directory to its canonical git worktree root (same logic as the viewer).
 local function resolve_root(dir)
   if not dir or dir == "" then return nil end
-  local ok, r = pcall(rex.exec, {{ HFV_BIN, "--print-root", dir }}, {{ timeout = 3 }})
+  local ok, r = pcall(rex.exec, {{ HFV_BIN, "--print-root=" .. dir }}, {{ timeout = 3 }})
   if ok and r and r.code == 0 then
-    local out = trim(r.stdout)
+    local out = (r.stdout or ""):gsub("[\r\n]+$", "")
     if out ~= "" then return out end
   end
   return dir
 end
 
--- First placed viewer block in this session whose root matches `target_root`, or nil.
+-- First dedicated `Files` window block in this session whose root matches `target_root`, or nil.
+-- Checks only windows labelled `Files` (opened by `file_viewer_tab` / `file_viewer_at_tab`),
+-- never splits inside a user's workspace window.
 local function find_viewer_for_root(target_root)
   if not target_root then return nil end
-  local list = must(rex.session.list_blocks{{}})
-  for _, b in ipairs(list.blocks or {{}}) do
-    if b.label == VIEWER_LABEL and b.placement == "placed" then
-      local b_root = resolve_root(block_cwd(b.block_id))
-      if b_root == target_root then return b end
+  local view = must(rex.session.view{{}})
+  for _, w in ipairs(view.windows or {{}}) do
+    if w.label == VIEWER_LABEL then
+      for _, layer in ipairs(w.layers or {{}}) do
+        if layer.kind == "tiled" then
+          for _, b in ipairs(layer.blocks or {{}}) do
+            if b.label == VIEWER_LABEL then
+              local b_cwd = block_cwd_exact(b.block_id)
+              if b_cwd and resolve_root(b_cwd) == target_root then
+                return b
+              end
+            end
+          end
+        end
+      end
     end
   end
   return nil
@@ -927,7 +1212,9 @@ end
 -- Approximate window size in cells so the floating picker sizes to ~82x19 cells.
 local function window_cells(block_id)
   local size = block_id and rex.block.call(TERMINAL, "size", {{ block_id = block_id }})
-  if not size or not size.columns then return nil end
+  if not size or not size.columns or not size.rows or size.columns <= 0 or size.rows <= 0 then
+    return nil
+  end
   local view = rex.session.view{{}}
   local function find(node)
     if type(node) ~= "table" then return nil end
@@ -939,11 +1226,19 @@ local function window_cells(block_id)
     return nil
   end
   local rect = view and find(view.windows) or {{ 0, 0, 1, 1 }}
+  if not rect or not rect[3] or not rect[4] or rect[3] <= 0 or rect[4] <= 0 then
+    return nil
+  end
   return size.columns / rect[3], size.rows / rect[4]
 end
 
-local function viewer_block(label, cwd, argv, env)
-  local opts = {{ command = argv, cwd = cwd }}
+-- Start the viewer in a neutral cwd ($HOME / $USERPROFILE) and pass the viewed directory via
+-- `HERDR_FILE_VIEWER_ROOT` so `proc::in_launch_dir` never executes external renderers or tools
+-- inside an untrusted repository.
+local function viewer_block(label, argv, env)
+  local opts = {{ command = argv }}
+  local neutral = home_dir()
+  if neutral ~= nil and neutral ~= "" then opts.cwd = neutral end
   if env ~= nil then opts.env = env end
   return {{
     block = {{
@@ -956,7 +1251,6 @@ end
 
 local function open_picker_layer(ctx, placement)
   local block_id = target_block(ctx)
-  local cwd = block_cwd(block_id)
   local cols, rows = window_cells(block_id)
   local w = cols and math.min(0.9, 82 / cols) or 0.6
   local h = rows and math.min(0.9, 19 / rows) or 0.4
@@ -965,7 +1259,7 @@ local function open_picker_layer(ctx, placement)
   local r = must(rex.session.new_layer{{
     bounds = {{ (1 - w) / 2, (1 - h) / 2, w, h }},
     focus = true,
-    layout = viewer_block(PICKER_LABEL, cwd, {{ HFV_BIN, "--pick-root" }}, env),
+    layout = viewer_block(PICKER_LABEL, {{ HFV_BIN, "--pick-root" }}, env),
   }})
   return {{ block_id = r.block_ids and r.block_ids[1], opened = true }}
 end
@@ -978,13 +1272,14 @@ rex.action{{
   keywords = "file viewer tree diff git split",
   run = function(ctx, args)
     local block_id = target_block(ctx)
-    local cwd = block_cwd(block_id)
+    local root = block_cwd(block_id)
+    local env = root and {{ HERDR_FILE_VIEWER_ROOT = root }} or nil
     local r = must(rex.session.new_split{{
       anchor_id = block_id,
       direction = split_direction(),
       side = "after",
       focus = true,
-      layout = viewer_block(VIEWER_LABEL, cwd, {{ HFV_BIN }}, nil),
+      layout = viewer_block(VIEWER_LABEL, {{ HFV_BIN }}, env),
     }})
     return {{ block_id = r.block_ids and r.block_ids[1], opened = true }}
   end,
@@ -998,16 +1293,17 @@ rex.action{{
   keywords = "file viewer tree diff git tab window",
   run = function(ctx, args)
     local block_id = target_block(ctx)
-    local cwd = block_cwd(block_id)
-    local existing = find_viewer_for_root(resolve_root(cwd))
+    local root = block_cwd(block_id)
+    local existing = find_viewer_for_root(resolve_root(root))
     if existing then
       must(rex.session.focus_block{{ block_id = existing.block_id }})
       return {{ block_id = existing.block_id, opened = false }}
     end
+    local env = root and {{ HERDR_FILE_VIEWER_ROOT = root }} or nil
     local r = must(rex.session.new_window{{
       window_label = VIEWER_LABEL,
       focus = true,
-      layout = viewer_block(VIEWER_LABEL, cwd, {{ HFV_BIN }}, nil),
+      layout = viewer_block(VIEWER_LABEL, {{ HFV_BIN }}, env),
     }})
     return {{ block_id = r.block_ids and r.block_ids[1], opened = true }}
   end,
@@ -1048,7 +1344,21 @@ rex.action{{
     ))
 }
 
-fn backup_path_for(config_path: &Path) -> PathBuf {
+/// Read a file that may legitimately not exist yet. Returns `Ok(None)` ONLY on `NotFound`;
+/// permission errors, invalid UTF-8, and other I/O errors are returned as `Err` so setup never
+/// silently overwrites an unreadable user config.
+fn read_optional_file(path: &Path) -> io::Result<Option<String>> {
+    match fs::read_to_string(path) {
+        Ok(content) => Ok(Some(content)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(err(format!("could not read {}: {e}", path.display()))),
+    }
+}
+
+fn write_backup_for(config_path: &Path, content: &str) -> io::Result<PathBuf> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static BACKUP_SEQ: AtomicU64 = AtomicU64::new(0);
+
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -1057,14 +1367,82 @@ fn backup_path_for(config_path: &Path) -> PathBuf {
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("init.lua");
-    config_path.with_file_name(format!("{name}.hfv-backup-{secs}-{}", std::process::id()))
+    let pid = std::process::id();
+    for _ in 0..32 {
+        let seq = BACKUP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let bp = if seq == 0 {
+            config_path.with_file_name(format!("{name}.hfv-backup-{secs}-{pid}"))
+        } else {
+            config_path.with_file_name(format!("{name}.hfv-backup-{secs}-{pid}-{seq}"))
+        };
+        match open_private_new(&bp) {
+            Ok(mut file) => {
+                file.write_all(content.as_bytes())?;
+                return Ok(bp);
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(err("could not create unique backup file"))
+}
+
+fn open_private_new(path: &Path) -> io::Result<fs::File> {
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
+
+/// If `path` is a symlink (e.g. dotfiles checkout), resolve its target so atomic renames update
+/// the target in place rather than detaching the symlink.
+fn resolve_write_target(path: &Path) -> io::Result<PathBuf> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => fs::canonicalize(path),
+        _ => Ok(path.to_path_buf()),
+    }
 }
 
 fn write_atomic(path: &Path, content: &str) -> io::Result<()> {
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
-    let tmp = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
-    fs::write(&tmp, content)?;
-    if let Err(e) = fs::rename(&tmp, path) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let target = resolve_write_target(path)?;
+    let existing_perms = fs::metadata(&target).ok().map(|m| m.permissions());
+    let name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let pid = std::process::id();
+    let mut created = None;
+    for _ in 0..32 {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = target.with_file_name(format!(".{name}.{pid}.{seq}.tmp"));
+        match open_private_new(&tmp) {
+            Ok(f) => {
+                created = Some((tmp, f));
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let (tmp, mut file) =
+        created.ok_or_else(|| err("could not create unique temporary config file"))?;
+    if let Err(e) = file.write_all(content.as_bytes()) {
+        drop(file);
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    drop(file);
+    if let Some(perms) = existing_perms {
+        let _ = fs::set_permissions(&tmp, perms);
+    }
+    if let Err(e) = fs::rename(&tmp, &target) {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
@@ -1099,7 +1477,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_key_validates_rex_notation_and_none() {
+    fn parse_key_validates_rex_notation_modifier_order_and_none() {
         assert_eq!(
             parse_key("alt+f", "--split-key").unwrap(),
             Some("alt+f".into())
@@ -1107,6 +1485,11 @@ mod tests {
         assert_eq!(
             parse_key("Alt+Shift+F", "--tab-key").unwrap(),
             Some("alt+shift+f".into())
+        );
+        assert_eq!(
+            parse_key("shift+alt+f", "--tab-key").unwrap(),
+            Some("alt+shift+f".into()),
+            "modifier order must canonicalize so shift+alt+f matches alt+shift+f"
         );
         assert_eq!(
             parse_key("ctrl+b>f", "--split-key").unwrap(),
@@ -1117,6 +1500,24 @@ mod tests {
         assert!(parse_key("alt + f", "--split-key").is_err());
         assert!(parse_key("alt+\"f", "--split-key").is_err());
         assert!(parse_key("ctrl+b>", "--split-key").is_err());
+        assert!(parse_key("alt++f", "--split-key").is_err());
+    }
+
+    #[test]
+    fn is_our_source_handles_unix_and_windows_drive_paths() {
+        assert!(is_our_source(
+            "/Users/alice/.config/rex/herdr-file-viewer.lua:187"
+        ));
+        assert!(is_our_source(
+            r"C:\Users\alice\AppData\Roaming\rex\herdr-file-viewer.lua:187"
+        ));
+        assert!(is_our_source(
+            r"C:\Users\alice\AppData\Roaming\rex\herdr-file-viewer.lua:187:12"
+        ));
+        assert!(!is_our_source(
+            r"C:\Users\alice\AppData\Roaming\rex\init.lua:10"
+        ));
+        assert!(!is_our_source("/Users/alice/.config/rex/tsk.lua:42"));
     }
 
     #[test]
@@ -1131,19 +1532,45 @@ mod tests {
     }
 
     #[test]
-    fn lua_quote_escapes_special_characters() {
+    fn remove_require_lines_preserves_bom_crlf_comments_and_inline_statements() {
+        // Untouched CRLF file without trailing newline stays byte-for-byte identical.
+        let untouched = "local x = 1\r\nlocal y = 2";
+        assert_eq!(remove_require_lines(untouched), untouched);
+
+        // Multi-line comment containing require is untouched.
+        let commented = "--[[\nrequire(\"herdr-file-viewer\")\n]]\nlocal ok = true\n";
+        assert_eq!(remove_require_lines(commented), commented);
+
+        // BOM + standalone require removes only the require and keeps BOM + rest.
+        let bom_init = "\u{feff}require(\"herdr-file-viewer\")\r\nlocal keep = 1\r\n";
+        assert_eq!(remove_require_lines(bom_init), "\u{feff}local keep = 1\r\n");
+
+        // Unrelated command on the same line survives uninstall.
+        let inline = "require(\"herdr-file-viewer\"); require(\"my-shortcuts\")\n";
+        assert_eq!(remove_require_lines(inline), "require(\"my-shortcuts\")\n");
+    }
+
+    #[test]
+    fn lua_quote_escapes_special_and_zero_pads_ascii_controls() {
         assert_eq!(lua_quote(r#"C:\Users\a "b""#), r#""C:\\Users\\a \"b\"""#);
+        // `\x01` followed by `'0'` must become `"\0010"`, NOT `"\10"` (newline in Lua).
+        assert_eq!(lua_quote("\x010"), r#""\0010""#);
     }
 
     #[test]
     fn config_path_honors_rex_config_then_xdg_then_home() {
-        let p = resolve_rex_config_path_with(false, |k| match k {
-            "REX_CONFIG" => Some(OsString::from("/custom/rex/init.lua")),
+        let abs_override = if cfg!(windows) {
+            r"C:\custom\rex\init.lua"
+        } else {
+            "/custom/rex/init.lua"
+        };
+        let p = resolve_rex_config_path_with(cfg!(windows), |k| match k {
+            "REX_CONFIG" => Some(OsString::from(abs_override)),
             "XDG_CONFIG_HOME" => Some(OsString::from("/xdg")),
             _ => None,
         })
         .unwrap();
-        assert_eq!(p, PathBuf::from("/custom/rex/init.lua"));
+        assert_eq!(p, PathBuf::from(abs_override));
 
         let p = resolve_rex_config_path_with(false, |k| match k {
             "XDG_CONFIG_HOME" => Some(OsString::from("/xdg")),

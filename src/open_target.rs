@@ -57,7 +57,9 @@ pub enum CliAction {
     PrintOpenDirection,
     /// Resolve `path` to its canonical tree root (worktree top level, else directory) and print
     /// it on one line, then exit. Used by Rex's window launcher for root-aware deduplication.
-    PrintRoot(PathBuf),
+    /// `None` when `--print-root` was passed without a directory (prints a usage error instead of
+    /// launching the TUI).
+    PrintRoot(Option<PathBuf>),
     /// Run the root-picker popup (`--pick-root`): ask for a directory, open a viewer tab there.
     PickRoot,
     /// Configure Rex terminal actions and keybindings (`setup rex [...]`).
@@ -94,7 +96,7 @@ where
     let mut launch_tab = false;
     let mut launch = false;
     let mut print_direction = false;
-    let mut print_root: Option<PathBuf> = None;
+    let mut print_root: Option<Option<PathBuf>> = None;
     let mut pick_root = false;
     let mut iter = raw.iter().peekable();
     while let Some(arg) = iter.next() {
@@ -112,15 +114,15 @@ where
                 print_direction = true;
             }
             "--print-root" => {
-                if let Some(dir) = iter.peek().filter(|s| !s.is_empty() && !s.starts_with('-')) {
-                    print_root = Some(PathBuf::from(dir.as_str()));
+                if let Some(dir) = iter.peek().filter(|s| !s.is_empty()) {
+                    print_root = Some(Some(PathBuf::from(dir.as_str())));
                     iter.next();
+                } else {
+                    print_root = Some(None);
                 }
             }
-            a if let Some(v) = a.strip_prefix("--print-root=")
-                && !v.is_empty() =>
-            {
-                print_root = Some(PathBuf::from(v));
+            a if let Some(v) = a.strip_prefix("--print-root=") => {
+                print_root = Some((!v.is_empty()).then(|| PathBuf::from(v)));
             }
             "--pick-root" => {
                 pick_root = true;

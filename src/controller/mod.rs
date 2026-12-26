@@ -3361,7 +3361,9 @@ impl Controller {
     /// the host pane never stays zoomed after the viewer has returned to (or left) the split. A
     /// no-op when the viewer did not zoom the pane, so an ordinary `Esc`/`z`/`W` never spawns a
     /// stray `pane zoom` call.
-    fn leave_host_zoom(&mut self) {
+    /// Release host pane zoom if currently zoomed. Called on explicit transitions and on
+    /// terminal-loop teardown so an I/O error never strands the host pane zoomed.
+    pub fn leave_host_zoom(&mut self) {
         if self.host_zoomed {
             self.host_zoom(false);
         }

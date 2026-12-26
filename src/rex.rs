@@ -77,6 +77,14 @@ pub trait RexCli {
     /// Run `rex --autostart=false <args…>` and return stdout on exit 0.
     fn run_json(&self, args: &[&str]) -> io::Result<String>;
 
+    /// Run `rex --autostart=false <args…>` bounded to at most `timeout`.
+    ///
+    /// Default delegates to [`run_json`](Self::run_json) for simple test stubs; [`LiveRex`]
+    /// enforces the tighter per-call timeout so multi-call overlays obey one total budget.
+    fn run_json_with_timeout(&self, args: &[&str], _timeout: Duration) -> io::Result<String> {
+        self.run_json(args)
+    }
+
     /// Run `rex --autostart=false <args…>` when only success/failure matters.
     fn run(&self, args: &[&str]) -> io::Result<()> {
         self.run_json(args).map(|_| ())
@@ -86,25 +94,43 @@ pub trait RexCli {
 /// Subprocess execution seam for [`LiveRex`], injected in tests so no real `rex` is needed.
 pub trait RexRunner {
     fn run(&self, program: &OsString, args: &[&str]) -> io::Result<Output>;
+
+    /// Run with an explicit timeout override (in addition to any default runner timeout).
+    fn run_with_timeout(
+        &self,
+        program: &OsString,
+        args: &[&str],
+        _timeout: Option<Duration>,
+    ) -> io::Result<Output> {
+        self.run(program, args)
+    }
 }
 
 /// Real subprocess runner: always prepends `--autostart=false`, runs in the launch dir, and
-/// enforces an optional bounded timeout via [`crate::proc::wait_until`].
+/// enforces an optional bounded timeout via [`crate::proc::capture`].
 #[derive(Default)]
 pub struct RealRexRunner {
     timeout: Option<Duration>,
 }
 
-impl RexRunner for RealRexRunner {
-    fn run(&self, program: &OsString, args: &[&str]) -> io::Result<Output> {
+impl RealRexRunner {
+    fn exec(
+        &self,
+        program: &OsString,
+        args: &[&str],
+        timeout: Option<Duration>,
+    ) -> io::Result<Output> {
+        let effective = match (self.timeout, timeout) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
         let started = Instant::now();
         let mut command = Command::new(program);
         crate::proc::in_launch_dir(&mut command)
             .arg("--autostart=false")
             .args(args);
         let captured = crate::proc::capture(&mut command, u64::MAX, &|| {
-            self.timeout
-                .is_some_and(|timeout| started.elapsed() >= timeout)
+            effective.is_some_and(|t| started.elapsed() >= t)
         })
         .map_err(|error| match error {
             CaptureError::NotStarted => io::Error::other("rex could not be started"),
@@ -117,6 +143,21 @@ impl RexRunner for RealRexRunner {
             stdout: captured.stdout,
             stderr: Vec::new(),
         })
+    }
+}
+
+impl RexRunner for RealRexRunner {
+    fn run(&self, program: &OsString, args: &[&str]) -> io::Result<Output> {
+        self.exec(program, args, None)
+    }
+
+    fn run_with_timeout(
+        &self,
+        program: &OsString,
+        args: &[&str],
+        timeout: Option<Duration>,
+    ) -> io::Result<Output> {
+        self.exec(program, args, timeout)
     }
 }
 
@@ -154,9 +195,8 @@ impl<R: RexRunner> LiveRex<R> {
     }
 }
 
-impl<R: RexRunner> RexCli for LiveRex<R> {
-    fn run_json(&self, args: &[&str]) -> io::Result<String> {
-        let out = self.runner.run(&self.program, args)?;
+impl<R: RexRunner> LiveRex<R> {
+    fn finish_output(out: Output) -> io::Result<String> {
         if !out.status.success() {
             let detail = String::from_utf8_lossy(&out.stderr).trim().to_string();
             return Err(io::Error::other(if detail.is_empty() {
@@ -169,10 +209,23 @@ impl<R: RexRunner> RexCli for LiveRex<R> {
     }
 }
 
+impl<R: RexRunner> RexCli for LiveRex<R> {
+    fn run_json(&self, args: &[&str]) -> io::Result<String> {
+        Self::finish_output(self.runner.run(&self.program, args)?)
+    }
+
+    fn run_json_with_timeout(&self, args: &[&str], timeout: Duration) -> io::Result<String> {
+        Self::finish_output(
+            self.runner
+                .run_with_timeout(&self.program, args, Some(timeout))?,
+        )
+    }
+}
+
 /// Resolve the `rex` CLI binary path from the live environment.
 ///
-/// Order: `$REX_BIN` (if non-empty and exists) → `rex` on `$PATH` (if executable found) →
-/// macOS `Rex.app` bundled CLI → bare `"rex"`.
+/// Order: `$REX_BIN` (if non-empty — always honored so explicit overrides never silently fall
+/// through to a different `rex`) → `rex` on `$PATH` → macOS `Rex.app` bundled CLI → bare `"rex"`.
 pub fn resolve_program_from_env() -> OsString {
     resolve_program(
         std::env::var(BIN_ENV).ok(),
@@ -187,9 +240,7 @@ pub fn resolve_program(
     path_env: Option<OsString>,
     exists: impl Fn(&Path) -> bool,
 ) -> OsString {
-    if let Some(p) = rex_bin_env.filter(|s| !s.is_empty())
-        && exists(Path::new(&p))
-    {
+    if let Some(p) = rex_bin_env.filter(|s| !s.is_empty()) {
         return OsString::from(p);
     }
     if let Some(path_var) = path_env {
@@ -283,6 +334,8 @@ fn status_priority(state: &str) -> u8 {
 }
 
 /// Extract the highest-priority non-empty program status from `block call program_status` JSON.
+///
+/// Matches Rex's `program_status` contract: unknown non-empty state strings normalize to `"idle"`.
 pub fn parse_program_status(json: &str) -> Option<String> {
     let parsed: RexProgramStatus = serde_json::from_str(json).ok()?;
     parsed
@@ -290,6 +343,10 @@ pub fn parse_program_status(json: &str) -> Option<String> {
         .into_iter()
         .filter_map(|r| r.state)
         .filter(|s| !s.is_empty())
+        .map(|s| match s.as_str() {
+            "working" | "blocked" | "error" | "done" | "idle" => s,
+            _ => "idle".to_string(),
+        })
         .max_by_key(|s| status_priority(s))
 }
 
@@ -307,14 +364,39 @@ pub fn parse_process_cwd(json: &str) -> Option<PathBuf> {
 pub fn parse_pwd_cwd(json: &str) -> Option<PathBuf> {
     let parsed: RexPwdInfo = serde_json::from_str(json).ok()?;
     let raw = parsed.pwd.filter(|s| !s.is_empty())?;
+    decode_pwd_value(&raw, cfg!(windows))
+}
+
+fn decode_pwd_value(raw: &str, windows: bool) -> Option<PathBuf> {
     let path_str = if let Some(rest) = raw.strip_prefix("file://") {
-        // Strip host component up to the first `/`.
-        let after_host = rest.find('/').map(|i| &rest[i..]).unwrap_or(rest);
-        percent_decode(after_host)
+        // Require a path slash after the host component; bare `file://hostname` has no path.
+        let slash = rest.find('/')?;
+        let decoded = percent_decode(&rest[slash..]);
+        if windows {
+            strip_windows_url_slash(&decoded).to_string()
+        } else {
+            decoded
+        }
     } else {
-        raw
+        raw.to_string()
     };
     (!path_str.is_empty()).then(|| PathBuf::from(path_str))
+}
+
+/// Turn `/C:/Users/…` (file URL form on Windows) into `C:/Users/…` so it matches Windows worktree
+/// roots returned by `git worktree list`.
+fn strip_windows_url_slash(path: &str) -> &str {
+    let bytes = path.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0] == b'/'
+        && bytes[1].is_ascii_alphabetic()
+        && bytes[2] == b':'
+        && (bytes.len() == 3 || bytes[3] == b'/')
+    {
+        &path[1..]
+    } else {
+        path
+    }
 }
 
 fn percent_decode(s: &str) -> String {
@@ -418,20 +500,44 @@ pub fn worktree_overlay(
 }
 
 /// Query Rex for live agent panes in `session_id` (excluding `our_block_id`) and map them onto
-/// `worktrees`. Bounded by [`OVERLAY_TOTAL_BUDGET`] and [`MAX_OVERLAY_BLOCKS`] so `W` stays
-/// responsive even in large sessions. Degrades cleanly on any Rex error.
+/// `worktrees`. Bounded by [`OVERLAY_TOTAL_BUDGET`] and [`MAX_OVERLAY_BLOCKS`] — every individual
+/// `rex` call receives only the remaining time in the shared budget so `W` cannot stall past 1.5 s
+/// even when Rex is slow. Degrades cleanly on any Rex error.
 pub fn query_worktree_overlay(
     rex: &dyn RexCli,
     worktrees: &[Worktree],
     session_id: Option<&str>,
     our_block_id: Option<&str>,
 ) -> (Vec<Option<String>>, Option<PathBuf>) {
-    let deadline = Instant::now() + OVERLAY_TOTAL_BUDGET;
+    query_worktree_overlay_with_budget(
+        rex,
+        worktrees,
+        session_id,
+        our_block_id,
+        OVERLAY_TOTAL_BUDGET,
+    )
+}
+
+fn query_worktree_overlay_with_budget(
+    rex: &dyn RexCli,
+    worktrees: &[Worktree],
+    session_id: Option<&str>,
+    our_block_id: Option<&str>,
+    budget: Duration,
+) -> (Vec<Option<String>>, Option<PathBuf>) {
+    let deadline = Instant::now() + budget;
+    let remaining = |deadline: Instant| {
+        let left = deadline.saturating_duration_since(Instant::now());
+        (!left.is_zero()).then_some(left)
+    };
+    let Some(rem) = remaining(deadline) else {
+        return (vec![None; worktrees.len()], None);
+    };
     let mut ls_args: Vec<&str> = vec!["block", "ls", "--json"];
     if let Some(sid) = session_id.filter(|s| !s.is_empty() && crate::launch::is_flag_safe(s)) {
         ls_args.extend(["-s", sid]);
     }
-    let Ok(blocks_json) = rex.run_json(&ls_args) else {
+    let Ok(blocks_json) = rex.run_json_with_timeout(&ls_args, rem) else {
         return (vec![None; worktrees.len()], None);
     };
     let blocks = serde_json::from_str::<RexBlockList>(&blocks_json)
@@ -445,9 +551,9 @@ pub fn query_worktree_overlay(
         .filter(|b| b.placement.as_deref().unwrap_or("placed") == "placed")
         .take(MAX_OVERLAY_BLOCKS)
     {
-        if Instant::now() >= deadline {
+        let Some(rem) = remaining(deadline) else {
             break;
-        }
+        };
         let Some(bid) = entry
             .block_id
             .filter(|id| !id.is_empty() && crate::launch::is_flag_safe(id))
@@ -463,26 +569,27 @@ pub fn query_worktree_overlay(
         }
         status_args.push("program_status");
         let Some(state) = rex
-            .run_json(&status_args)
+            .run_json_with_timeout(&status_args, rem)
             .ok()
             .and_then(|s| parse_program_status(&s))
         else {
             continue;
         };
 
-        if Instant::now() >= deadline {
+        let Some(rem) = remaining(deadline) else {
             break;
-        }
+        };
         let mut proc_args: Vec<&str> = vec!["block", "call", "-b", &bid];
         if let Some(sid) = session_id.filter(|s| !s.is_empty() && crate::launch::is_flag_safe(s)) {
             proc_args.extend(["-s", sid]);
         }
         proc_args.push("process");
         let cwd = rex
-            .run_json(&proc_args)
+            .run_json_with_timeout(&proc_args, rem)
             .ok()
             .and_then(|s| parse_process_cwd(&s))
             .or_else(|| {
+                let rem = remaining(deadline)?;
                 let mut pwd_args: Vec<&str> = vec!["block", "call", "-b", &bid];
                 if let Some(sid) =
                     session_id.filter(|s| !s.is_empty() && crate::launch::is_flag_safe(s))
@@ -490,7 +597,9 @@ pub fn query_worktree_overlay(
                     pwd_args.extend(["-s", sid]);
                 }
                 pwd_args.push("pwd");
-                rex.run_json(&pwd_args).ok().and_then(|s| parse_pwd_cwd(&s))
+                rex.run_json_with_timeout(&pwd_args, rem)
+                    .ok()
+                    .and_then(|s| parse_pwd_cwd(&s))
             });
         if let Some(cwd) = cwd {
             agents.push(RexAgentPane { cwd, state });
@@ -546,19 +655,18 @@ mod tests {
 
     #[test]
     fn resolve_program_prefers_rex_bin_then_path_then_default() {
+        // Explicit $REX_BIN is always honored even when `exists` returns false (no silent
+        // fallthrough to PATH or Rex.app).
         assert_eq!(
             resolve_program(
                 Some("/custom/rex".into()),
                 Some(OsString::from("/usr/bin")),
-                |p| p == Path::new("/custom/rex")
+                |_| false
             ),
             OsString::from("/custom/rex")
         );
-        let expected_path = if cfg!(windows) {
-            PathBuf::from("/fake/bin/rex.exe")
-        } else {
-            PathBuf::from("/fake/bin/rex")
-        };
+        let exe_name = if cfg!(windows) { "rex.exe" } else { "rex" };
+        let expected_path = Path::new("/fake/bin").join(exe_name);
         assert_eq!(
             resolve_program(None, Some(OsString::from("/fake/bin")), |p| p
                 == expected_path),
@@ -571,18 +679,31 @@ mod tests {
     }
 
     #[test]
-    fn parse_program_status_picks_highest_priority_record() {
+    fn parse_program_status_picks_highest_priority_record_and_normalizes_unknown() {
         let json = r#"{"records":[{"state":"idle"},{"state":"working"},{"state":"done"}]}"#;
         assert_eq!(parse_program_status(json), Some("working".into()));
+        assert_eq!(
+            parse_program_status(r#"{"records":[{"state":"future_state"}]}"#),
+            Some("idle".into())
+        );
         assert_eq!(parse_program_status(r#"{"records":[]}"#), None);
         assert_eq!(parse_program_status("not json"), None);
     }
 
     #[test]
-    fn parse_pwd_decodes_file_urls_and_percent_escapes() {
+    fn parse_pwd_decodes_file_urls_rejects_host_only_and_handles_windows_drives() {
         assert_eq!(
             parse_pwd_cwd(r#"{"pwd":"file://mac.local/Users/saeed/My%20Repo"}"#),
             Some(PathBuf::from("/Users/saeed/My Repo"))
+        );
+        assert_eq!(
+            parse_pwd_cwd(r#"{"pwd":"file://hostname"}"#),
+            None,
+            "host-only file URL without a path slash must not become a relative path"
+        );
+        assert_eq!(
+            decode_pwd_value("file:///C:/Users/alice/repo", true),
+            Some(PathBuf::from("C:/Users/alice/repo"))
         );
         assert_eq!(
             parse_pwd_cwd(r#"{"pwd":"/plain/path"}"#),
@@ -611,14 +732,24 @@ mod tests {
 
     struct StubRex {
         replies: HashMap<String, String>,
-        calls: RefCell<Vec<Vec<String>>>,
+        calls: RefCell<Vec<(Vec<String>, Option<Duration>)>>,
     }
 
     impl RexCli for StubRex {
         fn run_json(&self, args: &[&str]) -> io::Result<String> {
             let owned: Vec<String> = args.iter().map(|s| s.to_string()).collect();
             let key = owned.join(" ");
-            self.calls.borrow_mut().push(owned);
+            self.calls.borrow_mut().push((owned, None));
+            self.replies
+                .get(&key)
+                .cloned()
+                .ok_or_else(|| io::Error::other(format!("unexpected call: {key}")))
+        }
+
+        fn run_json_with_timeout(&self, args: &[&str], timeout: Duration) -> io::Result<String> {
+            let owned: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+            let key = owned.join(" ");
+            self.calls.borrow_mut().push((owned, Some(timeout)));
             self.replies
                 .get(&key)
                 .cloned()
@@ -627,14 +758,15 @@ mod tests {
     }
 
     #[test]
-    fn query_worktree_overlay_skips_own_block_and_plain_shells() {
+    fn query_worktree_overlay_skips_own_block_plain_shells_and_falls_back_to_pwd() {
         let mut replies = HashMap::new();
         replies.insert(
             "block ls --json -s session:s1".into(),
             r#"{"blocks":[
                 {"block_id":"block:self","flavor":"com.superlogical.terminal.shell","placement":"placed"},
                 {"block_id":"block:plain","flavor":"com.superlogical.terminal.shell","placement":"placed"},
-                {"block_id":"block:agent","flavor":"com.superlogical.terminal.shell","placement":"placed"}
+                {"block_id":"block:agent","flavor":"com.superlogical.terminal.shell","placement":"placed"},
+                {"block_id":"block:pwd-only","flavor":"com.superlogical.terminal.shell","placement":"placed"}
             ]}"#
             .into(),
         );
@@ -650,23 +782,116 @@ mod tests {
             "block call -b block:agent -s session:s1 process".into(),
             r#"{"foreground":{"cwd":"/repo/wt-a/sub"}}"#.into(),
         );
+        replies.insert(
+            "block call -b block:pwd-only -s session:s1 program_status".into(),
+            r#"{"records":[{"state":"working"}]}"#.into(),
+        );
+        replies.insert(
+            "block call -b block:pwd-only -s session:s1 process".into(),
+            r#"{"foreground":{}}"#.into(),
+        );
+        replies.insert(
+            "block call -b block:pwd-only -s session:s1 pwd".into(),
+            r#"{"pwd":"file://host/repo/wt-b/sub"}"#.into(),
+        );
         let stub = StubRex {
             replies,
             calls: RefCell::new(Vec::new()),
         };
-        let worktrees = vec![wt("/repo/main", true), wt("/repo/wt-a", false)];
+        let worktrees = vec![
+            wt("/repo/main", true),
+            wt("/repo/wt-a", false),
+            wt("/repo/wt-b", false),
+        ];
         let (statuses, preferred) =
             query_worktree_overlay(&stub, &worktrees, Some("session:s1"), Some("block:self"));
-        assert_eq!(statuses, vec![None, Some("blocked".into())]);
-        assert_eq!(preferred, Some(PathBuf::from("/repo/wt-a")));
+        assert_eq!(
+            statuses,
+            vec![None, Some("blocked".into()), Some("working".into())]
+        );
+        assert_eq!(preferred, Some(PathBuf::from("/repo/wt-b")));
+
+        let calls = stub.calls.borrow();
+        // Viewer's own block must NEVER be queried at all.
+        assert!(
+            !calls
+                .iter()
+                .any(|(c, _)| c.contains(&"block:self".to_string())),
+            "must never query own block: {calls:?}"
+        );
         // Plain shell without program_status must not trigger a `process` call.
+        assert!(!calls.iter().any(|(c, _)| {
+            c.contains(&"block:plain".to_string()) && c.contains(&"process".to_string())
+        }));
+        // Every call must receive a per-call timeout bounded by OVERLAY_TOTAL_BUDGET.
+        assert!(
+            calls
+                .iter()
+                .all(|(_, t)| t.is_some_and(|d| d <= OVERLAY_TOTAL_BUDGET)),
+            "all overlay calls must be budget-bounded: {calls:?}"
+        );
+    }
+
+    #[test]
+    fn query_worktree_overlay_skips_pwd_and_later_calls_when_budget_expires() {
+        let mut replies = HashMap::new();
+        replies.insert(
+            "block ls --json".into(),
+            r#"{"blocks":[{"block_id":"block:slow","flavor":"com.superlogical.terminal.shell","placement":"placed"}]}"#.into(),
+        );
+        replies.insert(
+            "block call -b block:slow program_status".into(),
+            r#"{"records":[{"state":"working"}]}"#.into(),
+        );
+        // `process` sleeps past the tiny budget and returns no cwd; `pwd` must NOT be called.
+        struct SlowProcessRex {
+            replies: HashMap<String, String>,
+            calls: RefCell<Vec<Vec<String>>>,
+        }
+        impl RexCli for SlowProcessRex {
+            fn run_json(&self, args: &[&str]) -> io::Result<String> {
+                self.run_json_with_timeout(args, OVERLAY_TOTAL_BUDGET)
+            }
+            fn run_json_with_timeout(
+                &self,
+                args: &[&str],
+                _timeout: Duration,
+            ) -> io::Result<String> {
+                let owned: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+                let key = owned.join(" ");
+                self.calls.borrow_mut().push(owned);
+                if args.last() == Some(&"process") {
+                    std::thread::sleep(Duration::from_millis(25));
+                    return Ok(r#"{"foreground":{}}"#.into());
+                }
+                self.replies
+                    .get(&key)
+                    .cloned()
+                    .ok_or_else(|| io::Error::other(format!("unexpected call: {key}")))
+            }
+        }
+        let stub = SlowProcessRex {
+            replies,
+            calls: RefCell::new(Vec::new()),
+        };
+        let worktrees = vec![wt("/repo/main", true)];
+        let (statuses, preferred) = query_worktree_overlay_with_budget(
+            &stub,
+            &worktrees,
+            None,
+            None,
+            Duration::from_millis(15),
+        );
+        assert_eq!(statuses, vec![None]);
+        assert_eq!(preferred, None);
         assert!(
             !stub
                 .calls
                 .borrow()
                 .iter()
-                .any(|c| c.contains(&"block:plain".to_string())
-                    && c.contains(&"process".to_string()))
+                .any(|c| c.last().map(String::as_str) == Some("pwd")),
+            "pwd fallback must not run after budget expires: {:?}",
+            stub.calls.borrow()
         );
     }
 }
