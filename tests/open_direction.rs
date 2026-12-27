@@ -397,21 +397,25 @@ exit /b 0
         let capture = temp.path().join("herdr-calls.txt");
         let panes_file = temp.path().join("panes.json");
         let fake_herdr = temp.path().join("herdr-stub.cmd");
+        // Write CRLF line endings with `goto` labels (no LF-only parenthesized blocks, which
+        // cmd.exe can misparse and exit non-zero on, causing open-file-viewer-tab.ps1's
+        // `$LASTEXITCODE -ne 0` guard to discard `pane list`).
         std::fs::write(
             &fake_herdr,
-            r#"@echo off
-echo %*>>"%HERDR_CAPTURE%"
-if "%1 %2"=="pane list" (
-  if exist "%HERDR_PANES_FILE%" type "%HERDR_PANES_FILE%"
-  exit /b 0
-)
-if "%1 %2"=="plugin config-dir" (
-  echo %HERDR_TEST_CONFIG_DIR%
-  exit /b 0
-)
-if "%1 %2"=="tab create" echo {"pane_id":"w1:p2"}
-exit /b 0
-"#,
+            concat!(
+                "@echo off\r\n",
+                "echo %*>>\"%HERDR_CAPTURE%\"\r\n",
+                "if \"%1 %2\"==\"pane list\" goto pane_list\r\n",
+                "if \"%1 %2\"==\"plugin config-dir\" goto config_dir\r\n",
+                "if \"%1 %2\"==\"tab create\" echo {\"pane_id\":\"w1:p2\"}\r\n",
+                "exit /b 0\r\n",
+                ":pane_list\r\n",
+                "if exist \"%HERDR_PANES_FILE%\" type \"%HERDR_PANES_FILE%\"\r\n",
+                "exit /b 0\r\n",
+                ":config_dir\r\n",
+                "echo %HERDR_TEST_CONFIG_DIR%\r\n",
+                "exit /b 0\r\n",
+            ),
         )
         .expect("write Herdr cmd stub");
 
@@ -443,9 +447,38 @@ exit /b 0
         let _ = std::fs::remove_file(&capture);
         let repo_json = repo_dir.to_string_lossy().replace('\\', "\\\\");
         let panes = format!(
-            r#"{{"result":{{"panes":[{{"pane_id":"w1:p1","label":"Terminal","focused":true,"tab_id":"w1:t1","workspace_id":"w1","cwd":"{repo_json}"}},{{"pane_id":"w1:p2","label":"Files","focused":false,"tab_id":"w1:t2","workspace_id":"w1","cwd":"{repo_json}"}}]}}}}"#
+            "{{\"result\":{{\"panes\":[{{\"pane_id\":\"w1:p1\",\"label\":\"Terminal\",\"focused\":true,\"tab_id\":\"w1:t1\",\"workspace_id\":\"w1\",\"cwd\":\"{repo_json}\"}},{{\"pane_id\":\"w1:p2\",\"label\":\"Files\",\"focused\":false,\"tab_id\":\"w1:t2\",\"workspace_id\":\"w1\",\"cwd\":\"{repo_json}\"}}]}}}} \r\n"
         );
-        std::fs::write(&panes_file, panes).expect("write panes fixture");
+        std::fs::write(&panes_file, &panes).expect("write panes fixture");
+
+        // Sanity-check the binary decision directly before going through PowerShell so any
+        // binary-side mismatch surfaces with its exact output.
+        let mut child = Command::new(release_dir.join("file-viewer.exe"))
+            .arg("--launch-decision-tab")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn file-viewer.exe --launch-decision-tab");
+        use std::io::Write as _;
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(panes.as_bytes())
+            .expect("write panes to stdin");
+        let direct = child.wait_with_output().expect("wait for file-viewer.exe");
+        assert!(
+            direct.status.success(),
+            "direct --launch-decision-tab failed: stderr={}",
+            String::from_utf8_lossy(&direct.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&direct.stdout).trim(),
+            "SWITCHTAB w1:t2",
+            "direct --launch-decision-tab output mismatch"
+        );
+
         let output = Command::new("powershell.exe")
             .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
             .arg(&launcher)
@@ -465,7 +498,9 @@ exit /b 0
         let switch_calls = std::fs::read_to_string(&capture).expect("read switchtab calls");
         assert!(
             switch_calls.lines().any(|l| l.trim() == "tab focus w1:t2"),
-            "Windows tab launcher must focus existing Files tab w1:t2:\n{switch_calls}"
+            "Windows tab launcher must focus existing Files tab w1:t2 (stdout={} stderr={}):\n{switch_calls}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
         );
         assert!(
             !switch_calls.contains("tab create"),

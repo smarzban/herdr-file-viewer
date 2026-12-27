@@ -92,3 +92,14 @@ fn publishes_a_commit_marker() {
         "release must publish a COMMIT marker (the GITHUB_SHA it was built from)"
     );
 }
+
+#[test]
+fn generates_and_validates_the_homebrew_formula() {
+    let w = workflow();
+    assert!(
+        w.contains("scripts/render-homebrew-formula.sh")
+            && w.contains("release/file-viewer.rb")
+            && w.contains("ruby -c release/file-viewer.rb"),
+        "release must generate and syntax-check release/file-viewer.rb for smarzban/homebrew-tap"
+    );
+}

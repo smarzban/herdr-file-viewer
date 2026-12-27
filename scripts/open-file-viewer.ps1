@@ -115,7 +115,7 @@ if (Test-Path $ViewerBin) {
     if ($LASTEXITCODE -ne 0) { $panes = $null }
     if ($panes) {
         $panesText = ($panes -join "`n")
-        $Decision = ($panesText | & $ViewerBin --launch-decision 2>$null)
+        $Decision = ($panesText | & $ViewerBin --launch-decision 2>$null | Out-String).Trim()
         if ($LASTEXITCODE -ne 0 -or -not $Decision) { $Decision = 'OPEN' }
     }
 }

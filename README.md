@@ -36,18 +36,29 @@ A git-aware, read-only terminal file viewer for Rex, herdr, and standalone termi
 
 ### Standalone (any terminal)
 
-Requires Rust 1.96+ and `git` on `PATH` (or download a prebuilt binary from [GitHub Releases](https://github.com/smarzban/file-viewer/releases)). From a checkout:
+No Rust toolchain required — install the SHA-256-verified prebuilt binary (macOS arm64/x86_64, Linux x86_64):
 
 ```bash
-cargo build --release
-./target/release/file-viewer
+curl -fsSL https://raw.githubusercontent.com/smarzban/file-viewer/main/scripts/install.sh | sh
 ```
 
-The TUI opens in the current terminal with the repository tree on the left and the selected file on the right. Press `q` or `Esc` to quit.
+On Windows PowerShell (x86_64 preview):
+
+```powershell
+irm https://raw.githubusercontent.com/smarzban/file-viewer/main/scripts/install.ps1 | iex
+```
+
+Or build from source on any platform with Rust 1.96+:
+
+```bash
+cargo install --git https://github.com/smarzban/file-viewer
+```
+
+Then run `file-viewer` in any directory. The TUI opens with the repository tree on the left and the selected file on the right (`git` on `PATH` enables status markers and diffs; press `q` or `Esc` to quit). See [docs/install.md](docs/install.md) for version pinning (`FILE_VIEWER_VERSION`) and custom install directories (`FILE_VIEWER_INSTALL_DIR`).
 
 ### Rex terminal
 
-Requires Rex API revision 10 or newer (tested on Rex 1.0.1). Put `file-viewer` on your `PATH` (for example `~/.local/bin/file-viewer` from a release binary or `cargo build --release`), then register Rex actions and shortcuts:
+Requires Rex API revision 10 or newer (tested on Rex 1.0.1). Install `file-viewer` using the one-liner above, then register Rex actions and shortcuts:
 
 ```bash
 file-viewer setup rex

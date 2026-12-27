@@ -20,6 +20,38 @@ See [external renderers](renderers.md).
 > prebuilt: an unsupported platform, or a declared version that hasn't been released yet. The install
 > command is the same either way.
 
+**Install standalone / for [Rex terminal](rex.md) (no Rust required).** The installer scripts
+download a SHA-256-verified prebuilt binary over HTTPS/TLS 1.2 without requiring `sudo`:
+
+```bash
+# macOS (arm64 / x86_64) and Linux (x86_64) — installs to ~/.local/bin/file-viewer:
+curl -fsSL https://raw.githubusercontent.com/smarzban/file-viewer/main/scripts/install.sh | sh
+
+# optional: pin a specific release tag or choose an absolute install directory:
+FILE_VIEWER_VERSION=v1.18.0 FILE_VIEWER_INSTALL_DIR=/usr/local/bin \
+  sh -c "$(curl -fsSL https://raw.githubusercontent.com/smarzban/file-viewer/main/scripts/install.sh)"
+
+# then, if you use Rex terminal, register actions & shortcuts:
+file-viewer setup rex
+```
+
+On Windows PowerShell (x86_64 preview — installs to `%LOCALAPPDATA%\Programs\file-viewer\bin\file-viewer.exe`):
+
+```powershell
+irm https://raw.githubusercontent.com/smarzban/file-viewer/main/scripts/install.ps1 | iex
+```
+
+Both installers honor `FILE_VIEWER_VERSION=vX.Y.Z` and `FILE_VIEWER_INSTALL_DIR=<abs-path>`, refuse
+symlink or directory destinations, and leave any existing installation untouched on a checksum
+mismatch. Releases also publish a version-pinned Homebrew formula (`file-viewer.rb`) for
+`smarzban/homebrew-tap`.
+
+On platforms without a prebuilt binary (for example Linux ARM64), build from source with Rust 1.96+:
+
+```bash
+cargo install --git https://github.com/smarzban/file-viewer
+```
+
 **Install through herdr.** At install time, herdr runs the manifest's `[[build]]` step. The step
 downloads a prebuilt binary or compiles from source and produces
 `./target/release/file-viewer`, which the viewer pane launches (the manifest keeps plugin id
@@ -38,14 +70,7 @@ herdr plugin link /path/to/file-viewer
 
 > You don't need `--ref` to stay current. A bare install pulls the latest. See [Updating](#updating).
 
-Confirm it registered with `herdr plugin list`. To build manually outside herdr (or install for
-[Rex terminal](rex.md)):
-
-```bash
-cargo build --release
-# optional: configure native Rex terminal actions & shortcuts
-./target/release/file-viewer setup rex
-```
+Confirm it registered with `herdr plugin list`.
 
 ## After installing
 

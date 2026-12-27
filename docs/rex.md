@@ -18,11 +18,18 @@ Requires **Rex API revision 10 or newer** (tested on Rex 1.0.1 / API revision 31
 
 ## Quick setup
 
-Build or install the `file-viewer` binary, then run:
+Install `file-viewer` (no Rust toolchain required on macOS arm64/x86_64 or Linux x86_64), then
+register Rex actions and shortcuts:
 
 ```bash
+curl -fsSL https://raw.githubusercontent.com/smarzban/file-viewer/main/scripts/install.sh | sh
 file-viewer setup rex
 ```
+
+On Windows PowerShell (x86_64 preview), run
+`irm https://raw.githubusercontent.com/smarzban/file-viewer/main/scripts/install.ps1 | iex` instead;
+on other architectures, run `cargo install --git https://github.com/smarzban/file-viewer`. See
+[Install & updating](install.md) for `FILE_VIEWER_VERSION` and `FILE_VIEWER_INSTALL_DIR`.
 
 `setup rex`:
 1. Verifies the Rex CLI version (`rex --autostart=false version`).

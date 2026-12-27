@@ -93,13 +93,18 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
 
-      - name: Assemble release assets + SHA256SUMS
+      - name: Assemble release assets + SHA256SUMS + Homebrew formula
         shell: bash
         run: |
+          set -euo pipefail
           mkdir -p release
           # Flatten the per-target binaries and concatenate their checksum lines into one file.
           find artifacts -type f -name 'file-viewer-*' ! -name '*.sha256' -exec cp {} release/ \;
@@ -110,6 +115,9 @@ jobs:
           # informational only: fetch-or-build.sh fetches it best-effort to note when the working
           # tree is ahead of the released v$version. Its absence is not an error.
           printf '%s\n' "$GITHUB_SHA" > release/COMMIT
+          # Render and syntax-check the version-pinned Homebrew formula for smarzban/homebrew-tap.
+          sh scripts/render-homebrew-formula.sh "$GITHUB_REF_NAME" release/SHA256SUMS "$GITHUB_REPOSITORY" > release/file-viewer.rb
+          ruby -c release/file-viewer.rb
           echo "Publishing:"; ls -l release; echo "--- SHA256SUMS ---"; cat release/SHA256SUMS; echo "--- COMMIT ---"; cat release/COMMIT
 
       - name: Create-or-update the release and upload assets
