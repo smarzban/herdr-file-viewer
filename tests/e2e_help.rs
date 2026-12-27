@@ -146,8 +146,40 @@ fn help_overlay_consumes_nav_keys_and_esc_returns() {
 
 #[test]
 fn settings_tab_shows_legacy_config_path_when_loaded_via_fallback() {
+    use std::os::unix::fs::DirBuilderExt;
+
+    // Create a short `/tmp/fv-<pid>-<n>` directory for `XDG_CONFIG_HOME` rather than `TempDir`
+    // under `$TMPDIR`. On macOS runners `$TMPDIR` is `/var/folders/.../T/` (~49 chars), which
+    // pushes `Location: <xdg>/herdr-file-viewer/config.toml` past the 70-column Help modal wrap
+    // boundary and splits `herdr-file-viewer` across rows in the raw PTY stream.
+    struct ShortTempDir(std::path::PathBuf);
+    impl ShortTempDir {
+        fn new() -> Self {
+            let pid = std::process::id();
+            for n in 0u32..1000 {
+                let candidate = std::path::Path::new("/tmp").join(format!("fv-{pid}-{n}"));
+                if std::fs::DirBuilder::new()
+                    .mode(0o700)
+                    .create(&candidate)
+                    .is_ok()
+                {
+                    return Self(candidate);
+                }
+            }
+            panic!("could not create short temp dir under /tmp");
+        }
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+    impl Drop for ShortTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     let dir = TempDir::new();
-    let xdg = TempDir::new();
+    let xdg = ShortTempDir::new();
     std::fs::write(dir.path().join("hello.txt"), "LEGACY_CFG_MARKER\n").unwrap();
     let legacy_dir = xdg.path().join("herdr-file-viewer");
     std::fs::create_dir_all(&legacy_dir).unwrap();
@@ -162,9 +194,16 @@ fn settings_tab_shows_legacy_config_path_when_loaded_via_fallback() {
     s.set_expect_timeout(Some(Duration::from_secs(15)));
     s.expect("hello.txt").expect("viewer started");
 
-    // Open Help (`?`) and jump directly to tab 3 (Settings: 1=What's New, 2=Keybindings, 3=Settings).
+    // Open Help (`?`), visit About (`4`) first, then jump to Settings (`3`).
+    // About's row 1 is always blank and its active tab label (`▶ About`) changes style to
+    // REVERSED+BOLD so `expect("About")` synchronizes deterministically; then switching to
+    // Settings writes `Location: /tmp/fv-.../herdr-file-viewer/config.toml` completely on row 1
+    // into previously-blank cells, preventing both line-wrap splits and ratatui differential
+    // cell-skips against plain-text What's New content when `glow` is absent.
     s.send("?").expect("open help");
-    s.expect("Settings").expect("help overlay rendered");
+    s.expect("About").expect("help overlay rendered");
+    s.send("4").expect("switch to About tab");
+    s.expect("About").expect("About tab rendered");
     s.send("3").expect("switch to Settings tab");
     // Single-token anchor matching the legacy path directory actually loaded.
     s.expect("herdr-file-viewer")
