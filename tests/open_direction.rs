@@ -406,31 +406,75 @@ mod windows_launcher {
                 .lines()
                 .any(|l| l.trim() == "pane zoom w1:p2 --off"))
         {
+            let direct_rust = (|| -> String {
+                let raw = std::fs::read(&panes_file).unwrap_or_default();
+                let mut child = match Command::new(release_dir.join("file-viewer.exe"))
+                    .arg("--launch-decision")
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+                {
+                    Ok(c) => c,
+                    Err(e) => return format!("spawn_err={e}"),
+                };
+                use std::io::Write as _;
+                let _ = child.stdin.take().unwrap().write_all(&raw);
+                match child.wait_with_output() {
+                    Ok(o) => format!(
+                        "ec={:?} out={:?} err={:?}",
+                        o.status.code(),
+                        String::from_utf8_lossy(&o.stdout),
+                        String::from_utf8_lossy(&o.stderr)
+                    ),
+                    Err(e) => format!("wait_err={e}"),
+                }
+            })();
             let diag_script = concat!(
                 "$ErrorActionPreference = 'Stop'; ",
                 "$Utf8NoBom = New-Object System.Text.UTF8Encoding($false); ",
                 "$p = & $env:HERDR_BIN_PATH pane list 2>$null; ",
                 "$ec = $LASTEXITCODE; ",
                 "$txt = ($p -join \"`n\"); ",
-                "$psi = New-Object System.Diagnostics.ProcessStartInfo; ",
-                "$psi.FileName = $env:DIAG_VIEWER; ",
-                "$psi.Arguments = '--launch-decision'; ",
-                "$psi.UseShellExecute = $false; ",
-                "$psi.CreateNoWindow = $true; ",
-                "$psi.RedirectStandardInput = $true; ",
-                "$psi.RedirectStandardOutput = $true; ",
-                "$psi.RedirectStandardError = $true; ",
-                "$psi.StandardOutputEncoding = $Utf8NoBom; ",
-                "$psi.StandardErrorEncoding = $Utf8NoBom; ",
-                "$pr = [System.Diagnostics.Process]::Start($psi); ",
-                "$pr.BeginErrorReadLine(); ",
                 "$b = $Utf8NoBom.GetBytes($txt); ",
-                "$pr.StandardInput.BaseStream.Write($b, 0, $b.Length); ",
-                "$pr.StandardInput.BaseStream.Flush(); ",
-                "$pr.StandardInput.BaseStream.Close(); ",
-                "$out = $pr.StandardOutput.ReadToEnd(); ",
-                "$pr.WaitForExit(); ",
-                "\"LIST_EC=$ec TXT_LEN=$($txt.Length) DEC_EC=$($pr.ExitCode) DEC_OUT=$($out.Trim())\""
+                "$hexHead = [BitConverter]::ToString($b, 0, [Math]::Min(24, $b.Length)); ",
+                "$hexTail = [BitConverter]::ToString($b, [Math]::Max(0, $b.Length - 16), [Math]::Min(16, $b.Length)); ",
+                "$siRes = try { ",
+                "  $psi1 = New-Object System.Diagnostics.ProcessStartInfo; ",
+                "  $psi1.FileName = $env:DIAG_VIEWER; ",
+                "  $psi1.Arguments = '--launch-decision'; ",
+                "  $psi1.UseShellExecute = $false; ",
+                "  $psi1.RedirectStandardInput = $true; ",
+                "  $psi1.RedirectStandardOutput = $true; ",
+                "  $psi1.StandardOutputEncoding = $Utf8NoBom; ",
+                "  $pr1 = [System.Diagnostics.Process]::Start($psi1); ",
+                "  $pr1.StandardInput.Write($txt); ",
+                "  $pr1.StandardInput.Close(); ",
+                "  $o1 = $pr1.StandardOutput.ReadToEnd().Trim(); ",
+                "  $pr1.WaitForExit(); ",
+                "  \"$($pr1.ExitCode):$o1\" ",
+                "} catch { \"ERR:$_\" }; ",
+                "$pipeRes = try { ",
+                "  $OutputEncoding = $Utf8NoBom; ",
+                "  $po = ($txt | & $env:DIAG_VIEWER --launch-decision | Out-String).Trim(); ",
+                "  \"$LASTEXITCODE:$po\" ",
+                "} catch { \"ERR:$_\" }; ",
+                "$echoRes = try { ",
+                "  $psi2 = New-Object System.Diagnostics.ProcessStartInfo; ",
+                "  $psi2.FileName = 'cmd.exe'; ",
+                "  $psi2.Arguments = '/c findstr .*'; ",
+                "  $psi2.UseShellExecute = $false; ",
+                "  $psi2.RedirectStandardInput = $true; ",
+                "  $psi2.RedirectStandardOutput = $true; ",
+                "  $pr2 = [System.Diagnostics.Process]::Start($psi2); ",
+                "  $pr2.StandardInput.BaseStream.Write($b, 0, $b.Length); ",
+                "  $pr2.StandardInput.BaseStream.Flush(); ",
+                "  $pr2.StandardInput.BaseStream.Close(); ",
+                "  $eo = $pr2.StandardOutput.ReadToEnd().Trim(); ",
+                "  $pr2.WaitForExit(); ",
+                "  \"$($pr2.ExitCode):len=$($eo.Length):$($eo.Substring(0,[Math]::Min(32,$eo.Length)))\" ",
+                "} catch { \"ERR:$_\" }; ",
+                "\"LIST_EC=$ec TXT_LEN=$($txt.Length) B_LEN=$($b.Length) HEAD=$hexHead TAIL=$hexTail SI=$siRes PIPE=$pipeRes ECHO=$echoRes\""
             );
             let diag = Command::new("powershell.exe")
                 .args(["-NoProfile", "-Command", diag_script])
@@ -449,7 +493,7 @@ mod windows_launcher {
                 })
                 .unwrap_or_default();
             panic!(
-                "Windows split launcher must focus existing Files pane w1:p2 ({diag}):\n{focus_calls}"
+                "Windows split launcher must focus existing Files pane w1:p2 (direct_rust={direct_rust} {diag}):\n{focus_calls}"
             );
         }
         assert!(
