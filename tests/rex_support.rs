@@ -2028,6 +2028,26 @@ fn setup_rex_migration_replaces_require_in_place_before_return_and_guards_concur
         "local cfg = {}\nrequire(\"file-viewer\")\nreturn cfg\n"
     );
 
+    // 1b. Conditional `if/else` branches that each load the legacy module have BOTH branches
+    //     migrated in place (neither branch is dropped).
+    let _ = fs::remove_file(rex_dir.join("file-viewer.lua"));
+    let init_with_branches = "if use_alt then\n  require(\"herdr-file-viewer\")\nelse\n  require(\"herdr-file-viewer\")\nend\n";
+    fs::write(&legacy, legacy_body).unwrap();
+    fs::write(&config, init_with_branches).unwrap();
+    file_viewer::setup_rex::run_with(
+        &SetupRexArgs::default(),
+        &config,
+        &bin,
+        &mut ok_host,
+        &mut Vec::new(),
+        &mut Vec::new(),
+    )
+    .expect("migration preserves require in every branch");
+    assert_eq!(
+        fs::read_to_string(&config).unwrap(),
+        "if use_alt then\n  require(\"file-viewer\")\nelse\n  require(\"file-viewer\")\nend\n"
+    );
+
     // 2. If the user concurrently recreates `herdr-file-viewer.lua` during `rex config check`
     //    and the check fails, rollback refuses to overwrite the newly saved file and preserves
     //    the stashed copy.

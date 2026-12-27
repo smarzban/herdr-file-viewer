@@ -376,9 +376,11 @@ exit /b 0
         let scripts_dir = plugin_root.join("scripts");
         let release_dir = plugin_root.join("target/release");
         let config_dir = temp.path().join("plugin-config");
+        let repo_dir = temp.path().join("repo");
         std::fs::create_dir_all(&scripts_dir).expect("create scripts dir");
         std::fs::create_dir_all(&release_dir).expect("create release dir");
         std::fs::create_dir_all(&config_dir).expect("create plugin config dir");
+        std::fs::create_dir_all(&repo_dir).expect("create repo dir");
 
         let launcher = scripts_dir.join("open-file-viewer-tab.ps1");
         std::fs::copy(
@@ -393,11 +395,16 @@ exit /b 0
         .expect("copy built viewer into the launcher's expected layout");
 
         let capture = temp.path().join("herdr-calls.txt");
+        let panes_file = temp.path().join("panes.json");
         let fake_herdr = temp.path().join("herdr-stub.cmd");
         std::fs::write(
             &fake_herdr,
             r#"@echo off
 echo %*>>"%HERDR_CAPTURE%"
+if "%1 %2"=="pane list" (
+  if exist "%HERDR_PANES_FILE%" type "%HERDR_PANES_FILE%"
+  exit /b 0
+)
 if "%1 %2"=="plugin config-dir" (
   echo %HERDR_TEST_CONFIG_DIR%
   exit /b 0
@@ -408,15 +415,17 @@ exit /b 0
         )
         .expect("write Herdr cmd stub");
 
+        // 1. OPEN path (no existing viewer tab) must launch `file-viewer.exe`.
         let output = Command::new("powershell.exe")
             .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
             .arg(&launcher)
             .env("HERDR_BIN_PATH", &fake_herdr)
             .env("HERDR_CAPTURE", &capture)
             .env("HERDR_TEST_CONFIG_DIR", &config_dir)
+            .env("HERDR_PANES_FILE", temp.path().join("absent.json"))
             .env_remove("HERDR_PLUGIN_CONFIG_DIR")
             .output()
-            .expect("run PowerShell tab launcher");
+            .expect("run PowerShell tab launcher (open)");
         assert!(
             output.status.success(),
             "PowerShell tab launcher failed: stdout={} stderr={}",
@@ -427,6 +436,40 @@ exit /b 0
         assert!(
             calls.contains("file-viewer.exe"),
             "Windows tab launcher must launch file-viewer.exe:\n{calls}"
+        );
+
+        // 2. SWITCHTAB path (existing `Files` tab on the same root) must invoke `file-viewer.exe
+        //    --launch-decision-tab` and focus `w1:t2` instead of opening a duplicate tab.
+        let _ = std::fs::remove_file(&capture);
+        let repo_json = repo_dir.to_string_lossy().replace('\\', "\\\\");
+        let panes = format!(
+            r#"{{"result":{{"panes":[{{"pane_id":"w1:p1","label":"Terminal","focused":true,"tab_id":"w1:t1","workspace_id":"w1","cwd":"{repo_json}"}},{{"pane_id":"w1:p2","label":"Files","focused":false,"tab_id":"w1:t2","workspace_id":"w1","cwd":"{repo_json}"}}]}}}}"#
+        );
+        std::fs::write(&panes_file, panes).expect("write panes fixture");
+        let output = Command::new("powershell.exe")
+            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+            .arg(&launcher)
+            .env("HERDR_BIN_PATH", &fake_herdr)
+            .env("HERDR_CAPTURE", &capture)
+            .env("HERDR_TEST_CONFIG_DIR", &config_dir)
+            .env("HERDR_PANES_FILE", &panes_file)
+            .env_remove("HERDR_PLUGIN_CONFIG_DIR")
+            .output()
+            .expect("run PowerShell tab launcher (switchtab)");
+        assert!(
+            output.status.success(),
+            "PowerShell tab launcher (switchtab) failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let switch_calls = std::fs::read_to_string(&capture).expect("read switchtab calls");
+        assert!(
+            switch_calls.lines().any(|l| l.trim() == "tab focus w1:t2"),
+            "Windows tab launcher must focus existing Files tab w1:t2:\n{switch_calls}"
+        );
+        assert!(
+            !switch_calls.contains("tab create"),
+            "Windows tab launcher must not open a duplicate tab when switching:\n{switch_calls}"
         );
     }
 }

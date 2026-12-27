@@ -1030,9 +1030,9 @@ fn requires_named_module(init: &str, module_name: &str) -> bool {
 }
 
 /// Migrate `init.lua` to load `file-viewer`: if `require("file-viewer")` is already present,
-/// only strip any leftover `require("herdr-file-viewer")` calls; otherwise, if a statement-level
-/// `require("herdr-file-viewer")` exists, replace its first occurrence IN PLACE (preserving
-/// position before any trailing `return` or conditional block) and strip any duplicates; else
+/// only strip any leftover `require("herdr-file-viewer")` calls; otherwise, if statement-level
+/// `require("herdr-file-viewer")` calls exist, replace EVERY occurrence IN PLACE (preserving
+/// position before any trailing `return` and keeping all `if`/`else` branches intact); else
 /// append `REQUIRE_LINE` at the end.
 fn migrate_legacy_require_in_place(init: &str) -> String {
     if requires_module(strip_bom(init)) {
@@ -1045,19 +1045,20 @@ fn migrate_legacy_require_in_place(init: &str) -> String {
     };
     let body = &init[bom_len..];
     let spans = find_module_require_spans_for(body, LEGACY_MODULE_NAME);
-    if let Some(&(s0, e0)) = spans.first() {
-        let mut replaced = String::with_capacity(init.len());
-        replaced.push_str(&init[..bom_len + s0]);
-        replaced.push_str(&format!("require(\"{MODULE_NAME}\")"));
-        replaced.push_str(&init[bom_len + e0..]);
-        if spans.len() > 1 {
-            remove_require_lines_for(&replaced, LEGACY_MODULE_NAME)
-        } else {
-            replaced
-        }
-    } else {
-        append_require(init)
+    if spans.is_empty() {
+        return append_require(init);
     }
+    let replacement = format!("require(\"{MODULE_NAME}\")");
+    let mut out = String::with_capacity(init.len());
+    out.push_str(&init[..bom_len]);
+    let mut cursor = 0usize;
+    for (s, e) in spans {
+        out.push_str(&body[cursor..s]);
+        out.push_str(&replacement);
+        cursor = e;
+    }
+    out.push_str(&body[cursor..]);
+    out
 }
 
 fn append_require(init: &str) -> String {

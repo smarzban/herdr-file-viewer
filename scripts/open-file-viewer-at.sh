@@ -22,4 +22,5 @@ exec "$herdr_bin" plugin pane open \
   --plugin herdr-file-viewer \
   --entrypoint root-picker \
   --placement popup \
-  --env "FILE_VIEWER_PICK_PLACEMENT=$placement"
+  --env "FILE_VIEWER_PICK_PLACEMENT=$placement" \
+  --env "HERDR_FILE_VIEWER_PICK_PLACEMENT=$placement"
