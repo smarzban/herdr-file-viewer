@@ -138,9 +138,23 @@ pub fn run_with(
 
     if args.check {
         let init = fs::read_to_string(config_path).unwrap_or_default();
+        let init_body = strip_bom(&init);
         let managed = fs::read_to_string(&managed_path).unwrap_or_default();
-        let bound = requires_module(strip_bom(&init)) && is_managed(strip_bom(&managed));
-        writeln!(stdout, "{}", if bound { "bound" } else { "unbound" })?;
+        let current_bound = requires_module(init_body) && is_managed(strip_bom(&managed));
+        let legacy_bound = !current_bound
+            && requires_named_module(init_body, LEGACY_MODULE_NAME)
+            && fs::read_to_string(&legacy_path)
+                .map(|t| is_legacy_managed(strip_bom(&t)))
+                .unwrap_or(false);
+        writeln!(
+            stdout,
+            "{}",
+            if current_bound || legacy_bound {
+                "bound"
+            } else {
+                "unbound"
+            }
+        )?;
         return Ok(());
     }
 
@@ -238,23 +252,20 @@ pub fn run_with(
         migrating_legacy.is_some(),
     )?;
 
-    // 4. Prepare new managed file + updated init.lua (removing any legacy `herdr-file-viewer`
-    // require unless a user-owned `herdr-file-viewer.lua` exists).
+    // 4. Prepare new managed file + updated init.lua. When migrating a legacy `herdr-file-viewer`
+    // require (and no user-owned `herdr-file-viewer.lua` exists), replace the legacy call in place
+    // so an `init.lua` ending in `return` or loading conditionally stays valid Lua.
     let new_managed = render_lua(binary, &keys)?;
     let existing_init = read_optional_file(config_path)?;
     let new_init = match &existing_init {
-        Some(text) => {
-            let cleaned = if legacy_unmanaged {
+        Some(text) if legacy_unmanaged => {
+            if requires_module(strip_bom(text)) {
                 text.clone()
             } else {
-                remove_require_lines_for(text, LEGACY_MODULE_NAME)
-            };
-            if requires_module(strip_bom(&cleaned)) {
-                cleaned
-            } else {
-                append_require(&cleaned)
+                append_require(text)
             }
         }
+        Some(text) => migrate_legacy_require_in_place(text),
         None => format!("{REQUIRE_LINE}\n"),
     };
 
@@ -282,7 +293,7 @@ pub fn run_with(
     if managed_changed && let Err(e) = write_atomic(&managed_path, &new_managed) {
         let mut rollback_errs = Vec::new();
         if let Some(ref stashed) = stashed_legacy
-            && let Err(re) = fs::rename(stashed, &legacy_path)
+            && let Err(re) = restore_stashed(stashed, &legacy_path)
         {
             rollback_errs.push(format!("{}: {re}", legacy_path.display()));
         }
@@ -304,7 +315,7 @@ pub fn run_with(
             rollback_errs.push(format!("{}: {re}", managed_path.display()));
         }
         if let Some(ref stashed) = stashed_legacy
-            && let Err(re) = fs::rename(stashed, &legacy_path)
+            && let Err(re) = restore_stashed(stashed, &legacy_path)
         {
             rollback_errs.push(format!("{}: {re}", legacy_path.display()));
         }
@@ -344,7 +355,7 @@ pub fn run_with(
             rollback_errs.push(format!("{}: {re}", config_path.display()));
         }
         if let Some(ref stashed) = stashed_legacy
-            && let Err(re) = fs::rename(stashed, &legacy_path)
+            && let Err(re) = restore_stashed(stashed, &legacy_path)
         {
             rollback_errs.push(format!("{}: {re}", legacy_path.display()));
         }
@@ -471,7 +482,7 @@ fn uninstall_with(
             Err(e) => {
                 let mut rollback_errs = Vec::new();
                 if let Some(ref stashed) = stashed_managed
-                    && let Err(re) = fs::rename(stashed, managed_path)
+                    && let Err(re) = restore_stashed(stashed, managed_path)
                 {
                     rollback_errs.push(format!("{}: {re}", managed_path.display()));
                 }
@@ -492,12 +503,12 @@ fn uninstall_with(
     {
         let mut rollback_errs = Vec::new();
         if let Some(ref stashed) = stashed_managed
-            && let Err(re) = fs::rename(stashed, managed_path)
+            && let Err(re) = restore_stashed(stashed, managed_path)
         {
             rollback_errs.push(format!("{}: {re}", managed_path.display()));
         }
         if let Some(ref stashed) = stashed_legacy
-            && let Err(re) = fs::rename(stashed, legacy_path)
+            && let Err(re) = restore_stashed(stashed, legacy_path)
         {
             rollback_errs.push(format!("{}: {re}", legacy_path.display()));
         }
@@ -521,12 +532,12 @@ fn uninstall_with(
     if let Some(reason) = check_failure {
         let mut rollback_errs = Vec::new();
         if let Some(ref stashed) = stashed_managed
-            && let Err(re) = fs::rename(stashed, managed_path)
+            && let Err(re) = restore_stashed(stashed, managed_path)
         {
             rollback_errs.push(format!("{}: {re}", managed_path.display()));
         }
         if let Some(ref stashed) = stashed_legacy
-            && let Err(re) = fs::rename(stashed, legacy_path)
+            && let Err(re) = restore_stashed(stashed, legacy_path)
         {
             rollback_errs.push(format!("{}: {re}", legacy_path.display()));
         }
@@ -1011,7 +1022,42 @@ fn strip_bom(text: &str) -> &str {
 /// in `init.lua`. Uses the exact same scanner as [`remove_require_lines`] so `--check`, install,
 /// and `--uninstall` never disagree.
 pub fn requires_module(init: &str) -> bool {
-    !find_module_require_spans_for(strip_bom(init), MODULE_NAME).is_empty()
+    requires_named_module(init, MODULE_NAME)
+}
+
+fn requires_named_module(init: &str, module_name: &str) -> bool {
+    !find_module_require_spans_for(strip_bom(init), module_name).is_empty()
+}
+
+/// Migrate `init.lua` to load `file-viewer`: if `require("file-viewer")` is already present,
+/// only strip any leftover `require("herdr-file-viewer")` calls; otherwise, if a statement-level
+/// `require("herdr-file-viewer")` exists, replace its first occurrence IN PLACE (preserving
+/// position before any trailing `return` or conditional block) and strip any duplicates; else
+/// append `REQUIRE_LINE` at the end.
+fn migrate_legacy_require_in_place(init: &str) -> String {
+    if requires_module(strip_bom(init)) {
+        return remove_require_lines_for(init, LEGACY_MODULE_NAME);
+    }
+    let bom_len = if init.starts_with('\u{feff}') {
+        '\u{feff}'.len_utf8()
+    } else {
+        0
+    };
+    let body = &init[bom_len..];
+    let spans = find_module_require_spans_for(body, LEGACY_MODULE_NAME);
+    if let Some(&(s0, e0)) = spans.first() {
+        let mut replaced = String::with_capacity(init.len());
+        replaced.push_str(&init[..bom_len + s0]);
+        replaced.push_str(&format!("require(\"{MODULE_NAME}\")"));
+        replaced.push_str(&init[bom_len + e0..]);
+        if spans.len() > 1 {
+            remove_require_lines_for(&replaced, LEGACY_MODULE_NAME)
+        } else {
+            replaced
+        }
+    } else {
+        append_require(init)
+    }
 }
 
 fn append_require(init: &str) -> String {
@@ -1734,6 +1780,21 @@ fn stash_for_uninstall(path: &Path) -> io::Result<PathBuf> {
         return Ok(stashed);
     }
     Err(err("could not pick a unique uninstall staging path"))
+}
+
+/// Restore a stashed file or symlink to `dest` without overwriting any entry created concurrently
+/// while `rex config check` was running. On conflict, leaves both the user's new entry and the
+/// stashed copy intact and reports the stashed recovery path.
+fn restore_stashed(stashed: &Path, dest: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(dest) {
+        Ok(_) => Err(err(format!(
+            "refusing to overwrite concurrently created {}; prior copy preserved at {}",
+            dest.display(),
+            stashed.display()
+        ))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => fs::rename(stashed, dest),
+        Err(e) => Err(e),
+    }
 }
 
 /// Restore `path` to `original` ONLY if `path` still contains `expected_written` (protecting

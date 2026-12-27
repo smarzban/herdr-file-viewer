@@ -219,6 +219,67 @@ exit 0
             "FOCUS must not perform OPEN-only config or pane work:\n{calls}"
         );
     }
+
+    #[test]
+    fn unix_tab_launcher_uses_renamed_binary_to_focus_existing_viewer_tab() {
+        let temp = TempDir::new();
+        let plugin_root = temp.path().join("plugin");
+        let scripts_dir = plugin_root.join("scripts");
+        let release_dir = plugin_root.join("target/release");
+        let repo_dir = temp.path().join("repo");
+        std::fs::create_dir_all(&scripts_dir).expect("create scripts dir");
+        std::fs::create_dir_all(&release_dir).expect("create release dir");
+        std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+
+        let launcher = scripts_dir.join("open-file-viewer-tab.sh");
+        std::fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/open-file-viewer-tab.sh"),
+            &launcher,
+        )
+        .expect("copy Unix tab launcher");
+        executable(&launcher);
+
+        // Install ONLY the renamed `file-viewer` binary — if the script still looked for
+        // `herdr-file-viewer`, `-x` would fail and it would open a duplicate tab instead of
+        // switching to `w1:t2`.
+        let viewer = release_dir.join("file-viewer");
+        std::fs::copy(env!("CARGO_BIN_EXE_file-viewer"), &viewer)
+            .expect("copy built viewer into the launcher's expected layout");
+        executable(&viewer);
+
+        let repo_str = repo_dir.to_string_lossy();
+        let panes = format!(
+            r#"{{"result":{{"panes":[{{"pane_id":"w1:p1","label":"Terminal","focused":true,"tab_id":"w1:t1","workspace_id":"w1","cwd":"{repo_str}"}},{{"pane_id":"w1:p2","label":"Files","focused":false,"tab_id":"w1:t2","workspace_id":"w1","cwd":"{repo_str}"}}]}}}}"#
+        );
+        let capture = temp.path().join("herdr-calls");
+        let fake_herdr = temp.path().join("herdr-stub");
+        std::fs::write(
+            &fake_herdr,
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> "$HERDR_CAPTURE"
+if [ "$1 $2" = "pane list" ]; then
+  printf '%s\n' "$HERDR_PANES_JSON"
+fi
+exit 0
+"#,
+        )
+        .expect("write Herdr stub");
+        executable(&fake_herdr);
+
+        let output = Command::new(&launcher)
+            .env("HERDR_BIN_PATH", &fake_herdr)
+            .env("HERDR_CAPTURE", &capture)
+            .env("HERDR_PANES_JSON", panes)
+            .output()
+            .expect("run Unix tab launcher");
+        assert_launcher_succeeded(&output);
+        let calls = std::fs::read_to_string(&capture).expect("read recorded calls");
+        assert_eq!(
+            calls.lines().collect::<Vec<_>>(),
+            ["pane list", "tab focus w1:t2"],
+            "tab launcher must run `file-viewer --launch-decision-tab` and focus existing tab:\n{calls}"
+        );
+    }
 }
 
 #[cfg(windows)]
@@ -305,6 +366,67 @@ exit /b 0
         assert!(
             split.contains("--env") && split.contains("HERDR_PLUGIN_CONFIG_DIR="),
             "launcher must pass the discovered config directory to the viewer pane: {split}"
+        );
+    }
+
+    #[test]
+    fn powershell_tab_launcher_uses_renamed_binary_for_open_and_switchtab() {
+        let temp = TempDir::new();
+        let plugin_root = temp.path().join("plugin");
+        let scripts_dir = plugin_root.join("scripts");
+        let release_dir = plugin_root.join("target/release");
+        let config_dir = temp.path().join("plugin-config");
+        std::fs::create_dir_all(&scripts_dir).expect("create scripts dir");
+        std::fs::create_dir_all(&release_dir).expect("create release dir");
+        std::fs::create_dir_all(&config_dir).expect("create plugin config dir");
+
+        let launcher = scripts_dir.join("open-file-viewer-tab.ps1");
+        std::fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/open-file-viewer-tab.ps1"),
+            &launcher,
+        )
+        .expect("copy PowerShell tab launcher");
+        std::fs::copy(
+            env!("CARGO_BIN_EXE_file-viewer"),
+            release_dir.join("file-viewer.exe"),
+        )
+        .expect("copy built viewer into the launcher's expected layout");
+
+        let capture = temp.path().join("herdr-calls.txt");
+        let fake_herdr = temp.path().join("herdr-stub.cmd");
+        std::fs::write(
+            &fake_herdr,
+            r#"@echo off
+echo %*>>"%HERDR_CAPTURE%"
+if "%1 %2"=="plugin config-dir" (
+  echo %HERDR_TEST_CONFIG_DIR%
+  exit /b 0
+)
+if "%1 %2"=="tab create" echo {"pane_id":"w1:p2"}
+exit /b 0
+"#,
+        )
+        .expect("write Herdr cmd stub");
+
+        let output = Command::new("powershell.exe")
+            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+            .arg(&launcher)
+            .env("HERDR_BIN_PATH", &fake_herdr)
+            .env("HERDR_CAPTURE", &capture)
+            .env("HERDR_TEST_CONFIG_DIR", &config_dir)
+            .env_remove("HERDR_PLUGIN_CONFIG_DIR")
+            .output()
+            .expect("run PowerShell tab launcher");
+        assert!(
+            output.status.success(),
+            "PowerShell tab launcher failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let calls = std::fs::read_to_string(&capture).expect("read recorded calls");
+        assert!(
+            calls.contains("file-viewer.exe"),
+            "Windows tab launcher must launch file-viewer.exe:\n{calls}"
         );
     }
 }

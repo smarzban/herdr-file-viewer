@@ -789,6 +789,13 @@ fn setup_rex_install_rerun_conflict_rollback_and_uninstall() {
         "{viewer_block_fn}"
     );
 
+    assert!(
+        managed_v1.contains(&format!(
+            "local FV_BIN = \"{}\"",
+            bin.display().to_string().replace('\\', "\\\\")
+        )),
+        "{managed_v1}"
+    );
     let picker_fn = fn_block("local function open_picker_layer(");
     assert!(
         picker_fn.contains("FILE_VIEWER_PICK_PLACEMENT = placement"),
@@ -800,8 +807,7 @@ fn setup_rex_install_rerun_conflict_rollback_and_uninstall() {
     );
     assert!(picker_fn.contains("rex.session.new_layer"), "{picker_fn}");
     assert!(
-        picker_fn
-            .contains("layout = viewer_block(PICKER_LABEL, { HFV_BIN, \"--pick-root\" }, env)"),
+        picker_fn.contains("layout = viewer_block(PICKER_LABEL, { FV_BIN, \"--pick-root\" }, env)"),
         "{picker_fn}"
     );
 
@@ -822,7 +828,7 @@ fn setup_rex_install_rerun_conflict_rollback_and_uninstall() {
     assert!(split_blk.contains("anchor_id = block_id"), "{split_blk}");
     assert!(split_blk.contains("FILE_VIEWER_ROOT = root"), "{split_blk}");
     assert!(
-        split_blk.contains("layout = viewer_block(VIEWER_LABEL, { HFV_BIN }, env)"),
+        split_blk.contains("layout = viewer_block(VIEWER_LABEL, { FV_BIN }, env)"),
         "{split_blk}"
     );
     let tab_blk = action_block("file_viewer_tab");
@@ -831,7 +837,7 @@ fn setup_rex_install_rerun_conflict_rollback_and_uninstall() {
     assert!(tab_blk.contains("window_label = VIEWER_LABEL"), "{tab_blk}");
     assert!(tab_blk.contains("FILE_VIEWER_ROOT = root"), "{tab_blk}");
     assert!(
-        tab_blk.contains("layout = viewer_block(VIEWER_LABEL, { HFV_BIN }, env)"),
+        tab_blk.contains("layout = viewer_block(VIEWER_LABEL, { FV_BIN }, env)"),
         "{tab_blk}"
     );
     let at_blk = action_block("file_viewer_at");
@@ -1573,84 +1579,104 @@ fn e2e_rex_pick_root_passes_anchor_neutral_cwd_root_and_file() {
         bin
     };
 
-    // 1. Split placement picking a file: must pass -b <origin>, --cwd <home>, ROOT, and OPEN.
-    let fake_rex_split = make_fake_rex("fake-rex-split", &split_out);
-    let mut cmd = viewer_command(home.path());
-    cmd.arg("--pick-root")
-        .env("HOME", home.path())
-        .env("REX_SESSION", "session:e2e")
-        .env("REX_BLOCK", "block:picker-layer")
-        .env("REX_BIN", &fake_rex_split)
-        .env("FILE_VIEWER_REX_ANCHOR", "block:origin")
-        .env_remove("FILE_VIEWER_PICK_PLACEMENT");
-    let mut s = Session::spawn(cmd).expect("spawn --pick-root split");
-    s.set_expect_timeout(Some(Duration::from_secs(15)));
-    s.expect("viewer").expect("picker renders");
-    s.send("proj-rex/notes.md\r").unwrap();
-    s.expect(Eof).expect("picker exits after split handoff");
+    // Exercise both the current `FILE_VIEWER_*` env vars and the legacy `HERDR_FILE_VIEWER_*`
+    // env vars emitted by older Rex modules so legacy fallback stays proven end-to-end.
+    for (anchor_var, placement_var) in [
+        ("FILE_VIEWER_REX_ANCHOR", "FILE_VIEWER_PICK_PLACEMENT"),
+        (
+            "HERDR_FILE_VIEWER_REX_ANCHOR",
+            "HERDR_FILE_VIEWER_PICK_PLACEMENT",
+        ),
+    ] {
+        let _ = fs::remove_file(&split_out);
+        let _ = fs::remove_file(&tab_out);
 
-    let split_lines: Vec<String> = fs::read_to_string(&split_out)
-        .expect("rex split invoked")
-        .lines()
-        .map(str::to_string)
-        .collect();
-    let root_canon = canon(&proj);
-    let file_canon = canon(&proj.join("notes.md"));
-    assert_eq!(split_lines[0], "--autostart=false");
-    assert_eq!(split_lines[1], "split");
-    assert!(
-        split_lines.windows(2).any(|w| w == ["-b", "block:origin"]),
-        "{split_lines:?}"
-    );
-    assert!(
-        split_lines
-            .windows(2)
-            .any(|w| w == ["--cwd", &home.path().to_string_lossy()]),
-        "{split_lines:?}"
-    );
-    assert!(
-        split_lines.contains(&format!("FILE_VIEWER_ROOT={}", root_canon.display())),
-        "{split_lines:?}"
-    );
-    assert!(
-        split_lines.contains(&format!("FILE_VIEWER_OPEN={}", file_canon.display())),
-        "{split_lines:?}"
-    );
+        // 1. Split placement picking a file: must pass -b <origin>, --cwd <home>, ROOT, and OPEN.
+        let fake_rex_split = make_fake_rex("fake-rex-split", &split_out);
+        let mut cmd = viewer_command(home.path());
+        cmd.arg("--pick-root")
+            .env("HOME", home.path())
+            .env("REX_SESSION", "session:e2e")
+            .env("REX_BLOCK", "block:picker-layer")
+            .env("REX_BIN", &fake_rex_split)
+            .env_remove("FILE_VIEWER_REX_ANCHOR")
+            .env_remove("HERDR_FILE_VIEWER_REX_ANCHOR")
+            .env_remove("FILE_VIEWER_PICK_PLACEMENT")
+            .env_remove("HERDR_FILE_VIEWER_PICK_PLACEMENT")
+            .env(anchor_var, "block:origin");
+        let mut s = Session::spawn(cmd).expect("spawn --pick-root split");
+        s.set_expect_timeout(Some(Duration::from_secs(15)));
+        s.expect("viewer").expect("picker renders");
+        s.send("proj-rex/notes.md\r").unwrap();
+        s.expect(Eof).expect("picker exits after split handoff");
 
-    // 2. Tab (window) placement: must invoke `rex run` with neutral --cwd and ROOT, no `-b`.
-    let fake_rex_tab = make_fake_rex("fake-rex-tab", &tab_out);
-    let mut cmd = viewer_command(home.path());
-    cmd.arg("--pick-root")
-        .env("HOME", home.path())
-        .env("REX_SESSION", "session:e2e")
-        .env("REX_BLOCK", "block:picker-layer")
-        .env("REX_BIN", &fake_rex_tab)
-        .env("FILE_VIEWER_REX_ANCHOR", "block:origin")
-        .env("FILE_VIEWER_PICK_PLACEMENT", "tab");
-    let mut s = Session::spawn(cmd).expect("spawn --pick-root tab");
-    s.set_expect_timeout(Some(Duration::from_secs(15)));
-    s.expect("viewer").expect("picker renders");
-    s.send("proj-rex\r").unwrap();
-    s.expect(Eof).expect("picker exits after tab handoff");
+        let split_lines: Vec<String> = fs::read_to_string(&split_out)
+            .expect("rex split invoked")
+            .lines()
+            .map(str::to_string)
+            .collect();
+        let root_canon = canon(&proj);
+        let file_canon = canon(&proj.join("notes.md"));
+        assert_eq!(split_lines[0], "--autostart=false");
+        assert_eq!(split_lines[1], "split");
+        assert!(
+            split_lines.windows(2).any(|w| w == ["-b", "block:origin"]),
+            "{anchor_var}: {split_lines:?}"
+        );
+        assert!(
+            split_lines
+                .windows(2)
+                .any(|w| w == ["--cwd", &home.path().to_string_lossy()]),
+            "{split_lines:?}"
+        );
+        assert!(
+            split_lines.contains(&format!("FILE_VIEWER_ROOT={}", root_canon.display())),
+            "{split_lines:?}"
+        );
+        assert!(
+            split_lines.contains(&format!("FILE_VIEWER_OPEN={}", file_canon.display())),
+            "{split_lines:?}"
+        );
 
-    let tab_lines: Vec<String> = fs::read_to_string(&tab_out)
-        .expect("rex run invoked")
-        .lines()
-        .map(str::to_string)
-        .collect();
-    assert_eq!(tab_lines[0], "--autostart=false");
-    assert_eq!(tab_lines[1], "run");
-    assert!(!tab_lines.contains(&"-b".to_string()), "{tab_lines:?}");
-    assert!(
-        tab_lines
-            .windows(2)
-            .any(|w| w == ["--cwd", &home.path().to_string_lossy()]),
-        "{tab_lines:?}"
-    );
-    assert!(
-        tab_lines.contains(&format!("FILE_VIEWER_ROOT={}", root_canon.display())),
-        "{tab_lines:?}"
-    );
+        // 2. Tab (window) placement: must invoke `rex run` with neutral --cwd and ROOT, no `-b`.
+        let fake_rex_tab = make_fake_rex("fake-rex-tab", &tab_out);
+        let mut cmd = viewer_command(home.path());
+        cmd.arg("--pick-root")
+            .env("HOME", home.path())
+            .env("REX_SESSION", "session:e2e")
+            .env("REX_BLOCK", "block:picker-layer")
+            .env("REX_BIN", &fake_rex_tab)
+            .env_remove("FILE_VIEWER_REX_ANCHOR")
+            .env_remove("HERDR_FILE_VIEWER_REX_ANCHOR")
+            .env_remove("FILE_VIEWER_PICK_PLACEMENT")
+            .env_remove("HERDR_FILE_VIEWER_PICK_PLACEMENT")
+            .env(anchor_var, "block:origin")
+            .env(placement_var, "tab");
+        let mut s = Session::spawn(cmd).expect("spawn --pick-root tab");
+        s.set_expect_timeout(Some(Duration::from_secs(15)));
+        s.expect("viewer").expect("picker renders");
+        s.send("proj-rex\r").unwrap();
+        s.expect(Eof).expect("picker exits after tab handoff");
+
+        let tab_lines: Vec<String> = fs::read_to_string(&tab_out)
+            .expect("rex run invoked")
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(tab_lines[0], "--autostart=false");
+        assert_eq!(tab_lines[1], "run");
+        assert!(!tab_lines.contains(&"-b".to_string()), "{tab_lines:?}");
+        assert!(
+            tab_lines
+                .windows(2)
+                .any(|w| w == ["--cwd", &home.path().to_string_lossy()]),
+            "{tab_lines:?}"
+        );
+        assert!(
+            tab_lines.contains(&format!("FILE_VIEWER_ROOT={}", root_canon.display())),
+            "{tab_lines:?}"
+        );
+    }
 }
 
 #[test]
@@ -1700,6 +1726,25 @@ rex.bind(\"alt+v\", \"file_viewer_split\")
         ]}}"#,
         legacy.display().to_string().replace('\\', "\\\\")
     );
+
+    // 0. `--check` reports `bound` on a working legacy `herdr-file-viewer.lua` install.
+    let mut check_out = Vec::new();
+    let mut unused_host = |_: &[&str]| -> std::io::Result<RexOutput> {
+        panic!("--check must not invoke rex");
+    };
+    file_viewer::setup_rex::run_with(
+        &SetupRexArgs {
+            check: true,
+            ..Default::default()
+        },
+        &config,
+        &bin,
+        &mut unused_host,
+        &mut check_out,
+        &mut Vec::new(),
+    )
+    .expect("--check succeeds on legacy install");
+    assert_eq!(String::from_utf8_lossy(&check_out).trim(), "bound");
 
     // 1. Failed `rex config check` rolls back every file, including restoring herdr-file-viewer.lua.
     let mut failing_host = |args: &[&str]| -> std::io::Result<RexOutput> {
@@ -1875,13 +1920,46 @@ fn setup_rex_leaves_unmanaged_legacy_file_untouched_and_uninstalls_managed_legac
         "require(\"herdr-file-viewer\")"
     );
 
-    // 3. Uninstall on a managed legacy-only install removes herdr-file-viewer.lua and its require.
-    fs::write(
-        &legacy,
-        "-- Managed by herdr-file-viewer setup rex.\n-- split-key: alt+f\n",
-    )
-    .unwrap();
-    fs::write(&config, "local a = 1\nrequire(\"herdr-file-viewer\")\n").unwrap();
+    // 3. Failed legacy-only uninstall rolls back herdr-file-viewer.lua and init.lua byte-for-byte
+    //    and skips `config reload`; subsequent passing uninstall removes both cleanly.
+    let legacy_only = "-- Managed by herdr-file-viewer setup rex.\n-- split-key: alt+f\n";
+    let init_only = "local a = 1\nrequire(\"herdr-file-viewer\")\n";
+    fs::write(&legacy, legacy_only).unwrap();
+    fs::write(&config, init_only).unwrap();
+    let mut reload_called = false;
+    let mut fail_uninstall_host = |args: &[&str]| -> std::io::Result<RexOutput> {
+        if args == ["config", "reload"] {
+            reload_called = true;
+        }
+        Ok(match args {
+            ["config", "check"] => RexOutput {
+                ok: false,
+                stdout: String::new(),
+                stderr: "simulated uninstall check failure".into(),
+            },
+            _ => RexOutput {
+                ok: true,
+                stdout: String::new(),
+                stderr: String::new(),
+            },
+        })
+    };
+    let err_res = file_viewer::setup_rex::run_with(
+        &SetupRexArgs {
+            uninstall: true,
+            ..Default::default()
+        },
+        &config,
+        &bin,
+        &mut fail_uninstall_host,
+        &mut out,
+        &mut err,
+    );
+    assert!(err_res.is_err(), "failed legacy uninstall must error");
+    assert!(!reload_called, "reload must be skipped on failed uninstall");
+    assert_eq!(fs::read_to_string(&legacy).unwrap(), legacy_only);
+    assert_eq!(fs::read_to_string(&config).unwrap(), init_only);
+
     file_viewer::setup_rex::run_with(
         &SetupRexArgs {
             uninstall: true,
@@ -1896,4 +1974,112 @@ fn setup_rex_leaves_unmanaged_legacy_file_untouched_and_uninstalls_managed_legac
     .expect("legacy-only uninstall succeeds");
     assert!(!legacy.exists(), "managed legacy module removed");
     assert_eq!(fs::read_to_string(&config).unwrap(), "local a = 1\n");
+}
+
+#[test]
+fn setup_rex_migration_replaces_require_in_place_before_return_and_guards_concurrent_recreation() {
+    let dir = TempDir::new();
+    let rex_dir = dir.path().join("rex");
+    let config = rex_dir.join("init.lua");
+    let legacy = rex_dir.join("herdr-file-viewer.lua");
+    let bin = dir.path().join("bin/file-viewer");
+    fs::create_dir_all(&rex_dir).unwrap();
+
+    // 1. An init.lua ending with `return` keeps `require("file-viewer")` BEFORE `return`!
+    let legacy_body = "-- Managed by herdr-file-viewer setup rex.\n-- split-key: alt+f\n";
+    let init_with_return = "local cfg = {}\nrequire(\"herdr-file-viewer\")\nreturn cfg\n";
+    fs::write(&legacy, legacy_body).unwrap();
+    fs::write(&config, init_with_return).unwrap();
+    let mut ok_host = |args: &[&str]| -> std::io::Result<RexOutput> {
+        Ok(match args {
+            ["version"] => RexOutput {
+                ok: true,
+                stdout: "rex 1.0.1\napi: revision 31\n".into(),
+                stderr: String::new(),
+            },
+            ["keymap", "--json"] => RexOutput {
+                ok: true,
+                stdout: r#"{"bindings":[]}"#.into(),
+                stderr: String::new(),
+            },
+            ["config", "check"] => RexOutput {
+                ok: true,
+                stdout: r#"{"diagnostics":[]}"#.into(),
+                stderr: String::new(),
+            },
+            _ => RexOutput {
+                ok: true,
+                stdout: String::new(),
+                stderr: String::new(),
+            },
+        })
+    };
+    file_viewer::setup_rex::run_with(
+        &SetupRexArgs::default(),
+        &config,
+        &bin,
+        &mut ok_host,
+        &mut Vec::new(),
+        &mut Vec::new(),
+    )
+    .expect("migration preserves require position before return");
+    assert_eq!(
+        fs::read_to_string(&config).unwrap(),
+        "local cfg = {}\nrequire(\"file-viewer\")\nreturn cfg\n"
+    );
+
+    // 2. If the user concurrently recreates `herdr-file-viewer.lua` during `rex config check`
+    //    and the check fails, rollback refuses to overwrite the newly saved file and preserves
+    //    the stashed copy.
+    let _ = fs::remove_file(rex_dir.join("file-viewer.lua"));
+    fs::write(&legacy, legacy_body).unwrap();
+    fs::write(&config, init_with_return).unwrap();
+    let user_new_content = "-- concurrently saved by user editor\n";
+    let legacy_for_hook = legacy.clone();
+    let mut concurrent_host = |args: &[&str]| -> std::io::Result<RexOutput> {
+        Ok(match args {
+            ["version"] => RexOutput {
+                ok: true,
+                stdout: "rex 1.0.1\napi: revision 31\n".into(),
+                stderr: String::new(),
+            },
+            ["keymap", "--json"] => RexOutput {
+                ok: true,
+                stdout: r#"{"bindings":[]}"#.into(),
+                stderr: String::new(),
+            },
+            ["config", "check"] => {
+                fs::write(&legacy_for_hook, user_new_content).unwrap();
+                RexOutput {
+                    ok: false,
+                    stdout: String::new(),
+                    stderr: "simulated check failure".into(),
+                }
+            }
+            _ => RexOutput {
+                ok: true,
+                stdout: String::new(),
+                stderr: String::new(),
+            },
+        })
+    };
+    let err = file_viewer::setup_rex::run_with(
+        &SetupRexArgs::default(),
+        &config,
+        &bin,
+        &mut concurrent_host,
+        &mut Vec::new(),
+        &mut Vec::new(),
+    )
+    .expect_err("failed check must error");
+    assert_eq!(
+        fs::read_to_string(&legacy).unwrap(),
+        user_new_content,
+        "rollback must NOT overwrite a concurrently recreated legacy module"
+    );
+    assert!(
+        err.to_string().contains("refusing to overwrite")
+            && err.to_string().contains("preserved at"),
+        "error must report the conflict and recovery path: {err}"
+    );
 }

@@ -29,7 +29,7 @@ downloads a prebuilt binary or compiles from source and produces
 # install (and update, re-run any time to get the latest):
 herdr plugin install smarzban/file-viewer
 # …optional: pin a specific older version for reproducibility:
-herdr plugin install smarzban/file-viewer --ref v1.19.0
+herdr plugin install smarzban/file-viewer --ref v1.18.0
 
 # or, for local development, link this checkout in place:
 cargo build --release            # plugin link does NOT run the [[build]] step, so build first

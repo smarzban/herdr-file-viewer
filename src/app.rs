@@ -195,7 +195,10 @@ pub fn run(open_flag: Option<String>) -> io::Result<()> {
     let update_check_enabled = eff.update_check;
     if update_check_enabled && let Some(dir) = crate::update::cache::cache_dir() {
         controller.set_spotlight_dismissal_store(Box::new(
-            crate::update::dismissal::FileSpotlightDismissalStore::new(dir),
+            crate::update::dismissal::FileSpotlightDismissalStore::with_legacy_fallback(
+                dir,
+                crate::update::cache::legacy_cache_dir(),
+            ),
         ));
     }
     controller.set_update(crate::update::start_default_with(!update_check_enabled));

@@ -87,6 +87,7 @@ version=$(grep -E '^version *= *"' "$cargo_toml" 2>/dev/null | head -n 1 | sed -
 [ -n "$version" ] || fallback "could not read version from $cargo_toml"
 
 asset="file-viewer-$triple"
+legacy_asset="herdr-file-viewer-$triple"
 
 tmpdir=$(mktemp -d 2>/dev/null) || fallback "could not create a temp dir"
 trap 'rm -rf "$tmpdir"' EXIT
@@ -119,7 +120,17 @@ sums_url="$base_url/v$version/SHA256SUMS"
 tmpbin="$tmpdir/$asset"
 tmpsums="$tmpdir/SHA256SUMS"
 
-download "$bin_url" "$tmpbin"   || fallback "prebuilt binary not available for v$version ($asset)"
+# Try the current `file-viewer-$triple` asset first; if missing (e.g. a pre-rename release such as
+# v1.18.0 whose assets were published under `herdr-file-viewer-$triple`), fall back to the legacy
+# asset name and still verify its SHA-256 and install it to `target/release/file-viewer`.
+if ! download "$bin_url" "$tmpbin"; then
+  legacy_url="$base_url/v$version/$legacy_asset"
+  if download "$legacy_url" "$tmpbin"; then
+    asset="$legacy_asset"
+  else
+    fallback "prebuilt binary not available for v$version ($asset)"
+  fi
+fi
 download "$sums_url" "$tmpsums" || fallback "checksums not available for v$version"
 
 # Expected hash = the SHA256SUMS line for our asset filename. The separator before the name is

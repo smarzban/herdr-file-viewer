@@ -486,9 +486,14 @@ mod tests {
             "about_text must contain the package version (AC-16)"
         );
         // The About top line is the DISPLAY title (the nice form), not the raw package name.
+        assert_eq!(
+            text.lines().next(),
+            Some("File Viewer"),
+            "about_text top line must be the display title 'File Viewer' (AC-17)"
+        );
         assert!(
-            text.contains("File Viewer"),
-            "about_text must contain the display title (AC-17)"
+            !text.contains("Herdr File Viewer"),
+            "about_text must not contain the pre-rename title"
         );
         // The raw package name still appears verbatim — in the bare repo URL.
         assert!(

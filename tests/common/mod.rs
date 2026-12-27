@@ -218,6 +218,8 @@ pub fn viewer_command(dir: &Path) -> Command {
         "REX_SESSION",
         "REX_BLOCK",
         "REX_BIN",
+        "FILE_VIEWER_ROOT",
+        "HERDR_FILE_VIEWER_ROOT",
     ] {
         cmd.env_remove(var);
     }
@@ -226,14 +228,15 @@ pub fn viewer_command(dir: &Path) -> Command {
 
 /// A viewer command for an e2e fixture that deliberately supplies fresh cached remote notices.
 ///
-/// This is opt-in: it removes only [`file_viewer::update::DISABLE_ENV`] from
-/// [`viewer_command`], leaving
+/// This is opt-in: it removes only [`file_viewer::update::DISABLE_ENV`] (and legacy
+/// [`file_viewer::update::LEGACY_DISABLE_ENV`]) from [`viewer_command`], leaving
 /// every other suite environment setting intact. The caller must set an isolated cache directory
 /// with a current successful-check timestamp, so cache freshness, never a network request, suppresses
 /// refresh.
 pub fn viewer_command_with_notices(dir: &Path) -> Command {
     let mut cmd = viewer_command(dir);
-    cmd.env_remove(file_viewer::update::DISABLE_ENV);
+    cmd.env_remove(file_viewer::update::DISABLE_ENV)
+        .env_remove(file_viewer::update::LEGACY_DISABLE_ENV);
     cmd
 }
 

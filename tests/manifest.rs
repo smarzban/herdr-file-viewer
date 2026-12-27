@@ -27,6 +27,24 @@ fn manifest() -> String {
 }
 
 #[test]
+fn preserves_herdr_plugin_id_for_zero_migration_updates() {
+    // Option 1 zero-migration contract: top-level `id` stays `herdr-file-viewer` so existing
+    // `herdr-file-viewer.open-file-viewer*` keybindings and plugin config dirs keep working,
+    // while display `name` is `file-viewer`.
+    let m = manifest();
+    let top = m.split("[[").next().unwrap_or(&m);
+    assert!(
+        top.lines()
+            .any(|l| l.trim() == r#"id = "herdr-file-viewer""#),
+        "top-level manifest id must stay `herdr-file-viewer`:\n{top}"
+    );
+    assert!(
+        top.lines().any(|l| l.trim() == r#"name = "file-viewer""#),
+        "top-level manifest name must be `file-viewer`:\n{top}"
+    );
+}
+
+#[test]
 fn declares_split_pane_launching_the_release_binary() {
     let m = manifest();
     assert!(

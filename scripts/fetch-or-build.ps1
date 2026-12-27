@@ -108,6 +108,7 @@ if (Test-Path $CargoToml) {
 if (-not $Version) { Invoke-FvFallback "could not read version from $CargoToml" }
 
 $Asset = "file-viewer-$Triple.exe"
+$LegacyAsset = "herdr-file-viewer-$Triple.exe"
 
 $script:TmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("fv-fob-" + [System.Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $script:TmpDir -Force | Out-Null
@@ -144,7 +145,17 @@ $SumsUrl = "$BaseUrl/v$Version/SHA256SUMS"
 $TmpBin = Join-Path $script:TmpDir $Asset
 $TmpSums = Join-Path $script:TmpDir 'SHA256SUMS'
 
-if (-not (Invoke-FvDownload $BinUrl $TmpBin)) { Invoke-FvFallback "prebuilt binary not available for v$Version ($Asset)" }
+# Try the current `file-viewer-$Triple.exe` asset first; if missing (e.g. a pre-rename release such
+# as v1.18.0 whose assets were published under `herdr-file-viewer-$Triple.exe`), fall back to the
+# legacy asset name and still verify its SHA-256 and install it to `target\release\file-viewer.exe`.
+if (-not (Invoke-FvDownload $BinUrl $TmpBin)) {
+    $LegacyUrl = "$BaseUrl/v$Version/$LegacyAsset"
+    if (Invoke-FvDownload $LegacyUrl $TmpBin) {
+        $Asset = $LegacyAsset
+    } else {
+        Invoke-FvFallback "prebuilt binary not available for v$Version ($Asset)"
+    }
+}
 if (-not (Invoke-FvDownload $SumsUrl $TmpSums)) { Invoke-FvFallback "checksums not available for v$Version" }
 
 # Expected hash = the SHA256SUMS line for our asset filename.

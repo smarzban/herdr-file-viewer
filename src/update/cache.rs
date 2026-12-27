@@ -96,12 +96,24 @@ pub fn cache_dir() -> Option<PathBuf> {
     cache_dir_from(|var| std::env::var_os(var))
 }
 
+/// Legacy cache directory (`<base>/herdr-file-viewer`), checked as a read-only fallback for
+/// persisted spotlight dismissals so upgrading users do not re-see a spotlight they already
+/// dismissed.
+pub fn legacy_cache_dir() -> Option<PathBuf> {
+    legacy_cache_dir_from(|var| std::env::var_os(var))
+}
+
 /// [`cache_dir`]'s logic, factored out so it is testable from a stubbed environment (no real
 /// `XDG_CACHE_HOME`/`HOME`/`LOCALAPPDATA` mutation needed). `get_env` mirrors
 /// `std::env::var_os`'s signature.
 fn cache_dir_from(get_env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
     let base = cache_base_dir(get_env)?;
     Some(base.join("file-viewer"))
+}
+
+fn legacy_cache_dir_from(get_env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    let base = cache_base_dir(get_env)?;
+    Some(base.join("herdr-file-viewer"))
 }
 
 /// The per-user cache base directory, before the `file-viewer` subdirectory is joined.

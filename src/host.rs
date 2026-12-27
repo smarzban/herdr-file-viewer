@@ -41,14 +41,23 @@ pub fn root_env_with(get: impl Fn(&str) -> Option<String>) -> Option<String> {
         .or_else(|| get(LEGACY_ROOT_ENV).filter(|s| !s.trim().is_empty()))
 }
 
+/// Build a `LaunchContext` from an injected env getter, fallback cwd, and directory predicate.
+pub fn from_env_with(
+    get: impl Fn(&str) -> Option<String>,
+    fallback_cwd: PathBuf,
+    is_dir: impl Fn(&Path) -> bool,
+) -> LaunchContext {
+    let json = get("HERDR_PLUGIN_CONTEXT_JSON");
+    let ctx = parse_context(json.as_deref(), fallback_cwd);
+    let root = root_env_with(get);
+    apply_root_override(ctx, root.as_deref(), is_dir)
+}
+
 /// Build a `LaunchContext` from the process environment: the injected context JSON, falling
 /// back to the process working directory. Never panics (AC-26).
 pub fn from_env() -> LaunchContext {
-    let json = std::env::var("HERDR_PLUGIN_CONTEXT_JSON").ok();
     let cwd = std::env::current_dir().unwrap_or_default();
-    let ctx = parse_context(json.as_deref(), cwd);
-    let root = root_env_with(|k| std::env::var(k).ok());
-    apply_root_override(ctx, root.as_deref(), Path::is_dir)
+    from_env_with(|k| std::env::var(k).ok(), cwd, Path::is_dir)
 }
 
 /// Layer an explicit [`ROOT_ENV`] root over the host context. A blank, relative, or

@@ -56,22 +56,44 @@ pub trait SpotlightDismissalStore {
 }
 
 /// A bounded, atomic, safe-to-delete record beside the remote-notice cache.
+///
+/// When `legacy_dir` is set, [`SpotlightDismissalStore::load`] falls back to reading a
+/// pre-rename `spotlight-dismissal.json` there if the new directory does not have one yet;
+/// writes always go to `dir`.
 pub struct FileSpotlightDismissalStore {
     dir: PathBuf,
+    legacy_dir: Option<PathBuf>,
 }
 
 impl FileSpotlightDismissalStore {
     pub fn new(dir: PathBuf) -> Self {
-        Self { dir }
+        Self {
+            dir,
+            legacy_dir: None,
+        }
+    }
+
+    pub fn with_legacy_fallback(dir: PathBuf, legacy_dir: Option<PathBuf>) -> Self {
+        Self { dir, legacy_dir }
+    }
+
+    fn load_from(dir: &std::path::Path) -> Option<DismissedSpotlight> {
+        let raw = cache::read_bounded(dir, FILE_NAME, MAX_ENCODED_BYTES)?;
+        let record: Record = serde_json::from_slice(&raw).ok()?;
+        (record.schema_version == SCHEMA_VERSION && record.spotlight.is_valid())
+            .then_some(record.spotlight)
     }
 }
 
 impl SpotlightDismissalStore for FileSpotlightDismissalStore {
     fn load(&self) -> Option<DismissedSpotlight> {
-        let raw = cache::read_bounded(&self.dir, FILE_NAME, MAX_ENCODED_BYTES)?;
-        let record: Record = serde_json::from_slice(&raw).ok()?;
-        (record.schema_version == SCHEMA_VERSION && record.spotlight.is_valid())
-            .then_some(record.spotlight)
+        Self::load_from(&self.dir).or_else(|| {
+            // Only fall back when the new file is genuinely absent (not corrupt/invalid).
+            if self.dir.join(FILE_NAME).exists() {
+                return None;
+            }
+            self.legacy_dir.as_deref().and_then(Self::load_from)
+        })
     }
 
     fn save(&self, spotlight: &DismissedSpotlight) {
@@ -238,5 +260,28 @@ mod tests {
         };
         dir.store().save(&identity);
         assert_eq!(dir.store().load(), Some(identity));
+    }
+
+    #[test]
+    fn legacy_fallback_reads_old_dismissal_until_new_store_writes() {
+        let new_dir = TempDir::new();
+        let legacy_dir = TempDir::new();
+        let old = DismissedSpotlight::from_spotlight(&spotlight("# Old\nbody\n", 1)).unwrap();
+        let newer = DismissedSpotlight::from_spotlight(&spotlight("# New\nbody\n", 2)).unwrap();
+
+        FileSpotlightDismissalStore::new(legacy_dir.0.clone()).save(&old);
+        let store = FileSpotlightDismissalStore::with_legacy_fallback(
+            new_dir.0.clone(),
+            Some(legacy_dir.0.clone()),
+        );
+        assert_eq!(store.load(), Some(old));
+
+        // Saving writes only to the new dir, which then takes precedence over legacy.
+        store.save(&newer);
+        assert_eq!(store.load(), Some(newer.clone()));
+        assert_eq!(
+            FileSpotlightDismissalStore::new(new_dir.0.clone()).load(),
+            Some(newer)
+        );
     }
 }

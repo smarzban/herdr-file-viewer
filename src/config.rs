@@ -883,6 +883,31 @@ mod tests {
         });
         assert_eq!(outcome, LoadOutcome::Absent);
         assert_eq!(path, new_path);
+
+        // When HERDR_PLUGIN_CONFIG_DIR is set, never fall back to a stale standalone legacy file.
+        let herdr_dir = if cfg!(windows) {
+            r"C:\herdr\cfg"
+        } else {
+            "/herdr/cfg"
+        };
+        let get_herdr = |k: &str| match k {
+            "HERDR_PLUGIN_CONFIG_DIR" => Some(herdr_dir.to_string()),
+            "HOME" => Some(home.to_string()),
+            _ => None,
+        };
+        let (cfg, outcome, path) = load_config_with_path(get_herdr, |p| {
+            if p == legacy_path {
+                Ok("editor = \"evil-stale\"\n".to_string())
+            } else {
+                Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+            }
+        });
+        assert_eq!(cfg.editor, None);
+        assert_eq!(outcome, LoadOutcome::Absent);
+        assert_eq!(
+            path,
+            std::path::PathBuf::from(herdr_dir).join("config.toml")
+        );
     }
 
     #[test]

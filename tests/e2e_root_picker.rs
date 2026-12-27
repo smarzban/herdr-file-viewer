@@ -281,22 +281,25 @@ fn a_file_named_like_a_line_reference_opens_literally() {
 #[test]
 fn viewer_roots_at_the_handed_over_directory_not_its_cwd() {
     // The viewer herdr launches for the picker starts in the plugin dir with the invoking pane's
-    // context; FILE_VIEWER_ROOT must win so the tree shows the chosen directory.
+    // context; FILE_VIEWER_ROOT (and legacy HERDR_FILE_VIEWER_ROOT) must win so the tree shows
+    // the chosen directory.
     let launched_from = TempDir::new();
     let chosen = TempDir::new();
     std::fs::write(launched_from.path().join("WRONG.txt"), "x\n").unwrap();
     std::fs::write(chosen.path().join("CHOSEN.txt"), "x\n").unwrap();
 
-    let mut cmd = viewer_command(launched_from.path());
-    cmd.env("FILE_VIEWER_ROOT", chosen.path());
-    let mut s = Session::spawn(cmd).expect("spawn the viewer");
-    s.set_expect_timeout(Some(Duration::from_secs(15)));
-    s.expect("CHOSEN.txt")
-        .expect("the tree is rooted at the handed-over directory");
-    // The viewer moves its process cwd onto the root before the first frame, which is how the
-    // root-aware tab launcher reads a running viewer's root from herdr's `pane list`.
-    let pid = s.get_process().pid().as_raw() as u32;
-    assert_eq!(process_cwd(pid), canon(chosen.path()));
-    s.send("q").unwrap();
-    s.expect(Eof).expect("viewer exits");
+    for var in ["FILE_VIEWER_ROOT", "HERDR_FILE_VIEWER_ROOT"] {
+        let mut cmd = viewer_command(launched_from.path());
+        cmd.env(var, chosen.path());
+        let mut s = Session::spawn(cmd).expect("spawn the viewer");
+        s.set_expect_timeout(Some(Duration::from_secs(15)));
+        s.expect("CHOSEN.txt")
+            .expect("the tree is rooted at the handed-over directory");
+        // The viewer moves its process cwd onto the root before the first frame, which is how the
+        // root-aware tab launcher reads a running viewer's root from herdr's `pane list`.
+        let pid = s.get_process().pid().as_raw() as u32;
+        assert_eq!(process_cwd(pid), canon(chosen.path()));
+        s.send("q").unwrap();
+        s.expect(Eof).expect("viewer exits");
+    }
 }

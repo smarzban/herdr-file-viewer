@@ -34,10 +34,26 @@ fn builds_the_four_published_targets() {
 
 #[test]
 fn publishes_the_windows_exe_asset() {
-    // AC-18: the Windows target publishes a file-viewer-x86_64-pc-windows-msvc.exe asset.
+    // AC-18: stage exact `file-viewer` binaries and assets for both Windows and Unix, and collect
+    // only `file-viewer-*` in the publish job (never matching pre-rename `herdr-file-viewer-*`).
+    let w = workflow();
     assert!(
-        workflow().contains("file-viewer-$triple.exe"),
-        "release must stage the Windows asset with its .exe suffix"
+        w.contains(r#"src="target/$triple/release/file-viewer.exe""#)
+            && w.contains(r#"asset="file-viewer-$triple.exe""#),
+        "release must stage the Windows binary as exact file-viewer-$triple.exe"
+    );
+    assert!(
+        w.contains(r#"src="target/$triple/release/file-viewer""#)
+            && w.contains(r#"asset="file-viewer-$triple""#),
+        "release must stage Unix binaries as exact file-viewer-$triple"
+    );
+    assert!(
+        w.contains("-name 'file-viewer-*'"),
+        "publish job must collect file-viewer-* assets"
+    );
+    assert!(
+        !w.contains("herdr-file-viewer-"),
+        "release workflow must not reference pre-rename herdr-file-viewer-* assets"
     );
 }
 

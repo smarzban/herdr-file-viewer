@@ -1,6 +1,6 @@
 //! Host Adapter: parse the injected launch context (AC-26).
 
-use file_viewer::host::{ROOT_ENV, apply_root_override, from_env, parse_context};
+use file_viewer::host::{ROOT_ENV, apply_root_override, from_env_with, parse_context};
 use std::path::{Path, PathBuf};
 
 #[test]
@@ -37,10 +37,33 @@ fn json_without_cwd_falls_back_but_keeps_other_fields() {
 
 #[test]
 fn from_env_without_context_is_cwd_only() {
-    // HERDR_PLUGIN_CONTEXT_JSON is unset in the test env → degrade to cwd (AC-26).
-    let ctx = from_env();
-    assert_eq!(ctx.cwd, std::env::current_dir().unwrap());
+    // Neither HERDR_PLUGIN_CONTEXT_JSON nor FILE_VIEWER_ROOT / HERDR_FILE_VIEWER_ROOT is set ->
+    // degrade to cwd (AC-26). Uses `from_env_with` so an ambient FILE_VIEWER_ROOT in the caller's
+    // shell never causes a false failure.
+    let cwd = std::env::current_dir().unwrap();
+    let ctx = from_env_with(|_| None, cwd.clone(), |_| true);
+    assert_eq!(ctx.cwd, cwd);
     assert_eq!(ctx.base_branch, None);
+
+    // Also prove `from_env_with` honors legacy HERDR_FILE_VIEWER_ROOT and prefers FILE_VIEWER_ROOT.
+    let old = abs("/legacy-root");
+    let new = abs("/new-root");
+    let ctx_legacy = from_env_with(
+        |k| (k == "HERDR_FILE_VIEWER_ROOT").then(|| old.clone()),
+        cwd.clone(),
+        |_| true,
+    );
+    assert_eq!(ctx_legacy.cwd, PathBuf::from(&old));
+    let ctx_new = from_env_with(
+        |k| match k {
+            "FILE_VIEWER_ROOT" => Some(new.clone()),
+            "HERDR_FILE_VIEWER_ROOT" => Some(old.clone()),
+            _ => None,
+        },
+        cwd,
+        |_| true,
+    );
+    assert_eq!(ctx_new.cwd, PathBuf::from(&new));
 }
 
 #[test]
