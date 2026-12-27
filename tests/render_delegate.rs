@@ -4,10 +4,8 @@
 //! Renderer commands are injected: `cat` echoes stdin (a working renderer), a nonexistent
 //! program simulates a missing one — so the tests never depend on glow/delta/bat.
 
-use herdr_file_viewer::render::{
-    Caps, Prepared, Renderers, render, render_markdown_section, to_text,
-};
-use herdr_file_viewer::view_policy::ViewMode;
+use file_viewer::render::{Caps, Prepared, Renderers, render, render_markdown_section, to_text};
+use file_viewer::view_policy::ViewMode;
 use ratatui::text::Text;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};

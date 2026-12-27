@@ -1,14 +1,14 @@
 //! What's New composition: independent documents under one Help-open deadline.
 
-use herdr_file_viewer::help::released_changelog;
-use herdr_file_viewer::update::compose::{
+use file_viewer::help::released_changelog;
+use file_viewer::update::compose::{
     MarkdownSectionRenderer, WHATS_NEW_COMPOSE_TIMEOUT, compose_whats_new, install_guidance,
 };
-use herdr_file_viewer::update::release_policy::{CachedReleaseDetails, eligible_release_sections};
-use herdr_file_viewer::update::spotlight_policy::{
+use file_viewer::update::release_policy::{CachedReleaseDetails, eligible_release_sections};
+use file_viewer::update::spotlight_policy::{
     MAX_BODY_BYTES, SpotlightCache, SpotlightInput, cache_delta, project,
 };
-use herdr_file_viewer::update::{NoticeSnapshot, Version};
+use file_viewer::update::{NoticeSnapshot, Version};
 use ratatui::text::Text;
 use std::time::{Duration, Instant};
 
@@ -297,7 +297,7 @@ fn detected_release_with_details_adds_local_install_guidance() {
         renderer.calls[0].document,
         format!("{REMOTE}\n{}", install_guidance())
     );
-    assert!(flatten(&body).contains("herdr plugin install smarzban/herdr-file-viewer"));
+    assert!(flatten(&body).contains("herdr plugin install smarzban/file-viewer"));
 }
 
 #[test]
@@ -326,7 +326,7 @@ fn detected_release_without_details_still_adds_local_install_guidance() {
         2,
         "install guidance is one Available updates document"
     );
-    assert!(flatten(&body).contains("herdr plugin install smarzban/herdr-file-viewer"));
+    assert!(flatten(&body).contains("herdr plugin install smarzban/file-viewer"));
 }
 
 #[test]

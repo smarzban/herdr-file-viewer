@@ -7,19 +7,19 @@ mod common;
 
 use common::TempDir;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use herdr_file_viewer::controller::{
+use file_viewer::controller::{
     Clipboard, Components, ContentProvider, Controller, EditorHandoff, EditorOutcome, GitService,
     RenderResult, RootProviders,
 };
-use herdr_file_viewer::git::{Baseline, Status};
-use herdr_file_viewer::infile::SearchState;
-use herdr_file_viewer::intent::Intent;
-use herdr_file_viewer::open_target::OpenTarget;
-use herdr_file_viewer::presenter::Focus;
-use herdr_file_viewer::root::Resolved;
-use herdr_file_viewer::search::Match;
-use herdr_file_viewer::tree::NodeKind;
-use herdr_file_viewer::view_policy::ViewMode;
+use file_viewer::git::{Baseline, Status};
+use file_viewer::infile::SearchState;
+use file_viewer::intent::Intent;
+use file_viewer::open_target::OpenTarget;
+use file_viewer::presenter::Focus;
+use file_viewer::root::Resolved;
+use file_viewer::search::Match;
+use file_viewer::tree::NodeKind;
+use file_viewer::view_policy::ViewMode;
 use ratatui::text::Text;
 use std::collections::BTreeMap;
 use std::io;
@@ -321,7 +321,7 @@ fn re_root_rebuilds_at_the_new_root_carrying_prefs_and_resetting_nav() {
     ctrl.handle(Intent::ToggleHidden); // hide-hidden on (#46)
     ctrl.handle(Intent::ToggleBaseline); // baseline Head → Base
 
-    ctrl.apply_tree_position(herdr_file_viewer::config::TreePosition::Right); // tree side → Right
+    ctrl.apply_tree_position(file_viewer::config::TreePosition::Right); // tree side → Right
     ctrl.apply_tree_max_cols(55); // tree column cap → 55 (off its default)
 
     let split_pref = ctrl.split_pct();
@@ -398,7 +398,7 @@ fn re_root_rebuilds_at_the_new_root_carrying_prefs_and_resetting_nav() {
     assert_eq!(ctrl.split_pct(), split_pref, "split_pct carried");
     assert_eq!(
         ctrl.view_state().tree_position,
-        herdr_file_viewer::config::TreePosition::Right,
+        file_viewer::config::TreePosition::Right,
         "tree_position carried"
     );
     assert_eq!(ctrl.view_state().tree_max_cols, 55, "tree_max_cols carried");
@@ -460,7 +460,7 @@ fn re_root_rebuilds_at_the_new_root_carrying_prefs_and_resetting_nav() {
     assert_eq!(ctrl.tree().cursor(), 0, "cursor back at the root row");
     assert!(!ctrl.zoomed(), "unzoomed after re_root");
     assert_eq!(ctrl.focus(), Focus::Tree, "focus back on the tree");
-    ctrl.set_preview_viewports(herdr_file_viewer::presenter::PreviewViewports {
+    ctrl.set_preview_viewports(file_viewer::presenter::PreviewViewports {
         active: (8, 4),
         pinned: Some((8, 4)),
     });
@@ -518,8 +518,8 @@ fn re_root_rebuilds_at_the_new_root_carrying_prefs_and_resetting_nav() {
 #[test]
 fn re_root_preserves_double_click_file_preference() {
     use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
-    use herdr_file_viewer::opener::{Opener, OpenerOutcome};
-    use herdr_file_viewer::presenter::PaneGeometry;
+    use file_viewer::opener::{Opener, OpenerOutcome};
+    use file_viewer::presenter::PaneGeometry;
     use ratatui::layout::Rect;
 
     struct RecordingOpener(Arc<Mutex<Vec<PathBuf>>>);
@@ -555,7 +555,7 @@ fn re_root_preserves_double_click_file_preference() {
     );
     let opened = Arc::new(Mutex::new(Vec::new()));
     ctrl.set_opener(Box::new(RecordingOpener(Arc::clone(&opened))));
-    ctrl.apply_double_click_file(herdr_file_viewer::config::DoubleClickFile::OpenWithApp);
+    ctrl.apply_double_click_file(file_viewer::config::DoubleClickFile::OpenWithApp);
     ctrl.set_pane_geometry(PaneGeometry {
         tree_inner: Some(Rect::new(1, 1, 30, 10)),
         ..Default::default()
@@ -1434,7 +1434,7 @@ fn switch_does_not_persist_root() {
     let mut ctrl_a = Controller::new(original_resolved.clone(), Baseline::Head, components_a);
 
     // Snapshot the real XDG/home cache dir before the switch.
-    let cache_dir_path = herdr_file_viewer::update::cache::cache_dir();
+    let cache_dir_path = file_viewer::update::cache::cache_dir();
     let cache_before = cache_dir_path
         .as_deref()
         .map(snapshot_dir)

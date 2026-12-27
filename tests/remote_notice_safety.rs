@@ -3,17 +3,15 @@
 mod common;
 
 use common::{NoopContent, TempDir, git, init_repo_with_commit, workspace_fingerprint};
-use herdr_file_viewer::controller::{
+use file_viewer::controller::{
     Clipboard, Components, Controller, EditorHandoff, EditorOutcome, GitService, RootProviders,
 };
-use herdr_file_viewer::git::{Baseline, Status};
-use herdr_file_viewer::intent::Intent;
-use herdr_file_viewer::opener::{Opener, OpenerOutcome};
-use herdr_file_viewer::update::dismissal::{FileSpotlightDismissalStore, SpotlightDismissalStore};
-use herdr_file_viewer::update::spotlight_policy::{
-    SpotlightCache, SpotlightInput, cache_delta, project,
-};
-use herdr_file_viewer::update::{NoticeSnapshot, UpdateState, Version};
+use file_viewer::git::{Baseline, Status};
+use file_viewer::intent::Intent;
+use file_viewer::opener::{Opener, OpenerOutcome};
+use file_viewer::update::dismissal::{FileSpotlightDismissalStore, SpotlightDismissalStore};
+use file_viewer::update::spotlight_policy::{SpotlightCache, SpotlightInput, cache_delta, project};
+use file_viewer::update::{NoticeSnapshot, UpdateState, Version};
 use ratatui::text::Text;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

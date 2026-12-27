@@ -3,10 +3,10 @@
 mod common;
 
 use common::TempDir;
-use herdr_file_viewer::controller::{Components, Controller, GitService, RootProviders};
-use herdr_file_viewer::git::{Baseline, Status};
-use herdr_file_viewer::intent::Intent;
-use herdr_file_viewer::presenter;
+use file_viewer::controller::{Components, Controller, GitService, RootProviders};
+use file_viewer::git::{Baseline, Status};
+use file_viewer::intent::Intent;
+use file_viewer::presenter;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::style::Color;
@@ -198,7 +198,7 @@ fn leaving_status_mode_by_reveal_restores_baseline_markers() {
     assert!(controller.status_mode());
 
     // `clean.rs` is not in working-tree status, so revealing it relaxes `d` without the key.
-    let target = herdr_file_viewer::open_target::parse_open_target("clean.rs").unwrap();
+    let target = file_viewer::open_target::parse_open_target("clean.rs").unwrap();
     controller.apply_open_target(&target);
     assert!(!controller.status_mode());
     assert!(!controller.changed_only());
@@ -290,6 +290,7 @@ fn real_viewer_paints_clean_feature_branch_markers_before_any_filter_key() {
     command
         .env("HERDR_PLUGIN_CONFIG_DIR", support.path())
         .env_remove("HERDR_PLUGIN_CONTEXT_JSON")
+        .env_remove("FILE_VIEWER_OPEN")
         .env_remove("HERDR_FILE_VIEWER_OPEN");
     let mut session = Session::spawn(command).unwrap();
     session.set_expect_timeout(Some(Duration::from_secs(15)));

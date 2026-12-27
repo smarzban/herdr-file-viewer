@@ -93,7 +93,7 @@ install_one() {
   return 1
 }
 
-echo "herdr-file-viewer — optional renderers"
+echo "file-viewer — optional renderers"
 if [ -n "$PM" ]; then echo "package manager: $PM"; else echo "no supported package manager found (brew/apt/dnf/pacman) — will try cargo where possible"; fi
 echo
 

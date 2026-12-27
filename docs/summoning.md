@@ -2,7 +2,7 @@
 
 This page explains the open actions, idempotent launcher, split and tab layouts, opening at another
 directory, and the `--remote` caveat. Using **Rex terminal** instead of herdr? See
-[Using with Rex terminal](rex.md) (`herdr-file-viewer setup rex`). For a short installation and
+[Using with Rex terminal](rex.md) (`file-viewer setup rex`). For a short installation and
 keybinding example, see the [Quick start](../README.md#quick-start). After opening the viewer, see
 the [usage guide](usage.md) and [keys reference](keys.md).
 
@@ -14,7 +14,7 @@ popup) and `[[actions]]` that open them; the core pair is:
 [[panes]]
 id = "file-viewer"
 placement = "split"
-command = ["./target/release/herdr-file-viewer"]
+command = ["./target/release/file-viewer"]
 
 [[actions]]
 id = "open-file-viewer"
@@ -147,7 +147,7 @@ Avoid `prefix+g` and `prefix+shift+d`: herdr's built-in `goto` and `close_worksp
 default.
 
 Under the hood the popup runs `herdr plugin pane open … --placement split|tab --env
-HERDR_FILE_VIEWER_ROOT=<dir>` (plus `--env HERDR_FILE_VIEWER_OPEN=<file>` for a file): the directory reaches the viewer as an environment variable, never
+FILE_VIEWER_ROOT=<dir>` (plus `--env FILE_VIEWER_OPEN=<file>` for a file): the directory reaches the viewer as an environment variable, never
 as `--cwd`. An agent or script can open a viewer on a given directory the same way.
 
 ## Limitation over `herdr --remote`

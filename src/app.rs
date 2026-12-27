@@ -50,8 +50,8 @@ const RENDER_TIMEOUT: Duration = Duration::from_secs(5);
 /// Wire the components and run the viewer until the user closes it.
 ///
 /// `open_flag` is the CLI `--open` value when present. Combined with
-/// [`crate::open_target::OPEN_ENV`] (`HERDR_FILE_VIEWER_OPEN`) as flag > env; an absent/empty
-/// pair leaves startup selection unchanged.
+/// [`crate::open_target::OPEN_ENV`] (`FILE_VIEWER_OPEN`, or legacy `HERDR_FILE_VIEWER_OPEN`) as
+/// flag > env; an absent/empty pair leaves startup selection unchanged.
 pub fn run(open_flag: Option<String>) -> io::Result<()> {
     // Before anything can move the cwd (`follow_root`): external tools keep running from here.
     crate::proc::remember_launch_dir();
@@ -62,8 +62,8 @@ pub fn run(open_flag: Option<String>) -> io::Result<()> {
     // AC-17): `eff` is the fully-resolved config > env > default settings the rest of `run` wires
     // in below. Kept alive (borrowed, never moved wholesale) so the Settings section below
     // can read `eff`/`load_outcome` for the in-app Settings display. With no config file present,
-    // `load_config_from_env` returns `Config::default()`, so default behavior is unchanged.
-    let (cfg, load_outcome) = crate::config::load_config_from_env();
+    // `load_config_with_path_from_env` returns `Config::default()`, so default behavior is unchanged.
+    let (cfg, load_outcome, config_path) = crate::config::load_config_with_path_from_env();
     let eff = crate::config::resolve(&cfg, |k| std::env::var(k).ok());
 
     // The effective renderers (config overrides layered onto the built-in defaults, AC-7) — built
@@ -157,10 +157,10 @@ pub fn run(open_flag: Option<String>) -> io::Result<()> {
     controller.apply_tree_width(eff.tree_width);
     controller.apply_tree_position(eff.tree_position);
     controller.apply_tree_max_cols(eff.tree_max_cols);
-    // Launch open target (GH #109): CLI `--open` wins over `HERDR_FILE_VIEWER_OPEN`. Applied
-    // after layout/config wiring so reveal + render see the same filters as a live session.
-    // Soft-fails with an action notice; never aborts startup.
-    let open_env = std::env::var(crate::open_target::OPEN_ENV).ok();
+    // Launch open target (GH #109): CLI `--open` wins over `FILE_VIEWER_OPEN` (with legacy
+    // `HERDR_FILE_VIEWER_OPEN` fallback). Applied after layout/config wiring so reveal + render
+    // see the same filters as a live session. Soft-fails with an action notice; never aborts startup.
+    let open_env = crate::open_target::open_env_with(|k| std::env::var(k).ok());
     let root = controller.root().to_path_buf();
     let names_a_file =
         |raw: &str| crate::open_target::resolve_under_root(&root, raw).is_some_and(|p| p.is_file());
@@ -173,12 +173,7 @@ pub fn run(open_flag: Option<String>) -> io::Result<()> {
     // Format the Settings section body for the `?` overlay (AC-15, AC-18): reflects the load
     // outcome plus every effective setting, so a user can see what's actually in effect, and the
     // resolved config-file location so they know what to fix or create.
-    controller.set_settings_display(
-        &eff,
-        &load_outcome,
-        &crate::config::config_path_from_env(),
-        &settings_wired,
-    );
+    controller.set_settings_display(&eff, &load_outcome, &config_path, &settings_wired);
     // Resolve the effective key bindings from the registry + the config's `[keys]` table:
     // `config > default`, defensively (a rejected entry reverts to its default key set). This
     // is read-only wiring (AC-23): it only reads the already-loaded `cfg` and builds in-memory
@@ -1191,7 +1186,7 @@ fn resume_tui() -> io::Result<()> {
 /// otherwise plant an `assets/markdown-style.json` for the cwd fallback to pick up, turning
 /// repo content into the (trusted) renderer's config.
 /// Bundled WCAG AA markdown palette embedded at compile time so standalone installs (e.g.
-/// `~/.local/bin/herdr-file-viewer` used from Rex without a plugin checkout) still render glow
+/// `~/.local/bin/file-viewer` used from Rex without a plugin checkout) still render glow
 /// with the exact bundled theme instead of falling back to glow's default.
 const EMBEDDED_MARKDOWN_STYLE: &str = include_str!("../assets/markdown-style.json");
 
@@ -1262,7 +1257,7 @@ fn embedded_style_path(cache_dir: Option<&Path>) -> Option<String> {
 }
 
 /// Find `assets/markdown-style.json` among the ancestors of the executable — the trusted
-/// install dir (the binary runs from `<root>/target/<profile>/herdr-file-viewer`, with the
+/// install dir (the binary runs from `<root>/target/<profile>/file-viewer`, with the
 /// asset at `<root>/assets/…`, under both `herdr plugin link` and `plugin install`). Pure
 /// over its input, so it is unit-testable and provably never consults the cwd. `None` (→
 /// caller uses `dark`) when `exe` is absent or no ancestor bundles the asset.
@@ -2509,7 +2504,7 @@ mod tests {
         let root = tmp("bundled-present");
         std::fs::create_dir_all(root.join("assets")).unwrap();
         std::fs::write(root.join("assets/markdown-style.json"), "{}").unwrap();
-        let exe = root.join("target/release/herdr-file-viewer");
+        let exe = root.join("target/release/file-viewer");
         let s = bundled_style_path(Some(&exe)).expect("style found in the install tree");
         assert!(
             s.ends_with("markdown-style.json"),
@@ -2529,7 +2524,7 @@ mod tests {
         // exe's tree ships no asset, so we get None EVEN THOUGH the real cwd (this repo) ships
         // one. `markdown_style()` then falls back to glow's built-in `dark`.
         let root = tmp("bundled-absent"); // deliberately no assets/ created
-        let exe = root.join("target/release/herdr-file-viewer");
+        let exe = root.join("target/release/file-viewer");
         assert_eq!(
             bundled_style_path(Some(&exe)),
             None,
@@ -2572,7 +2567,7 @@ mod tests {
     fn markdown_style_with_falls_back_to_embedded_palette_for_standalone_binary() {
         let exe_dir = tmp("standalone-exe");
         let cache_dir = tmp("standalone-cache");
-        let exe = exe_dir.join("bin/herdr-file-viewer");
+        let exe = exe_dir.join("bin/file-viewer");
         let chosen = markdown_style_with(Some(&exe), Some(&cache_dir));
         assert_ne!(
             chosen, "dark",

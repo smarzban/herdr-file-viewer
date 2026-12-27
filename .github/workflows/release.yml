@@ -67,11 +67,11 @@ jobs:
           # everything below (SHA256SUMS, artifact upload, the publish job's glob) is reused
           # as-is (AC-18).
           if [[ "$triple" == *windows* ]]; then
-            src="target/$triple/release/herdr-file-viewer.exe"
-            asset="herdr-file-viewer-$triple.exe"
+            src="target/$triple/release/file-viewer.exe"
+            asset="file-viewer-$triple.exe"
           else
-            src="target/$triple/release/herdr-file-viewer"
-            asset="herdr-file-viewer-$triple"
+            src="target/$triple/release/file-viewer"
+            asset="file-viewer-$triple"
           fi
           cp "$src" "dist/$asset"
           cd dist
@@ -102,7 +102,7 @@ jobs:
         run: |
           mkdir -p release
           # Flatten the per-target binaries and concatenate their checksum lines into one file.
-          find artifacts -type f -name 'herdr-file-viewer-*' ! -name '*.sha256' -exec cp {} release/ \;
+          find artifacts -type f -name 'file-viewer-*' ! -name '*.sha256' -exec cp {} release/ \;
           cat artifacts/*/*.sha256 > release/SHA256SUMS
           # Record the commit this release was built from. The install step selects the prebuilt
           # by declared VERSION match (Cargo.toml/herdr-plugin.toml ↔ release tag) — not by commit

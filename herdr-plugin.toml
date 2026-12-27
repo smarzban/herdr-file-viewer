@@ -1,4 +1,5 @@
-# herdr-plugin.toml — manifest for the herdr-file-viewer plugin.
+# herdr-plugin.toml — herdr plugin manifest for file-viewer (plugin id kept as
+# `herdr-file-viewer` so existing herdr installs update in place with zero migration).
 #
 # A git-aware, read-only file viewer that herdr opens in a split pane beside the
 # user's current work. The viewer appears ONLY in response to an explicit action
@@ -23,9 +24,9 @@
 #    No aarch64 Windows target is declared (v1 = x86_64-pc-windows-msvc).
 
 id = "herdr-file-viewer"
-name = "herdr-file-viewer"
+name = "file-viewer"
 version = "1.18.0"
-description = "A git-aware, read-only file viewer: a keyboard-driven TUI in a herdr split pane."
+description = "A git-aware, read-only terminal file viewer for Rex, herdr, and standalone terminals."
 min_herdr_version = "0.7.5"
 platforms = ["linux", "macos", "windows"]
 
@@ -49,10 +50,10 @@ command = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "s
 id = "file-viewer"
 title = "Files"
 placement = "split"
-command = ["./target/release/herdr-file-viewer"]
+command = ["./target/release/file-viewer"]
 
 # The root picker: a small popup that asks for a directory, then opens a NEW viewer (split or
-# tab, per HERDR_FILE_VIEWER_PICK_PLACEMENT from its launcher) rooted there (handing the directory over with `plugin pane open --env HERDR_FILE_VIEWER_ROOT=<dir>`,
+# tab, per FILE_VIEWER_PICK_PLACEMENT from its launcher) rooted there (handing the directory over with `plugin pane open --env FILE_VIEWER_ROOT=<dir>`,
 # never `--cwd`) and exits, which closes the popup. Popup placement needs herdr >= 0.7.5.
 # Unix only for now: Windows cannot spawn a relative pane command (see header).
 [[panes]]
@@ -62,7 +63,7 @@ platforms = ["linux", "macos"]
 placement = "popup"
 width = "60%"
 height = 16
-command = ["./target/release/herdr-file-viewer", "--pick-root"]
+command = ["./target/release/file-viewer", "--pick-root"]
 
 # (No Windows [[panes]] entry: herdr can't spawn the relative command on Windows, so the Windows
 # launchers spawn the viewer by absolute path via `pane split`/`tab create` + `pane run` — see header.)

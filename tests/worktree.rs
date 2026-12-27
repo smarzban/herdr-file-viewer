@@ -4,7 +4,7 @@
 mod common;
 
 use common::{TempDir, git, init_repo_with_commit};
-use herdr_file_viewer::worktree::{list, parse_porcelain};
+use file_viewer::worktree::{list, parse_porcelain};
 use std::path::Path;
 
 /// Canned `-z` output covering: main (current_root), linked, detached, bare, prunable.
@@ -329,7 +329,7 @@ fn list_flags_current_when_path_is_a_symlink() {
 // agent_active: tiered pre-selection resolution (AC-3, AC-4, AC-15)
 // ---------------------------------------------------------------------------
 
-use herdr_file_viewer::worktree::agent_active;
+use file_viewer::worktree::agent_active;
 use std::path::PathBuf;
 
 /// Canned `herdr worktree list --json` output with three worktrees.
@@ -368,7 +368,7 @@ fn agent_json_empty() -> &'static str {
 /// construction so the path-normalization step is exercised. Paths must be absolute and
 /// exist on this machine for canonicalize to succeed; we use a non-existent-but-absolute
 /// path and rely on the canonicalize-fallback in `agent_active`.
-fn make_worktrees() -> Vec<herdr_file_viewer::worktree::Worktree> {
+fn make_worktrees() -> Vec<file_viewer::worktree::Worktree> {
     // Construct directly using parse_porcelain with a fabricated current_root.
     // The worktrees don't need to exist on disk — `agent_active` compares path strings
     // when canonicalize fails (the paths are fake).
@@ -639,7 +639,7 @@ fn agent_active_ignores_non_agent_panes() {
 // agent_statuses: per-row agent status from the herdr overlay (AC-18, AC-19, AC-20)
 // ---------------------------------------------------------------------------
 
-use herdr_file_viewer::worktree::agent_statuses;
+use file_viewer::worktree::agent_statuses;
 
 /// A worktree with a REAL agent (`agent` present) surfaces its `agent_status` at the matching
 /// row index; a worktree whose workspace has no agent — and a worktree not mentioned by herdr at
@@ -703,7 +703,7 @@ fn agent_statuses_malformed_json_is_all_none() {
 /// An empty worktrees slice yields an empty status Vec (the alignment invariant holds at length 0).
 #[test]
 fn agent_statuses_empty_worktrees_is_empty_vec() {
-    let worktrees: Vec<herdr_file_viewer::worktree::Worktree> = Vec::new();
+    let worktrees: Vec<file_viewer::worktree::Worktree> = Vec::new();
     assert_eq!(
         agent_statuses(
             &worktrees,

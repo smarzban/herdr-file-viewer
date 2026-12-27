@@ -10,7 +10,7 @@
 mod common;
 
 use common::TempDir;
-use herdr_file_viewer::{fuzzy, index};
+use file_viewer::{fuzzy, index};
 use std::fs;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};

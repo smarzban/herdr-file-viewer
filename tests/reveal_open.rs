@@ -18,15 +18,15 @@ mod common;
 
 use common::{TempDir, git, init_repo_with_commit};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use herdr_file_viewer::controller::{
+use file_viewer::controller::{
     Components, ContentProvider, Controller, EditorHandoff, EditorOutcome, GitService,
     RenderResult, RootProviders,
 };
-use herdr_file_viewer::git::{Baseline, Status};
-use herdr_file_viewer::input::map_key;
-use herdr_file_viewer::intent::Intent;
-use herdr_file_viewer::opener::{Opener, OpenerOutcome};
-use herdr_file_viewer::view_policy::ViewMode;
+use file_viewer::git::{Baseline, Status};
+use file_viewer::input::map_key;
+use file_viewer::intent::Intent;
+use file_viewer::opener::{Opener, OpenerOutcome};
+use file_viewer::view_policy::ViewMode;
 use ratatui::text::Text;
 use std::cell::RefCell;
 use std::collections::BTreeMap;

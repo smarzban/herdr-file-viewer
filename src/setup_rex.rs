@@ -1,10 +1,12 @@
-//! `herdr-file-viewer setup rex`: installs managed Rex terminal actions and keybindings.
+//! `file-viewer setup rex`: installs managed Rex terminal actions and keybindings.
 //!
-//! Owns one Lua module (`herdr-file-viewer.lua`) beside Rex's `init.lua` and adds one
-//! `require("herdr-file-viewer")` line to the end of `init.lua`. Every validation (Rex API
-//! revision, key notation, keymap conflicts) completes before any file is written; after writing,
-//! `rex --autostart=false config check` verifies the merged config and restores both files
-//! byte-for-byte if Rex rejects it, then calls `rex --autostart=false config reload`.
+//! Owns one Lua module (`file-viewer.lua`) beside Rex's `init.lua` and adds one
+//! `require("file-viewer")` line to the end of `init.lua`. Automatically migrates an older
+//! managed `herdr-file-viewer.lua` + `require("herdr-file-viewer")` install in place (carrying
+//! over any custom keybindings). Every validation (Rex API revision, key notation, keymap
+//! conflicts) completes before any file is written; after writing, `rex --autostart=false config
+//! check` verifies the merged config and restores every modified file byte-for-byte if Rex rejects
+//! it, then calls `rex --autostart=false config reload`.
 
 use serde::Deserialize;
 use std::collections::HashSet;
@@ -31,11 +33,15 @@ pub const DEFAULT_AT_TAB_KEY: &str = "alt+shift+d";
 /// and `com.superlogical.terminal` block calls).
 pub const MIN_REX_API_REVISION: u64 = 10;
 
-const MANAGED_FILE: &str = "herdr-file-viewer.lua";
-const MODULE_NAME: &str = "herdr-file-viewer";
-const MARKER: &str = "-- Managed by herdr-file-viewer setup rex.";
+const MANAGED_FILE: &str = "file-viewer.lua";
+const MODULE_NAME: &str = "file-viewer";
+const MARKER: &str = "-- Managed by file-viewer setup rex.";
 const REQUIRE_LINE: &str =
-    "require(\"herdr-file-viewer\") -- herdr-file-viewer setup rex: file viewer actions and keys";
+    "require(\"file-viewer\") -- file-viewer setup rex: file viewer actions and keys";
+
+const LEGACY_MANAGED_FILE: &str = "herdr-file-viewer.lua";
+const LEGACY_MODULE_NAME: &str = "herdr-file-viewer";
+const LEGACY_MARKER: &str = "-- Managed by herdr-file-viewer setup rex.";
 
 const SPLIT_KEY_HEADER: &str = "-- split-key: ";
 const TAB_KEY_HEADER: &str = "-- tab-key: ";
@@ -45,7 +51,7 @@ const NONE: &str = "none";
 
 const SETUP_CALL_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Parsed CLI options for `herdr-file-viewer setup rex`.
+/// Parsed CLI options for `file-viewer setup rex`.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct SetupRexArgs {
     pub check: bool,
@@ -90,7 +96,7 @@ impl KeySet {
     }
 }
 
-/// Entry point invoked from `main.rs` for `herdr-file-viewer setup rex …`.
+/// Entry point invoked from `main.rs` for `file-viewer setup rex …`.
 pub fn run(args: SetupRexArgs) -> io::Result<()> {
     let mut stdout = io::stdout().lock();
     let mut stderr = io::stderr().lock();
@@ -128,6 +134,7 @@ pub fn run_with(
     }
 
     let managed_path = managed_path_for(config_path);
+    let legacy_path = legacy_managed_path_for(config_path);
 
     if args.check {
         let init = fs::read_to_string(config_path).unwrap_or_default();
@@ -138,25 +145,33 @@ pub fn run_with(
     }
 
     if args.uninstall {
-        return uninstall_with(args, config_path, &managed_path, host, stdout);
+        return uninstall_with(args, config_path, &managed_path, &legacy_path, host, stdout);
     }
 
     // 1. Check Rex CLI & API revision before touching any files.
     let version_out = rex_ok(host, &["version"])?;
     require_min_rex(&version_out)?;
 
-    // 2. Resolve effective keybindings: explicit flag > existing managed header > default.
+    // 2. Resolve effective keybindings: explicit flag > existing managed header > legacy managed
+    // header > default. An unmanaged `herdr-file-viewer.lua` (not created by our older installer)
+    // is left strictly untouched.
     let existing_managed = read_optional_file(&managed_path)?;
     if let Some(ref text) = existing_managed
         && !is_managed(strip_bom(text))
     {
         return Err(err(format!(
-            "{} exists but is not managed by `herdr-file-viewer setup rex`; move or remove it first",
+            "{} exists but is not managed by `file-viewer setup rex`; move or remove it first",
             managed_path.display()
         )));
     }
+    let (migrating_legacy, legacy_unmanaged) = match read_optional_file(&legacy_path) {
+        Ok(Some(text)) if is_legacy_managed(strip_bom(&text)) => (Some(text), false),
+        Ok(Some(_)) | Err(_) => (None, true),
+        Ok(None) => (None, false),
+    };
     let recorded = existing_managed
         .as_deref()
+        .or(migrating_legacy.as_deref())
         .map(|t| recorded_keys(strip_bom(t)));
 
     let resolve_one = |flag_val: &Option<String>,
@@ -219,14 +234,27 @@ pub fn run_with(
         &keys,
         &managed_path,
         existing_managed.is_some(),
+        &legacy_path,
+        migrating_legacy.is_some(),
     )?;
 
-    // 4. Prepare new managed file + updated init.lua.
+    // 4. Prepare new managed file + updated init.lua (removing any legacy `herdr-file-viewer`
+    // require unless a user-owned `herdr-file-viewer.lua` exists).
     let new_managed = render_lua(binary, &keys)?;
     let existing_init = read_optional_file(config_path)?;
     let new_init = match &existing_init {
-        Some(text) if requires_module(strip_bom(text)) => text.clone(),
-        Some(text) => append_require(text),
+        Some(text) => {
+            let cleaned = if legacy_unmanaged {
+                text.clone()
+            } else {
+                remove_require_lines_for(text, LEGACY_MODULE_NAME)
+            };
+            if requires_module(strip_bom(&cleaned)) {
+                cleaned
+            } else {
+                append_require(&cleaned)
+            }
+        }
         None => format!("{REQUIRE_LINE}\n"),
     };
 
@@ -243,11 +271,26 @@ pub fn run_with(
         None
     };
 
-    // 5. Write files, validate with `rex config check`, and roll back ONLY files this invocation
-    // changed (never overwriting concurrent user edits, and reporting any rollback error + backup
-    // path explicitly).
-    if managed_changed {
-        write_atomic(&managed_path, &new_managed)?;
+    // 5. Stage any legacy managed file for removal, write files, validate with `rex config check`,
+    // and roll back ONLY files this invocation changed (never overwriting concurrent user edits,
+    // and reporting any rollback error + backup path explicitly).
+    let stashed_legacy = if migrating_legacy.is_some() {
+        Some(stash_for_uninstall(&legacy_path)?)
+    } else {
+        None
+    };
+    if managed_changed && let Err(e) = write_atomic(&managed_path, &new_managed) {
+        let mut rollback_errs = Vec::new();
+        if let Some(ref stashed) = stashed_legacy
+            && let Err(re) = fs::rename(stashed, &legacy_path)
+        {
+            rollback_errs.push(format!("{}: {re}", legacy_path.display()));
+        }
+        return Err(err(format_rollback_error(
+            &format!("could not write {}: {e}", managed_path.display()),
+            &rollback_errs,
+            backup.as_deref(),
+        )));
     }
     if init_changed && let Err(e) = write_atomic(config_path, &new_init) {
         let mut rollback_errs = Vec::new();
@@ -259,6 +302,11 @@ pub fn run_with(
             )
         {
             rollback_errs.push(format!("{}: {re}", managed_path.display()));
+        }
+        if let Some(ref stashed) = stashed_legacy
+            && let Err(re) = fs::rename(stashed, &legacy_path)
+        {
+            rollback_errs.push(format!("{}: {re}", legacy_path.display()));
         }
         return Err(err(format_rollback_error(
             &format!("could not update {}: {e}", config_path.display()),
@@ -295,10 +343,25 @@ pub fn run_with(
         {
             rollback_errs.push(format!("{}: {re}", config_path.display()));
         }
+        if let Some(ref stashed) = stashed_legacy
+            && let Err(re) = fs::rename(stashed, &legacy_path)
+        {
+            rollback_errs.push(format!("{}: {re}", legacy_path.display()));
+        }
         return Err(err(format_rollback_error(
             &reason,
             &rollback_errs,
             backup.as_deref(),
+        )));
+    }
+
+    if let Some(stashed) = stashed_legacy
+        && let Err(e) = fs::remove_file(&stashed)
+        && e.kind() != io::ErrorKind::NotFound
+    {
+        return Err(err(format!(
+            "migrated Rex config, but could not delete staged legacy module {}: {e}",
+            stashed.display()
         )));
     }
 
@@ -319,6 +382,9 @@ pub fn run_with(
     // 7. Print concise summary.
     writeln!(stdout, "Rex config:     {}", config_path.display())?;
     writeln!(stdout, "Managed module: {}", managed_path.display())?;
+    if migrating_legacy.is_some() {
+        writeln!(stdout, "Migrated from:  {}", legacy_path.display())?;
+    }
     writeln!(stdout, "Binary:         {}", binary.display())?;
     if let Some(bp) = backup {
         writeln!(stdout, "Backup:         {}", bp.display())?;
@@ -352,6 +418,7 @@ fn uninstall_with(
     args: &SetupRexArgs,
     config_path: &Path,
     managed_path: &Path,
+    legacy_path: &Path,
     host: &mut impl FnMut(&[&str]) -> io::Result<RexOutput>,
     stdout: &mut impl Write,
 ) -> io::Result<()> {
@@ -360,16 +427,28 @@ fn uninstall_with(
         && !is_managed(strip_bom(text))
     {
         return Err(err(format!(
-            "{} is not managed by `herdr-file-viewer setup rex`; refusing to remove it",
+            "{} is not managed by `file-viewer setup rex`; refusing to remove it",
             managed_path.display()
         )));
     }
+    let (existing_legacy, legacy_unmanaged) = match read_optional_file(legacy_path) {
+        Ok(Some(text)) if is_legacy_managed(strip_bom(&text)) => (Some(text), false),
+        Ok(Some(_)) | Err(_) => (None, true),
+        Ok(None) => (None, false),
+    };
     let existing_init = read_optional_file(config_path)?;
-    let new_init = existing_init.as_deref().map(remove_require_lines);
+    let new_init = existing_init.as_deref().map(|text| {
+        let stripped = remove_require_lines(text);
+        if legacy_unmanaged {
+            stripped
+        } else {
+            remove_require_lines_for(&stripped, LEGACY_MODULE_NAME)
+        }
+    });
     let init_changed = existing_init.as_deref() != new_init.as_deref();
 
-    if existing_managed.is_none() && !init_changed {
-        writeln!(stdout, "herdr-file-viewer is not configured in Rex.")?;
+    if existing_managed.is_none() && existing_legacy.is_none() && !init_changed {
+        writeln!(stdout, "file-viewer is not configured in Rex.")?;
         return Ok(());
     }
 
@@ -379,10 +458,30 @@ fn uninstall_with(
         None
     };
 
-    // Move the managed entry aside by rename rather than unlinking upfront so that rolling back
+    // Move the managed entries aside by rename rather than unlinking upfront so that rolling back
     // a failed uninstall restores the exact directory entry (including symlinks).
     let stashed_managed = if existing_managed.is_some() {
         Some(stash_for_uninstall(managed_path)?)
+    } else {
+        None
+    };
+    let stashed_legacy = if existing_legacy.is_some() {
+        match stash_for_uninstall(legacy_path) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                let mut rollback_errs = Vec::new();
+                if let Some(ref stashed) = stashed_managed
+                    && let Err(re) = fs::rename(stashed, managed_path)
+                {
+                    rollback_errs.push(format!("{}: {re}", managed_path.display()));
+                }
+                return Err(err(format_rollback_error(
+                    &format!("could not stage {}: {e}", legacy_path.display()),
+                    &rollback_errs,
+                    backup.as_deref(),
+                )));
+            }
+        }
     } else {
         None
     };
@@ -396,6 +495,11 @@ fn uninstall_with(
             && let Err(re) = fs::rename(stashed, managed_path)
         {
             rollback_errs.push(format!("{}: {re}", managed_path.display()));
+        }
+        if let Some(ref stashed) = stashed_legacy
+            && let Err(re) = fs::rename(stashed, legacy_path)
+        {
+            rollback_errs.push(format!("{}: {re}", legacy_path.display()));
         }
         return Err(err(format_rollback_error(
             &format!("could not update {}: {e}", config_path.display()),
@@ -421,6 +525,11 @@ fn uninstall_with(
         {
             rollback_errs.push(format!("{}: {re}", managed_path.display()));
         }
+        if let Some(ref stashed) = stashed_legacy
+            && let Err(re) = fs::rename(stashed, legacy_path)
+        {
+            rollback_errs.push(format!("{}: {re}", legacy_path.display()));
+        }
         if init_changed
             && let Err(re) =
                 restore_file(config_path, new_init.as_deref(), existing_init.as_deref())
@@ -434,14 +543,15 @@ fn uninstall_with(
         )));
     }
 
-    if let Some(stashed) = stashed_managed
-        && let Err(e) = fs::remove_file(&stashed)
-        && e.kind() != io::ErrorKind::NotFound
-    {
-        return Err(err(format!(
-            "uninstalled Rex config, but could not delete staged module {}: {e}",
-            stashed.display()
-        )));
+    for stashed in [stashed_managed, stashed_legacy].into_iter().flatten() {
+        if let Err(e) = fs::remove_file(&stashed)
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            return Err(err(format!(
+                "uninstalled Rex config, but could not delete staged module {}: {e}",
+                stashed.display()
+            )));
+        }
     }
 
     if !args.no_reload {
@@ -507,7 +617,14 @@ fn managed_path_for(config_path: &Path) -> PathBuf {
         .join(MANAGED_FILE)
 }
 
-/// Prefer the invoked symlink path (e.g. `~/.local/bin/herdr-file-viewer`) when argv[0] resolves
+fn legacy_managed_path_for(config_path: &Path) -> PathBuf {
+    config_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(LEGACY_MANAGED_FILE)
+}
+
+/// Prefer the invoked symlink path (e.g. `~/.local/bin/file-viewer`) when argv[0] resolves
 /// to a file so upgrades in place don't break the Lua path; otherwise fall back to `current_exe()`.
 fn invoked_binary_path() -> io::Result<PathBuf> {
     if let Some(arg0) = env::args_os().next().filter(|s| !s.is_empty()) {
@@ -659,7 +776,7 @@ pub fn require_min_rex(version_output: &str) -> io::Result<()> {
         })?;
     if revision < MIN_REX_API_REVISION {
         return Err(err(format!(
-            "Rex API revision {revision} found; herdr-file-viewer needs revision {MIN_REX_API_REVISION} or newer. Update Rex, then rerun `herdr-file-viewer setup rex`"
+            "Rex API revision {revision} found; file-viewer needs revision {MIN_REX_API_REVISION} or newer. Update Rex, then rerun `file-viewer setup rex`"
         )));
     }
     Ok(())
@@ -748,6 +865,8 @@ fn check_keymap_conflicts(
     keys: &KeySet,
     managed_path: &Path,
     has_existing_managed: bool,
+    legacy_path: &Path,
+    has_existing_legacy: bool,
 ) -> io::Result<()> {
     let parsed: KeymapOutput = serde_json::from_str(keymap_json)
         .map_err(|e| err(format!("could not parse `rex keymap --json`: {e}")))?;
@@ -756,7 +875,9 @@ fn check_keymap_conflicts(
         let Some(want) = requested else { continue };
         for b in &parsed.bindings {
             let source = b.source.as_deref().unwrap_or("");
-            if has_existing_managed && is_our_source(source, managed_path) {
+            if (has_existing_managed && is_source_file(source, managed_path, MANAGED_FILE))
+                || (has_existing_legacy && is_source_file(source, legacy_path, LEGACY_MANAGED_FILE))
+            {
                 continue;
             }
             let bound = b
@@ -786,10 +907,15 @@ fn normalize_source_path(s: &str) -> String {
     s.replace('\\', "/")
 }
 
-/// Whether a Rex keymap `source` string (e.g. `/Users/u/.config/rex/herdr-file-viewer.lua:187`
-/// or `C:\Users\u\AppData\Roaming\rex\herdr-file-viewer.lua:187:1`) refers to our managed file
-/// at `managed_path` (never an unrelated `herdr-file-viewer.lua` in another directory).
+/// Whether a Rex keymap `source` string (e.g. `/Users/u/.config/rex/file-viewer.lua:187`
+/// or `C:\Users\u\AppData\Roaming\rex\file-viewer.lua:187:1`) refers to our managed file
+/// at `managed_path` (never an unrelated `file-viewer.lua` in another directory).
+#[cfg(test)]
 fn is_our_source(source: &str, managed_path: &Path) -> bool {
+    is_source_file(source, managed_path, MANAGED_FILE)
+}
+
+fn is_source_file(source: &str, managed_path: &Path, bare_file_name: &str) -> bool {
     // Strip up to two trailing `:<digits>` (`:line` or `:line:col`) suffixes from the right so
     // Windows drive colons (`C:\...`) are never split.
     let mut path_part = source.trim();
@@ -808,7 +934,7 @@ fn is_our_source(source: &str, managed_path: &Path) -> bool {
     }
     // Relative bare filename reported by Rex inside its own config dir (no path separator).
     if !path_part.contains('/') && !path_part.contains('\\') {
-        return path_part == MANAGED_FILE;
+        return path_part == bare_file_name;
     }
     // Canonicalize both when present on disk (handles symlinks / `/tmp` vs `/private/tmp`).
     if let (Ok(a), Ok(b)) = (fs::canonicalize(path_part), fs::canonicalize(managed_path)) {
@@ -870,18 +996,22 @@ fn recorded_keys(managed: &str) -> KeySet {
 }
 
 fn is_managed(text: &str) -> bool {
-    text.starts_with(MARKER)
+    text.starts_with(MARKER) || text.starts_with(LEGACY_MARKER)
+}
+
+fn is_legacy_managed(text: &str) -> bool {
+    text.starts_with(LEGACY_MARKER)
 }
 
 fn strip_bom(text: &str) -> &str {
     text.strip_prefix('\u{feff}').unwrap_or(text)
 }
 
-/// Whether an uncommented, statement-level `require("herdr-file-viewer")` call is already present
+/// Whether an uncommented, statement-level `require("file-viewer")` call is already present
 /// in `init.lua`. Uses the exact same scanner as [`remove_require_lines`] so `--check`, install,
 /// and `--uninstall` never disagree.
 pub fn requires_module(init: &str) -> bool {
-    !find_module_require_spans(strip_bom(init)).is_empty()
+    !find_module_require_spans_for(strip_bom(init), MODULE_NAME).is_empty()
 }
 
 fn append_require(init: &str) -> String {
@@ -898,9 +1028,13 @@ fn append_require(init: &str) -> String {
 }
 
 fn remove_require_lines(init: &str) -> String {
+    remove_require_lines_for(init, MODULE_NAME)
+}
+
+fn remove_require_lines_for(init: &str, module_name: &str) -> String {
     let has_bom = init.starts_with('\u{feff}');
     let body = strip_bom(init);
-    let spans = find_module_require_spans(body);
+    let spans = find_module_require_spans_for(body, module_name);
     if spans.is_empty() {
         return init.to_string();
     }
@@ -987,15 +1121,15 @@ fn remove_require_lines(init: &str) -> String {
     out
 }
 
-/// Find `(start, end)` byte spans of live, statement-level `require("herdr-file-viewer")` /
-/// `require 'herdr-file-viewer'` calls outside Lua comments and strings across the full file.
+/// Find `(start, end)` byte spans of live, statement-level `require("<module_name>")` /
+/// `require '<module_name>'` calls outside Lua comments and strings across the full file.
 ///
 /// Tracks Lua statement boundaries across comments and newlines so:
-/// - Leading block comments (`--[[plugins]] require("herdr-file-viewer")`) still match.
-/// - Value-producing expressions — on one line (`local v = require("herdr-file-viewer")`) or
-///   spanning a newline (`local v =\nrequire("herdr-file-viewer")`, `return\nrequire(...)`) — are
+/// - Leading block comments (`--[[plugins]] require("file-viewer")`) still match.
+/// - Value-producing expressions — on one line (`local v = require("file-viewer")`) or
+///   spanning a newline (`local v =\nrequire("file-viewer")`, `return\nrequire(...)`) — are
 ///   left intact.
-fn find_module_require_spans(text: &str) -> Vec<(usize, usize)> {
+fn find_module_require_spans_for(text: &str, module_name: &str) -> Vec<(usize, usize)> {
     let mut spans = Vec::new();
     let bytes = text.as_bytes();
     let mut i = 0usize;
@@ -1067,7 +1201,7 @@ fn find_module_require_spans(text: &str) -> Vec<(usize, usize)> {
             let ident = &text[start..i];
             if ident == "require"
                 && stmt_start
-                && let Some(end) = match_module_require_end(text, start)
+                && let Some(end) = match_module_require_end(text, start, module_name)
             {
                 spans.push((start, end));
                 i = end;
@@ -1110,9 +1244,9 @@ fn find_module_require_spans(text: &str) -> Vec<(usize, usize)> {
     spans
 }
 
-/// If `text[start..]` is `require("herdr-file-viewer")` or `require 'herdr-file-viewer'`,
+/// If `text[start..]` is `require("<module_name>")` or `require '<module_name>'`,
 /// return the byte offset immediately after the closing `)` or quote.
-fn match_module_require_end(text: &str, start: usize) -> Option<usize> {
+fn match_module_require_end(text: &str, start: usize, module_name: &str) -> Option<usize> {
     let mut pos = start + "require".len();
     let bytes = text.as_bytes();
     // Must not be part of a longer identifier (e.g. `require_all`).
@@ -1138,10 +1272,10 @@ fn match_module_require_end(text: &str, start: usize) -> Option<usize> {
     }
     pos += 1;
     let rest = text.get(pos..)?;
-    if !rest.starts_with(MODULE_NAME) {
+    if !rest.starts_with(module_name) {
         return None;
     }
-    pos += MODULE_NAME.len();
+    pos += module_name.len();
     if bytes.get(pos) != Some(&quote) {
         return None;
     }
@@ -1209,17 +1343,17 @@ fn render_lua(binary: &Path, keys: &KeySet) -> io::Result<String> {
     }
 
     Ok(format!(
-        r#"{MARKER} Rerun `herdr-file-viewer setup rex` to update it; edits here are overwritten.
+        r#"{MARKER} Rerun `file-viewer setup rex` to update it; edits here are overwritten.
 {SPLIT_KEY_HEADER}{split_hdr}
 {TAB_KEY_HEADER}{tab_hdr}
 {AT_KEY_HEADER}{at_hdr}
 {AT_TAB_KEY_HEADER}{at_tab_hdr}
 
 -- Absolute path: Rex's login shell may not have the install directory on PATH.
-local HFV_BIN = {bin_lua}
+local FV_BIN = {bin_lua}
 
 ---------------------------------------------------------------------------
--- herdr-file-viewer actions for Rex terminal.
+-- file-viewer actions for Rex terminal.
 -- Split opens beside the focused pane (honouring `open_direction` in
 -- config.toml); Window opens in its own Rex window or switches to an
 -- existing viewer showing the same repo root; Open-at runs `--pick-root`
@@ -1293,7 +1427,7 @@ end
 
 -- Read `open_direction` (`right` | `down`) from the viewer's own config resolver.
 local function split_direction()
-  local ok, r = pcall(rex.exec, {{ HFV_BIN, "--open-direction" }}, {{ timeout = 3 }})
+  local ok, r = pcall(rex.exec, {{ FV_BIN, "--open-direction" }}, {{ timeout = 3 }})
   if ok and r and r.code == 0 and trim(r.stdout) == "down" then
     return "vertical"
   end
@@ -1303,7 +1437,7 @@ end
 -- Resolve a directory to its canonical git worktree root (same logic as the viewer).
 local function resolve_root(dir)
   if not dir or dir == "" then return nil end
-  local ok, r = pcall(rex.exec, {{ HFV_BIN, "--print-root=" .. dir }}, {{ timeout = 3 }})
+  local ok, r = pcall(rex.exec, {{ FV_BIN, "--print-root=" .. dir }}, {{ timeout = 3 }})
   if ok and r and r.code == 0 then
     local out = (r.stdout or ""):gsub("[\r\n]+$", "")
     if out ~= "" then return out end
@@ -1360,7 +1494,7 @@ local function window_cells(block_id)
 end
 
 -- Start the viewer in a neutral cwd ($HOME / $USERPROFILE) and pass the viewed directory via
--- `HERDR_FILE_VIEWER_ROOT` so `proc::in_launch_dir` never executes external renderers or tools
+-- `FILE_VIEWER_ROOT` so `proc::in_launch_dir` never executes external renderers or tools
 -- inside an untrusted repository.
 local function viewer_block(label, argv, env)
   local opts = {{ command = argv }}
@@ -1381,12 +1515,12 @@ local function open_picker_layer(ctx, placement)
   local cols, rows = window_cells(block_id)
   local w = cols and math.min(0.9, 82 / cols) or 0.6
   local h = rows and math.min(0.9, 19 / rows) or 0.4
-  local env = {{ HERDR_FILE_VIEWER_PICK_PLACEMENT = placement }}
-  if block_id ~= nil then env.HERDR_FILE_VIEWER_REX_ANCHOR = block_id end
+  local env = {{ FILE_VIEWER_PICK_PLACEMENT = placement }}
+  if block_id ~= nil then env.FILE_VIEWER_REX_ANCHOR = block_id end
   local r = must(rex.session.new_layer{{
     bounds = {{ (1 - w) / 2, (1 - h) / 2, w, h }},
     focus = true,
-    layout = viewer_block(PICKER_LABEL, {{ HFV_BIN, "--pick-root" }}, env),
+    layout = viewer_block(PICKER_LABEL, {{ FV_BIN, "--pick-root" }}, env),
   }})
   return {{ block_id = r.block_ids and r.block_ids[1], opened = true }}
 end
@@ -1400,13 +1534,13 @@ rex.action{{
   run = function(ctx, args)
     local block_id = target_block(ctx)
     local root = block_cwd(block_id)
-    local env = root and {{ HERDR_FILE_VIEWER_ROOT = root }} or nil
+    local env = root and {{ FILE_VIEWER_ROOT = root }} or nil
     local r = must(rex.session.new_split{{
       anchor_id = block_id,
       direction = split_direction(),
       side = "after",
       focus = true,
-      layout = viewer_block(VIEWER_LABEL, {{ HFV_BIN }}, env),
+      layout = viewer_block(VIEWER_LABEL, {{ FV_BIN }}, env),
     }})
     return {{ block_id = r.block_ids and r.block_ids[1], opened = true }}
   end,
@@ -1426,11 +1560,11 @@ rex.action{{
       must(rex.session.focus_block{{ block_id = existing.block_id }})
       return {{ block_id = existing.block_id, opened = false }}
     end
-    local env = root and {{ HERDR_FILE_VIEWER_ROOT = root }} or nil
+    local env = root and {{ FILE_VIEWER_ROOT = root }} or nil
     local r = must(rex.session.new_window{{
       window_label = VIEWER_LABEL,
       focus = true,
-      layout = viewer_block(VIEWER_LABEL, {{ HFV_BIN }}, env),
+      layout = viewer_block(VIEWER_LABEL, {{ FV_BIN }}, env),
     }})
     return {{ block_id = r.block_ids and r.block_ids[1], opened = true }}
   end,
@@ -1705,15 +1839,15 @@ mod tests {
 
     #[test]
     fn is_our_source_matches_only_the_managed_path_on_unix_and_windows() {
-        let unix_managed = Path::new("/Users/alice/.config/rex/herdr-file-viewer.lua");
+        let unix_managed = Path::new("/Users/alice/.config/rex/file-viewer.lua");
         assert!(is_our_source(
-            "/Users/alice/.config/rex/herdr-file-viewer.lua:187",
+            "/Users/alice/.config/rex/file-viewer.lua:187",
             unix_managed
         ));
-        assert!(is_our_source("herdr-file-viewer.lua:12", unix_managed));
+        assert!(is_our_source("file-viewer.lua:12", unix_managed));
         // An unrelated file with the same basename in another directory must NOT be exempted.
         assert!(!is_our_source(
-            "/dotfiles/plugins/herdr-file-viewer.lua:10",
+            "/dotfiles/plugins/file-viewer.lua:10",
             unix_managed
         ));
         assert!(!is_our_source(
@@ -1721,23 +1855,20 @@ mod tests {
             unix_managed
         ));
 
-        let win_managed = Path::new(r"C:\Users\alice\AppData\Roaming\rex\herdr-file-viewer.lua");
+        let win_managed = Path::new(r"C:\Users\alice\AppData\Roaming\rex\file-viewer.lua");
         assert!(is_our_source(
-            r"C:\Users\alice\AppData\Roaming\rex\herdr-file-viewer.lua:187",
+            r"C:\Users\alice\AppData\Roaming\rex\file-viewer.lua:187",
             win_managed
         ));
         assert!(is_our_source(
-            r"C:\Users\alice\AppData\Roaming\rex\herdr-file-viewer.lua:187:12",
+            r"C:\Users\alice\AppData\Roaming\rex\file-viewer.lua:187:12",
             win_managed
         ));
         assert!(!is_our_source(
             r"C:\Users\alice\AppData\Roaming\rex\init.lua:10",
             win_managed
         ));
-        assert!(!is_our_source(
-            r"D:\other\herdr-file-viewer.lua:5",
-            win_managed
-        ));
+        assert!(!is_our_source(r"D:\other\file-viewer.lua:5", win_managed));
     }
 
     #[cfg(unix)]
@@ -1780,13 +1911,11 @@ mod tests {
 
     #[test]
     fn requires_module_ignores_comments_and_matches_live_require() {
-        assert!(!requires_module("-- require(\"herdr-file-viewer\")\n"));
-        assert!(!requires_module("--[[ require(\"herdr-file-viewer\") ]]\n"));
-        assert!(requires_module("require(\"herdr-file-viewer\")\n"));
-        assert!(requires_module("require 'herdr-file-viewer'\n"));
-        assert!(requires_module(
-            "  require(\"herdr-file-viewer\") -- comment\n"
-        ));
+        assert!(!requires_module("-- require(\"file-viewer\")\n"));
+        assert!(!requires_module("--[[ require(\"file-viewer\") ]]\n"));
+        assert!(requires_module("require(\"file-viewer\")\n"));
+        assert!(requires_module("require 'file-viewer'\n"));
+        assert!(requires_module("  require(\"file-viewer\") -- comment\n"));
     }
 
     #[test]
@@ -1796,48 +1925,48 @@ mod tests {
         assert_eq!(remove_require_lines(untouched), untouched);
 
         // Multi-line comment containing require is untouched.
-        let commented = "--[[\nrequire(\"herdr-file-viewer\")\n]]\nlocal ok = true\n";
+        let commented = "--[[\nrequire(\"file-viewer\")\n]]\nlocal ok = true\n";
         assert_eq!(remove_require_lines(commented), commented);
 
         // BOM + standalone require removes only the require and keeps BOM + rest.
-        let bom_init = "\u{feff}require(\"herdr-file-viewer\")\r\nlocal keep = 1\r\n";
+        let bom_init = "\u{feff}require(\"file-viewer\")\r\nlocal keep = 1\r\n";
         assert_eq!(remove_require_lines(bom_init), "\u{feff}local keep = 1\r\n");
 
         // Unrelated command on the same line survives uninstall, WITH its own trailing semicolon
         // preserved so a following `(get_handler())()` line is not misparsed as call arguments.
-        let inline = "require(\"herdr-file-viewer\"); setup();\n(get_handler())()\n";
+        let inline = "require(\"file-viewer\"); setup();\n(get_handler())()\n";
         assert_eq!(
             remove_require_lines(inline),
             "setup();\n(get_handler())()\n"
         );
 
         // Preceding statement with separating `;` keeps the preceding statement cleanly.
-        let after_stmt = "setup(); require(\"herdr-file-viewer\")\n";
+        let after_stmt = "setup(); require(\"file-viewer\")\n";
         assert_eq!(remove_require_lines(after_stmt), "setup()\n");
 
         // Value-producing require expressions (single-line or across newlines) are NOT
         // statement-level and must remain intact.
-        let expr = "if false then local viewer = require(\"herdr-file-viewer\") end\n";
+        let expr = "if false then local viewer = require(\"file-viewer\") end\n";
         assert_eq!(remove_require_lines(expr), expr);
-        let multiline_expr = "local viewer =\nrequire(\"herdr-file-viewer\")\n";
+        let multiline_expr = "local viewer =\nrequire(\"file-viewer\")\n";
         assert_eq!(remove_require_lines(multiline_expr), multiline_expr);
 
         // A leading inline block comment before a live statement-level require is still detected
         // and removed cleanly while leaving the comment intact.
-        let leading_block = "--[[plugins]] require(\"herdr-file-viewer\")\n";
+        let leading_block = "--[[plugins]] require(\"file-viewer\")\n";
         assert!(requires_module(leading_block));
         assert_eq!(remove_require_lines(leading_block), "--[[plugins]] \n");
 
         // Multi-byte UTF-8 outside comments/strings and escaped UTF-8 inside strings must never
         // panic on char boundaries.
-        let utf8 = "local café = \"x\\é\"\nrequire(\"herdr-file-viewer\")\n";
+        let utf8 = "local café = \"x\\é\"\nrequire(\"file-viewer\")\n";
         assert_eq!(remove_require_lines(utf8), "local café = \"x\\é\"\n");
     }
 
     #[test]
     fn recorded_keys_canonicalizes_older_modifier_order() {
         let managed = "\
--- Managed by herdr-file-viewer setup rex.
+-- Managed by file-viewer setup rex.
 -- split-key: shift+alt+x
 -- tab-key: alt+shift+f
 -- at-key: none

@@ -4,8 +4,9 @@ Canonical vocabulary for this repo. Glossary only: no implementation detail, no 
 
 ## Project terms
 
-- **viewer**: the plugin itself: the git-aware, read-only file viewer that runs as a
-  herdr TUI pane. (Working name: herdr-file-viewer.)
+- **viewer**: the application itself (`file-viewer`): the git-aware, read-only terminal file viewer
+  that runs natively in Rex, as a herdr plugin pane (keeping plugin id `herdr-file-viewer`), or
+  standalone.
 - **tree**: the left column: a recursive, expandable directory tree of the current
   root, decorated with git status markers.
 - **content pane**: the right column: shows the selected file as rendered markdown,

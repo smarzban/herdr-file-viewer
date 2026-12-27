@@ -3,7 +3,7 @@
 mod common;
 
 use common::{TempDir, git, init_repo_with_commit};
-use herdr_file_viewer::git::{Status, status};
+use file_viewer::git::{Status, status};
 use std::fs;
 use std::path::PathBuf;
 

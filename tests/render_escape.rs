@@ -1,6 +1,6 @@
 //! Content Renderer: escape-sequence neutralization (AC-27).
 
-use herdr_file_viewer::render::{neutralize_plain_text, render_markdown_section, to_text};
+use file_viewer::render::{neutralize_plain_text, render_markdown_section, to_text};
 use ratatui::text::Text;
 use std::time::Duration;
 

@@ -6,8 +6,8 @@
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
-use herdr_file_viewer::highlight::{CURRENT_HIGHLIGHT, HIGHLIGHT, apply};
-use herdr_file_viewer::search::Match;
+use file_viewer::highlight::{CURRENT_HIGHLIGHT, HIGHLIGHT, apply};
+use file_viewer::search::Match;
 
 // ── helpers ──────────────────────────────────────────────────────────────────
 

@@ -4,15 +4,15 @@ mod common;
 
 use common::{TempDir, git, init_repo_with_commit, resolved};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
-use herdr_file_viewer::annotation::LineRange;
-use herdr_file_viewer::controller::{
+use file_viewer::annotation::LineRange;
+use file_viewer::controller::{
     Clipboard, Components, ContentProvider, Controller, EditorHandoff, EditorOutcome, GitService,
     RenderResult, RootProviders,
 };
-use herdr_file_viewer::git::{Baseline, Status};
-use herdr_file_viewer::intent::Intent;
-use herdr_file_viewer::presenter::PaneGeometry;
-use herdr_file_viewer::view_policy::ViewMode;
+use file_viewer::git::{Baseline, Status};
+use file_viewer::intent::Intent;
+use file_viewer::presenter::PaneGeometry;
+use file_viewer::view_policy::ViewMode;
 use ratatui::layout::Rect;
 use ratatui::text::Text;
 use std::collections::BTreeMap;

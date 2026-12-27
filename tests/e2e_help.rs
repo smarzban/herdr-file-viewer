@@ -30,7 +30,7 @@ fn default_viewer_command_keeps_remote_notices_disabled_for_the_rest_of_the_e2e_
     let command = viewer_command(dir.path());
     let disabled = command
         .get_envs()
-        .find(|(name, _)| *name == OsStr::new("HERDR_FILE_VIEWER_NO_UPDATE_CHECK"))
+        .find(|(name, _)| *name == OsStr::new("FILE_VIEWER_NO_UPDATE_CHECK"))
         .map(|(_, value)| value.map(|value| value.to_owned()));
 
     assert_eq!(

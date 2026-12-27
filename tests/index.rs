@@ -1,6 +1,6 @@
 mod common;
 
-use herdr_file_viewer::index;
+use file_viewer::index;
 use std::fs;
 
 // (a) AC-12: a file nested >= 2 levels deep appears (recursive walk)

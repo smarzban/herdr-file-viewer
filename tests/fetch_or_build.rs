@@ -89,7 +89,7 @@ mod unix_sh {
         let root = tmp("root");
         let stub = root.join("bin");
         let server = root.join("server");
-        let out = root.join("target/release/herdr-file-viewer");
+        let out = root.join("target/release/file-viewer");
         let urllog = root.join("urls.log");
         fs::create_dir_all(&stub).unwrap();
         fs::create_dir_all(&server).unwrap();
@@ -97,7 +97,7 @@ mod unix_sh {
         let cargo_toml = root.join("Cargo.toml");
         fs::write(
             &cargo_toml,
-            format!("[package]\nname = \"herdr-file-viewer\"\nversion = \"{version}\"\n"),
+            format!("[package]\nname = \"file-viewer\"\nversion = \"{version}\"\n"),
         )
         .unwrap();
 
@@ -116,7 +116,7 @@ mod unix_sh {
             let hash = if corrupt_sums { "0".repeat(64) } else { real };
             fs::write(
                 server.join("SHA256SUMS"),
-                format!("{hash}  herdr-file-viewer-{triple}\n"),
+                format!("{hash}  file-viewer-{triple}\n"),
             )
             .unwrap();
         }
@@ -246,7 +246,7 @@ mod unix_sh {
         assert!(
             o.urls
                 .iter()
-                .any(|u| u.ends_with("/v1.2.0/herdr-file-viewer-aarch64-apple-darwin")),
+                .any(|u| u.ends_with("/v1.2.0/file-viewer-aarch64-apple-darwin")),
             "fetched exactly the version+triple asset, never 'latest'; urls: {:?}",
             o.urls
         );
@@ -264,7 +264,7 @@ mod unix_sh {
         assert!(
             o.urls
                 .iter()
-                .any(|u| u.ends_with("/v1.2.0/herdr-file-viewer-x86_64-apple-darwin")),
+                .any(|u| u.ends_with("/v1.2.0/file-viewer-x86_64-apple-darwin")),
             "urls: {:?}",
             o.urls
         );
@@ -277,7 +277,7 @@ mod unix_sh {
         assert!(
             o.urls
                 .iter()
-                .any(|u| u.ends_with("/v1.2.0/herdr-file-viewer-x86_64-unknown-linux-musl")),
+                .any(|u| u.ends_with("/v1.2.0/file-viewer-x86_64-unknown-linux-musl")),
             "urls: {:?}",
             o.urls
         );
@@ -398,7 +398,7 @@ mod unix_sh {
         assert!(
             o.urls
                 .iter()
-                .any(|u| u.contains("herdr-file-viewer-x86_64-unknown-linux-musl")),
+                .any(|u| u.contains("file-viewer-x86_64-unknown-linux-musl")),
             "the binary download must happen (no commit gate before it); urls: {:?}",
             o.urls
         );
@@ -541,7 +541,7 @@ function Invoke-WebRequest {{
         let root = tmp("root-ps1");
         let stub = root.join("bin");
         let server = root.join("server");
-        let out = root.join("target/release/herdr-file-viewer.exe");
+        let out = root.join("target/release/file-viewer.exe");
         let urllog = root.join("urls.log");
         fs::create_dir_all(&stub).unwrap();
         fs::create_dir_all(&server).unwrap();
@@ -549,12 +549,12 @@ function Invoke-WebRequest {{
         let cargo_toml = root.join("Cargo.toml");
         fs::write(
             &cargo_toml,
-            format!("[package]\nname = \"herdr-file-viewer\"\nversion = \"{version}\"\n"),
+            format!("[package]\nname = \"file-viewer\"\nversion = \"{version}\"\n"),
         )
         .unwrap();
 
         let triple = "x86_64-pc-windows-msvc";
-        let asset = format!("herdr-file-viewer-{triple}.exe");
+        let asset = format!("file-viewer-{triple}.exe");
         let bin_blob: &[u8] = b"fake windows prebuilt binary\r\n";
         fs::write(server.join("bin"), bin_blob).unwrap();
         let real_hash = sha256_of(&server.join("bin"));
@@ -637,7 +637,7 @@ function Invoke-WebRequest {{
         assert!(
             o.urls
                 .iter()
-                .any(|u| u.ends_with("/v1.2.0/herdr-file-viewer-x86_64-pc-windows-msvc.exe")),
+                .any(|u| u.ends_with("/v1.2.0/file-viewer-x86_64-pc-windows-msvc.exe")),
             "fetched exactly the version+triple .exe asset, never 'latest'; urls: {:?}",
             o.urls
         );
@@ -695,14 +695,14 @@ function Invoke-WebRequest {{
         let root = tmp("root-ps1-unmapped");
         let stub = root.join("bin");
         let server = root.join("server");
-        let out = root.join("target/release/herdr-file-viewer.exe");
+        let out = root.join("target/release/file-viewer.exe");
         let urllog = root.join("urls.log");
         fs::create_dir_all(&stub).unwrap();
         fs::create_dir_all(&server).unwrap();
         let cargo_toml = root.join("Cargo.toml");
         fs::write(
             &cargo_toml,
-            "[package]\nname = \"herdr-file-viewer\"\nversion = \"1.2.0\"\n",
+            "[package]\nname = \"file-viewer\"\nversion = \"1.2.0\"\n",
         )
         .unwrap();
         fs::write(

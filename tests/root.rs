@@ -3,8 +3,8 @@
 mod common;
 
 use common::{TempDir, canon, git, init_repo_with_commit};
-use herdr_file_viewer::context::LaunchContext;
-use herdr_file_viewer::root::resolve;
+use file_viewer::context::LaunchContext;
+use file_viewer::root::resolve;
 use std::fs;
 use std::path::Path;
 

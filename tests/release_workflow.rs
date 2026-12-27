@@ -34,9 +34,9 @@ fn builds_the_four_published_targets() {
 
 #[test]
 fn publishes_the_windows_exe_asset() {
-    // AC-18: the Windows target publishes a herdr-file-viewer-x86_64-pc-windows-msvc.exe asset.
+    // AC-18: the Windows target publishes a file-viewer-x86_64-pc-windows-msvc.exe asset.
     assert!(
-        workflow().contains("herdr-file-viewer-$triple.exe"),
+        workflow().contains("file-viewer-$triple.exe"),
         "release must stage the Windows asset with its .exe suffix"
     );
 }

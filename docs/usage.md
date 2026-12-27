@@ -130,8 +130,8 @@ Two ways to pass it (the flag wins if both are set):
 
 | Input | Example |
 | --- | --- |
-| CLI flag | `herdr-file-viewer --open src/app.rs:42` |
-| Environment | `HERDR_FILE_VIEWER_OPEN=src/app.rs:42` |
+| CLI flag | `file-viewer --open src/app.rs:42` |
+| Environment | `FILE_VIEWER_OPEN=src/app.rs:42` |
 
 ### Companion or agent (usual case)
 
@@ -147,7 +147,8 @@ below), natural requests work when it can resolve a real path:
 - "Jump to this range in the viewer: `src/controller/finder.rs:141-150`."
 
 The agent resolves that to a repo-relative `path` or `path:line` (or range), then launches the
-viewer with `HERDR_FILE_VIEWER_OPEN` (no fuzzy-finder key-scripting). You get a Files pane on that
+viewer with `FILE_VIEWER_OPEN` (legacy `HERDR_FILE_VIEWER_OPEN` is also accepted; no fuzzy-finder
+key-scripting). You get a Files pane on that
 file, content loaded, viewport on the line. If the pane is too narrow to show the content column
 (tree-only layout), the viewer **zooms** the file automatically, as it does when you confirm the
 fuzzy finder in a narrow split.
@@ -155,17 +156,28 @@ fuzzy finder in a narrow split.
 ### Teach your agent
 
 Agents do **not** know this behavior by default. This repository includes a [ready-to-copy agent
-skill](../skills/herdr-file-viewer/SKILL.md) with the target-resolution, launch, and conversation
+skill](../skills/file-viewer/SKILL.md) with the target-resolution, launch, and conversation
 rules. Use it where your agent runner supports skills, or paste the short block below into your
 project's `AGENTS.md` (preferred because every agent reads it) or `CLAUDE.md` so "open in the file
 viewer" means something concrete:
 
 ````markdown
-## File viewer (herdr-file-viewer)
+## File viewer (file-viewer)
 
 When the user asks to open something "in the file viewer" / "in Files":
 1. Resolve to a repo-relative path (and line if known) from errors, grep, chat, or a line reference.
 2. Launch (do not key-script the TUI):
+
+In Rex (`REX_SESSION` or `REX_BLOCK` is set):
+
+```bash
+rex split --shell=none --split right --cwd "$HOME" --label Files \
+  --env "FILE_VIEWER_ROOT=$repo" \
+  --env "FILE_VIEWER_OPEN=<path>[:line]" \
+  -- file-viewer
+```
+
+In herdr (`HERDR_ENV` is set):
 
 ```bash
 herdr plugin pane open \
@@ -174,45 +186,45 @@ herdr plugin pane open \
   --placement split \
   --direction right \
   --focus \
-  --env "HERDR_FILE_VIEWER_OPEN=<path>[:line]"
+  --env "FILE_VIEWER_OPEN=<path>[:line]"
 ```
 
 Examples: `src/app.rs`, `src/app.rs:42`, `src/app.rs:10-20`. Treat the target as one data value,
 not shell source: prefer a structured argv or process API, or shell-escape it before assigning and
 expanding it only within double quotes.
 
-The viewed root comes from the focused herdr pane's working directory (resolved to that repository's
-worktree top level), so an agent's own `cd` does not move it. To point it at a particular repository,
-add `--env "HERDR_FILE_VIEWER_ROOT=$repo"` with the repository's **absolute** path (a relative or
-missing path is ignored). Do not add `--cwd` to the launch: herdr resolves the pane's relative
-command against it, so it fails outside a built plugin checkout and silently runs that checkout's
-binary inside one.
+In herdr, the viewed root comes from the focused herdr pane's working directory (resolved to that
+repository's worktree top level), so an agent's own `cd` does not move it. To point it at a
+particular repository, add `--env "FILE_VIEWER_ROOT=$repo"` with the repository's **absolute**
+path (a relative or missing path is ignored). Do not add `--cwd` to the herdr launch:
+herdr resolves the pane's relative command against it, so it fails outside a built plugin checkout
+and silently runs that checkout's binary inside one.
 
 The Herdr pane command applies to Linux, macOS, and WSL. On native Windows preview, the Files action
 cannot accept an open target, so use WSL for this flow or, if the binary is on `PATH`, run
-`herdr-file-viewer.exe --open "<target>"` in a terminal devoted to the viewer. Outside herdr, with
-the binary on `PATH`: `herdr-file-viewer --open <path>[:line]`.
+`file-viewer.exe --open "<target>"` in a terminal devoted to the viewer. Outside Rex and herdr,
+with the binary on `PATH`: `file-viewer --open <path>[:line]`.
 ````
 
 Without that instruction or an equivalent skill, the agent has no standard way to discover `--open`
-or `HERDR_FILE_VIEWER_OPEN` from a request such as "open it in the file viewer."
+or `FILE_VIEWER_OPEN` from a request such as "open it in the file viewer."
 
 ### Run the binary yourself
 
 Useful for a local `cargo run`, a shell alias, or a Windows-style `pane run`:
 
 ```bash
-herdr-file-viewer --open src/app.rs:42
+file-viewer --open src/app.rs:42
 # or
-HERDR_FILE_VIEWER_OPEN=src/app.rs:42 herdr-file-viewer
+FILE_VIEWER_OPEN=src/app.rs:42 file-viewer
 # path only (open at the top of the file)
-herdr-file-viewer --open docs/usage.md
+file-viewer --open docs/usage.md
 ```
 
 ### Round-trip with the viewer
 
 Copy a location with `L` (a `path:line` or `path:start-end` line reference), then later pass that
-string as `--open` or `HERDR_FILE_VIEWER_OPEN` to land on the same place.
+string as `--open` or `FILE_VIEWER_OPEN` to land on the same place.
 
 ### When the path is wrong
 
@@ -487,9 +499,9 @@ its title or body changes; release notices can return next session while you are
 **What's New** remains readable, including dismissed spotlight details. Installing a promoted
 project does not dismiss its spotlight: the viewer does not inspect installed applications.
 
-The safe-to-delete `spotlight-dismissal.json` file lives beside `update-check.json` in the plugin's
-cache directory (`$XDG_CACHE_HOME/herdr-file-viewer`, default `~/.cache/herdr-file-viewer` on Unix;
-`%LOCALAPPDATA%\herdr-file-viewer` on Windows). It remembers only the last explicitly dismissed
+The safe-to-delete `spotlight-dismissal.json` file lives beside `update-check.json` in the viewer's
+cache directory (`$XDG_CACHE_HOME/file-viewer`, default `~/.cache/file-viewer` on Unix;
+`%LOCALAPPDATA%\file-viewer` on Windows). It remembers only the last explicitly dismissed
 spotlight; deleting it allows that spotlight to appear again. If saving fails, `u` still hides the
 row for the current session.
 

@@ -282,20 +282,41 @@ pub fn parse_config(s: &str) -> (Config, LoadOutcome) {
     }
 }
 
-/// Resolve the plugin's config file path from the environment, via an **injected getter** so
+/// Resolve the viewer's config file path from the environment, via an **injected getter** so
 /// the resolution logic is testable without touching process env (mirrors the
 /// env-var-with-fallback idiom in `herdr::resolve_program` / `host::parse_context`).
 ///
 /// Precedence: `HERDR_PLUGIN_CONFIG_DIR` (non-empty) wins outright; otherwise fall back to the
-/// XDG-style `$XDG_CONFIG_HOME/herdr-file-viewer/config.toml`, or `$HOME/.config/herdr-file-viewer/config.toml`,
-/// or `%USERPROFILE%\.config\herdr-file-viewer\config.toml` on Windows, or (none of them set) the
-/// relative `.config/herdr-file-viewer/config.toml` as a last resort. Empty-string env values are
+/// XDG-style `$XDG_CONFIG_HOME/file-viewer/config.toml`, or `$HOME/.config/file-viewer/config.toml`,
+/// or `%USERPROFILE%\.config\file-viewer\config.toml` on Windows, or (none of them set) the
+/// relative `.config/file-viewer/config.toml` as a last resort. Empty-string env values are
 /// treated as absent, same as `host::parse_context` does for its context fields.
 pub fn config_path(get: impl Fn(&str) -> Option<String>) -> std::path::PathBuf {
     if let Some(dir) = get("HERDR_PLUGIN_CONFIG_DIR").filter(|s| !s.is_empty()) {
         return std::path::PathBuf::from(dir).join("config.toml");
     }
-    let base = if let Some(xdg) = get("XDG_CONFIG_HOME").filter(|s| !s.is_empty()) {
+    standalone_config_base(get)
+        .join("file-viewer")
+        .join("config.toml")
+}
+
+/// Legacy standalone config path (`<base>/herdr-file-viewer/config.toml`) checked as a read-only
+/// fallback when `HERDR_PLUGIN_CONFIG_DIR` is unset and `<base>/file-viewer/config.toml` does not
+/// exist yet. Returns `None` when `HERDR_PLUGIN_CONFIG_DIR` is set (herdr owns the plugin config
+/// directory directly).
+pub fn legacy_config_path(get: impl Fn(&str) -> Option<String>) -> Option<std::path::PathBuf> {
+    if get("HERDR_PLUGIN_CONFIG_DIR").is_some_and(|s| !s.is_empty()) {
+        return None;
+    }
+    Some(
+        standalone_config_base(get)
+            .join("herdr-file-viewer")
+            .join("config.toml"),
+    )
+}
+
+fn standalone_config_base(get: impl Fn(&str) -> Option<String>) -> std::path::PathBuf {
+    if let Some(xdg) = get("XDG_CONFIG_HOME").filter(|s| !s.is_empty()) {
         std::path::PathBuf::from(xdg)
     } else if let Some(home) = get("HOME").filter(|s| !s.is_empty()) {
         std::path::PathBuf::from(home).join(".config")
@@ -308,14 +329,65 @@ pub fn config_path(get: impl Fn(&str) -> Option<String>) -> std::path::PathBuf {
         std::path::PathBuf::from(profile).join(".config")
     } else {
         std::path::PathBuf::from(".config")
-    };
-    base.join("herdr-file-viewer").join("config.toml")
+    }
 }
 
 /// Thin convenience wrapper over [`config_path`] using real process env (untested by unit tests;
 /// `config_path` is the tested unit).
 pub fn config_path_from_env() -> std::path::PathBuf {
     config_path(|k| std::env::var(k).ok())
+}
+
+/// File-loading layer over [`config_path`], [`legacy_config_path`], and [`parse_config`], with
+/// the filesystem **injected** via `get`/`read` so it is hermetic and testable without touching
+/// the real filesystem. Returns the loaded config, outcome, and the exact path that was loaded (or
+/// the preferred path when absent).
+pub fn load_config_with_path(
+    get: impl Fn(&str) -> Option<String>,
+    read: impl Fn(&std::path::Path) -> std::io::Result<String>,
+) -> (Config, LoadOutcome, std::path::PathBuf) {
+    let path = config_path(&get);
+    // The config path is trusted only when ABSOLUTE. With none of `HERDR_PLUGIN_CONFIG_DIR` /
+    // `XDG_CONFIG_HOME` / `HOME` resolvable, `config_path` yields a cwd-relative fallback; reading
+    // it would source a "trusted" config from the (possibly untrusted) working directory — a
+    // browsed repo could plant `.config/file-viewer/config.toml` and inject `editor` /
+    // `open` / `reveal` commands. Treat a non-absolute path as no config (AC-20 + the viewer's
+    // untrusted-repo posture): never read settings from the CWD.
+    if !path.is_absolute() {
+        return (Config::default(), LoadOutcome::Absent, path);
+    }
+    match read(&path) {
+        Ok(contents) => {
+            let (cfg, outcome) = parse_config(&contents);
+            (cfg, outcome, path)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(legacy) = legacy_config_path(&get)
+                && legacy.is_absolute()
+            {
+                match read(&legacy) {
+                    Ok(contents) => {
+                        let (cfg, outcome) = parse_config(&contents);
+                        return (cfg, outcome, legacy);
+                    }
+                    Err(le) if le.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(le) => {
+                        return (
+                            Config::default(),
+                            LoadOutcome::Malformed(le.to_string()),
+                            legacy,
+                        );
+                    }
+                }
+            }
+            (Config::default(), LoadOutcome::Absent, path)
+        }
+        Err(e) => (
+            Config::default(),
+            LoadOutcome::Malformed(e.to_string()),
+            path,
+        ),
+    }
 }
 
 /// File-loading layer over [`config_path`] and [`parse_config`], with the filesystem
@@ -333,29 +405,19 @@ pub fn load_config(
     get: impl Fn(&str) -> Option<String>,
     read: impl Fn(&std::path::Path) -> std::io::Result<String>,
 ) -> (Config, LoadOutcome) {
-    let path = config_path(get);
-    // The config path is trusted only when ABSOLUTE. With none of `HERDR_PLUGIN_CONFIG_DIR` /
-    // `XDG_CONFIG_HOME` / `HOME` resolvable, `config_path` yields a cwd-relative fallback; reading
-    // it would source a "trusted" config from the (possibly untrusted) working directory — a
-    // browsed repo could plant `.config/herdr-file-viewer/config.toml` and inject `editor` /
-    // `open` / `reveal` commands. Treat a non-absolute path as no config (AC-20 + the viewer's
-    // untrusted-repo posture): never read settings from the CWD.
-    if !path.is_absolute() {
-        return (Config::default(), LoadOutcome::Absent);
-    }
-    match read(&path) {
-        Ok(contents) => parse_config(&contents),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            (Config::default(), LoadOutcome::Absent)
-        }
-        Err(e) => (Config::default(), LoadOutcome::Malformed(e.to_string())),
-    }
+    let (cfg, outcome, _) = load_config_with_path(get, read);
+    (cfg, outcome)
 }
 
 /// Thin convenience wrapper over [`load_config`] using real process env and filesystem (untested
 /// by unit tests; `load_config` is the tested unit).
 pub fn load_config_from_env() -> (Config, LoadOutcome) {
     load_config(|k| std::env::var(k).ok(), |p| std::fs::read_to_string(p))
+}
+
+/// Thin convenience wrapper over [`load_config_with_path`] using real process env and filesystem.
+pub fn load_config_with_path_from_env() -> (Config, LoadOutcome, std::path::PathBuf) {
+    load_config_with_path(|k| std::env::var(k).ok(), |p| std::fs::read_to_string(p))
 }
 
 /// The fully-resolved, downstream-ready settings after applying the config > env > default
@@ -522,7 +584,10 @@ pub fn resolve(config: &Config, get_env: impl Fn(&str) -> Option<String>) -> Eff
 
     let update_check = match config.update_check {
         Some(b) => b,
-        None => get_env("HERDR_FILE_VIEWER_NO_UPDATE_CHECK").is_none(),
+        None => {
+            get_env(crate::update::DISABLE_ENV).is_none()
+                && get_env(crate::update::LEGACY_DISABLE_ENV).is_none()
+        }
     };
 
     // Config > default; no env var. Clamp to `1..=MAX_SCROLL_LINES`: a configured `0` can never
@@ -713,7 +778,7 @@ mod tests {
         };
         assert_eq!(
             config_path(get),
-            std::path::PathBuf::from("/x/xdg/herdr-file-viewer/config.toml")
+            std::path::PathBuf::from("/x/xdg/file-viewer/config.toml")
         );
     }
 
@@ -725,7 +790,7 @@ mod tests {
         };
         assert_eq!(
             config_path(get),
-            std::path::PathBuf::from("/home/u/.config/herdr-file-viewer/config.toml")
+            std::path::PathBuf::from("/home/u/.config/file-viewer/config.toml")
         );
     }
 
@@ -739,7 +804,7 @@ mod tests {
         };
         assert_eq!(
             config_path(get),
-            std::path::PathBuf::from(r"C:\Users\u").join(".config/herdr-file-viewer/config.toml")
+            std::path::PathBuf::from(r"C:\Users\u").join(".config/file-viewer/config.toml")
         );
     }
 
@@ -754,7 +819,7 @@ mod tests {
         };
         assert_eq!(
             config_path(get),
-            std::path::PathBuf::from("/home/u/.config/herdr-file-viewer/config.toml")
+            std::path::PathBuf::from("/home/u/.config/file-viewer/config.toml")
         );
     }
 
@@ -767,8 +832,57 @@ mod tests {
         };
         assert_eq!(
             config_path(get),
-            std::path::PathBuf::from("/home/u/.config/herdr-file-viewer/config.toml")
+            std::path::PathBuf::from("/home/u/.config/file-viewer/config.toml")
         );
+    }
+
+    #[test]
+    fn load_config_falls_back_to_legacy_standalone_path_and_prefers_new_path() {
+        let home = if cfg!(windows) {
+            r"C:\Users\u"
+        } else {
+            "/home/u"
+        };
+        let new_path = std::path::PathBuf::from(home).join(".config/file-viewer/config.toml");
+        let legacy_path =
+            std::path::PathBuf::from(home).join(".config/herdr-file-viewer/config.toml");
+        let get = |k: &str| match k {
+            "HOME" => Some(home.to_string()),
+            _ => None,
+        };
+
+        // Only legacy exists -> loads legacy and reports its path.
+        let (cfg, outcome, path) = load_config_with_path(get, |p| {
+            if p == legacy_path {
+                Ok("editor = \"nvim\"\n".to_string())
+            } else {
+                Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+            }
+        });
+        assert_eq!(cfg.editor.as_deref(), Some("nvim"));
+        assert_eq!(outcome, LoadOutcome::Loaded);
+        assert_eq!(path, legacy_path);
+
+        // Both exist -> new path wins.
+        let (cfg, outcome, path) = load_config_with_path(get, |p| {
+            if p == new_path {
+                Ok("editor = \"hx\"\n".to_string())
+            } else if p == legacy_path {
+                Ok("editor = \"nvim\"\n".to_string())
+            } else {
+                Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+            }
+        });
+        assert_eq!(cfg.editor.as_deref(), Some("hx"));
+        assert_eq!(outcome, LoadOutcome::Loaded);
+        assert_eq!(path, new_path);
+
+        // Neither exists -> Absent and reports new canonical path.
+        let (_, outcome, path) = load_config_with_path(get, |_| {
+            Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+        });
+        assert_eq!(outcome, LoadOutcome::Absent);
+        assert_eq!(path, new_path);
     }
 
     #[test]
@@ -1257,12 +1371,18 @@ mod tests {
     #[test]
     fn resolve_env_no_update_check_fallback_when_config_absent() {
         let config = Config::default();
-        let get_env = |k: &str| match k {
+        let get_new = |k: &str| match k {
+            "FILE_VIEWER_NO_UPDATE_CHECK" => Some("1".to_string()),
+            _ => None,
+        };
+        assert!(!resolve(&config, get_new).update_check);
+
+        // Legacy env var stays honoured as a fallback.
+        let get_legacy = |k: &str| match k {
             "HERDR_FILE_VIEWER_NO_UPDATE_CHECK" => Some("1".to_string()),
             _ => None,
         };
-        let effective = resolve(&config, get_env);
-        assert!(!effective.update_check);
+        assert!(!resolve(&config, get_legacy).update_check);
     }
 
     // --- resolve: AC-5 default when neither config nor env set ---

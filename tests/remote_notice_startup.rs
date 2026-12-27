@@ -4,13 +4,13 @@ mod common;
 
 use common::{NoopContent, NoopEditor, NoopGit, TempDir};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use herdr_file_viewer::controller::{Components, Controller, RootProviders};
-use herdr_file_viewer::git::Baseline;
-use herdr_file_viewer::intent::Intent;
-use herdr_file_viewer::presenter;
-use herdr_file_viewer::update::cache::Cache;
-use herdr_file_viewer::update::gateway::Gateway;
-use herdr_file_viewer::update::{
+use file_viewer::controller::{Components, Controller, RootProviders};
+use file_viewer::git::Baseline;
+use file_viewer::intent::Intent;
+use file_viewer::presenter;
+use file_viewer::update::cache::Cache;
+use file_viewer::update::gateway::Gateway;
+use file_viewer::update::{
     DiscoveryRunner, NoticeSnapshot, ObjectId, ReleaseState, ReleaseTag, Source, StartDeps,
     UpdateState, Version, start_with,
 };

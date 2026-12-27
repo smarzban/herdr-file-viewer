@@ -115,7 +115,7 @@ fn root_picker_launcher_opens_the_picker_as_a_popup() {
     assert!(s.contains("${HERDR_BIN_PATH:-herdr}"), "{s}");
     // The placement reaches the picker through the popup's env (verified live on herdr 0.9.1).
     assert!(
-        s.contains(r#"--env "HERDR_FILE_VIEWER_PICK_PLACEMENT=$placement""#),
+        s.contains(r#"--env "FILE_VIEWER_PICK_PLACEMENT=$placement""#),
         "{s}"
     );
     let code: String = s
@@ -161,11 +161,11 @@ fn run_root_picker_launcher(arg: Option<&str>) -> String {
 #[test]
 fn root_picker_launcher_maps_its_argument_to_the_popup_placement() {
     // Executed, not grepped: the action's `split`/`tab` argument must reach the picker as
-    // HERDR_FILE_VIEWER_PICK_PLACEMENT, or the tab action would silently open a split.
+    // FILE_VIEWER_PICK_PLACEMENT, or the tab action would silently open a split.
     let popup = |placement: &str| {
         format!(
             "plugin\npane\nopen\n--plugin\nherdr-file-viewer\n--entrypoint\nroot-picker\n\
-             --placement\npopup\n--env\nHERDR_FILE_VIEWER_PICK_PLACEMENT={placement}\n"
+             --placement\npopup\n--env\nFILE_VIEWER_PICK_PLACEMENT={placement}\n"
         )
     };
     assert_eq!(run_root_picker_launcher(Some("tab")), popup("tab"));

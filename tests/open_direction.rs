@@ -12,7 +12,7 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 fn query_direction(config_dir: &Path) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_herdr-file-viewer"))
+    Command::new(env!("CARGO_BIN_EXE_file-viewer"))
         .arg("--open-direction")
         .env("HERDR_PLUGIN_CONFIG_DIR", config_dir)
         .output()
@@ -113,8 +113,8 @@ mod unix_launcher {
         .expect("copy Unix launcher");
         executable(&launcher);
 
-        let viewer = release_dir.join("herdr-file-viewer");
-        std::fs::copy(env!("CARGO_BIN_EXE_herdr-file-viewer"), &viewer)
+        let viewer = release_dir.join("file-viewer");
+        std::fs::copy(env!("CARGO_BIN_EXE_file-viewer"), &viewer)
             .expect("copy built viewer into the launcher's expected layout");
         executable(&viewer);
 
@@ -243,8 +243,8 @@ mod windows_launcher {
         )
         .expect("copy PowerShell launcher");
         std::fs::copy(
-            env!("CARGO_BIN_EXE_herdr-file-viewer"),
-            release_dir.join("herdr-file-viewer.exe"),
+            env!("CARGO_BIN_EXE_file-viewer"),
+            release_dir.join("file-viewer.exe"),
         )
         .expect("copy built viewer into the launcher's expected layout");
         std::fs::write(

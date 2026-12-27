@@ -1,13 +1,13 @@
 ---
-name: herdr-file-viewer
-description: Open a known repository file, source line, or source range in a Herdr Files pane for the user to inspect.
+name: file-viewer
+description: Open a known repository file, source line, or source range in file-viewer (Rex, herdr, or standalone) for the user to inspect.
 ---
 
-# Herdr File Viewer
+# File Viewer
 
 Use this skill when the user asks to open, show, or reveal a file, source line, range, or function
-in the Herdr file viewer (also called "Files"). Use it when you have identified a likely change
-and offer to show the user where it is.
+in `file-viewer` (also called "Files"). Use it when you have identified a likely change and offer
+to show the user where it is.
 
 ## Resolve the location
 
@@ -22,12 +22,29 @@ there are materially different matches and context does not identify one, ask a 
 instead of guessing. For a suspected bug line, distinguish an observed failure location from a
 hypothesis; do not present a guessed location as certain.
 
-## Open it in Herdr (Linux, macOS, or WSL)
+## Open it in Rex
 
-Launch a fresh Files pane:
+When running inside Rex (`REX_SESSION` or `REX_BLOCK` is set), open a fresh Files split beside the
+current pane with `--shell=none` and a neutral working directory (`$HOME`) so external renderers
+never run inside an untrusted repository:
 
 ```bash
-herdr plugin pane open --plugin herdr-file-viewer --entrypoint file-viewer --placement split --direction right --focus --env "HERDR_FILE_VIEWER_OPEN=src/app.rs:42"
+# `$repo` is the target repository's absolute path, shell-escaped when assigned.
+rex split --shell=none --split right --cwd "$HOME" --label Files \
+  --env "FILE_VIEWER_ROOT=$repo" \
+  --env "FILE_VIEWER_OPEN=src/app.rs:42" \
+  -- file-viewer
+```
+
+To open in its own Rex window instead of a split, replace `rex split --shell=none --split right`
+with `rex run --shell=none`.
+
+## Open it in Herdr (Linux, macOS, or WSL)
+
+Launch a fresh Files pane (the herdr plugin id remains `herdr-file-viewer` for compatibility):
+
+```bash
+herdr plugin pane open --plugin herdr-file-viewer --entrypoint file-viewer --placement split --direction right --focus --env "FILE_VIEWER_OPEN=src/app.rs:42"
 ```
 
 Replace the example target with the resolved file, line, or range. The viewer loads the file and
@@ -48,36 +65,37 @@ the repository or worktree (any directory inside it resolves to its top level):
 # `$repo` is the target repository's absolute path, shell-escaped when assigned.
 herdr plugin pane open --plugin herdr-file-viewer --entrypoint file-viewer \
   --placement split --direction right --focus \
-  --env "HERDR_FILE_VIEWER_ROOT=$repo" \
-  --env "HERDR_FILE_VIEWER_OPEN=src/app.rs:42"
+  --env "FILE_VIEWER_ROOT=$repo" \
+  --env "FILE_VIEWER_OPEN=src/app.rs:42"
 ```
 
-A relative or non-existent `HERDR_FILE_VIEWER_ROOT` is ignored and the viewer roots at the focused
+A relative or non-existent `FILE_VIEWER_ROOT` is ignored and the viewer roots at the focused
 pane as usual. Confirm you targeted the right repository from the rendered tree (root row, and the
 branch in the tree border). If it shows the wrong repository, close the pane you just opened and
-relaunch with the correct `HERDR_FILE_VIEWER_ROOT`.
+relaunch with the correct `FILE_VIEWER_ROOT`.
 
 Treat the target as data, never shell source. Prefer a structured argv or process API that passes
-`HERDR_FILE_VIEWER_OPEN=<target>` (and `HERDR_FILE_VIEWER_ROOT=<dir>`) as one argument each. In a shell, do not interpolate a raw path into
-command text: shell-escape it when assigning it, then expand the variable only inside double quotes.
+`FILE_VIEWER_OPEN=<target>` (and `FILE_VIEWER_ROOT=<dir>`) as one argument each. In a shell, do not
+interpolate a raw path into command text: shell-escape it when assigning it, then expand the
+variable only inside double quotes.
 
 Do not key-script the TUI. Do not close, focus, or try to retarget a Files pane you did not just
 open: launch open targets are applied only when a new viewer starts, and a pane that was already
 there may contain the user's annotations or navigation state.
 
-## Native Windows preview
+## Standalone or Native Windows preview
 
-The Windows launcher can open Files, but it does not accept an open target, and `herdr plugin pane
-open` cannot start the manifest entrypoint on native Windows. For a targeted request, use WSL with
-the command above. If the binary is already on `PATH`, run
-`herdr-file-viewer.exe --open "<target>"` in a terminal you intend to devote to the viewer. Do not
-say a generic Windows Files action opened the requested location.
-
-Outside Herdr, if the binary is on `PATH`, run it directly:
+Outside Rex and herdr, if `file-viewer` is on `PATH`, run it directly:
 
 ```bash
-herdr-file-viewer --open src/app.rs:42
+file-viewer --open src/app.rs:42
 ```
+
+On native Windows preview, the herdr Windows launcher can open Files, but it does not accept an
+open target, and `herdr plugin pane open` cannot start the manifest entrypoint on native Windows.
+For a targeted request in herdr, use WSL with the command above. If the binary is already on
+`PATH`, run `file-viewer.exe --open "<target>"` in a terminal you intend to devote to the viewer.
+Do not say a generic Windows Files action opened the requested location.
 
 ## Conversation behavior
 

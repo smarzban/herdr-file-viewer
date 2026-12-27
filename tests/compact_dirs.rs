@@ -10,8 +10,8 @@
 mod common;
 
 use common::TempDir;
-use herdr_file_viewer::git::Status;
-use herdr_file_viewer::tree::{NodeKind, TreeModel};
+use file_viewer::git::Status;
+use file_viewer::tree::{NodeKind, TreeModel};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;

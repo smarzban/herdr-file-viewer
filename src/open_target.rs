@@ -3,8 +3,8 @@
 //!
 //! Accepts the same shape **line reference** copies (`L`): repo-relative path, optionally with a
 //! 1-based line or `start-end` range (range → jump to the start line; a success notice echoes the
-//! full reference). Used once at startup from `--open` / `HERDR_FILE_VIEWER_OPEN`; not a sticky
-//! config setting.
+//! full reference). Used once at startup from `--open` / `FILE_VIEWER_OPEN` (or legacy
+//! `HERDR_FILE_VIEWER_OPEN`); not a sticky config setting.
 
 use std::path::{Component, Path, PathBuf};
 
@@ -352,8 +352,18 @@ pub fn pick_raw_open(flag: Option<&str>, env: Option<&str>) -> Option<String> {
         })
 }
 
-/// Env var name companions / herdr `--env` should set for a launch open target.
-pub const OPEN_ENV: &str = "HERDR_FILE_VIEWER_OPEN";
+/// Env var name companions / host launchers should set for a launch open target.
+pub const OPEN_ENV: &str = "FILE_VIEWER_OPEN";
+
+/// Legacy alias for [`OPEN_ENV`], honoured as a fallback when [`OPEN_ENV`] is unset or blank.
+pub const LEGACY_OPEN_ENV: &str = "HERDR_FILE_VIEWER_OPEN";
+
+/// Read [`OPEN_ENV`], falling back to [`LEGACY_OPEN_ENV`] when unset or blank.
+pub fn open_env_with(get: impl Fn(&str) -> Option<String>) -> Option<String> {
+    get(OPEN_ENV)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| get(LEGACY_OPEN_ENV).filter(|s| !s.trim().is_empty()))
+}
 
 #[cfg(test)]
 mod tests {

@@ -1,4 +1,4 @@
-# herdr-file-viewer example configuration
+# file-viewer example configuration
 # =============================================================================
 #
 # HOW TO USE THIS FILE
@@ -11,9 +11,11 @@
 #        (provided as $HERDR_PLUGIN_CONFIG_DIR), so your config file becomes:
 #          ~/.config/herdr/plugins/config/herdr-file-viewer/config.toml
 #
-#        Standalone, outside herdr:
-#          ~/.config/herdr-file-viewer/config.toml
-#          (or $XDG_CONFIG_HOME/herdr-file-viewer/config.toml when that is set)
+#        In Rex or standalone (outside herdr):
+#          ~/.config/file-viewer/config.toml
+#          (or $XDG_CONFIG_HOME/file-viewer/config.toml when that is set;
+#          existing ~/.config/herdr-file-viewer/config.toml files are still read
+#          as a fallback)
 #
 #   2. Uncomment and edit the lines you want, then relaunch the viewer.
 #
@@ -25,7 +27,7 @@
 #
 # Precedence: a config key always wins. Two keys also fall back to an environment
 # variable before the built-in default (`editor` -> $EDITOR, `update_check` ->
-# $HERDR_FILE_VIEWER_NO_UPDATE_CHECK); every other key is config-or-default only.
+# $FILE_VIEWER_NO_UPDATE_CHECK / $HERDR_FILE_VIEWER_NO_UPDATE_CHECK); every other key is config-or-default only.
 # A missing file is the normal case. A malformed file (bad TOML or a wrong-typed
 # value) is ignored whole and every key falls back to its default, flagged in the
 # Settings tab.
@@ -111,7 +113,7 @@
 
 # `update_check` governs release details and project spotlights.
 # `false` disables all remote requests and their display. When unset,
-# $HERDR_FILE_VIEWER_NO_UPDATE_CHECK also disables it. No separate spotlight setting. Default:
+# $FILE_VIEWER_NO_UPDATE_CHECK (or legacy $HERDR_FILE_VIEWER_NO_UPDATE_CHECK) also disables it. No separate spotlight setting. Default:
 #update_check = true
 
 # Annotations (`a` / `A`) live only for the session, so both quitting (`q`) and

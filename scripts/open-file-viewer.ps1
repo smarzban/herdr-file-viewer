@@ -1,4 +1,4 @@
-# open-file-viewer.ps1 -- Windows sibling of scripts/open-file-viewer.sh.
+﻿# open-file-viewer.ps1 -- Windows sibling of scripts/open-file-viewer.sh.
 #
 # Idempotent launcher for the file viewer -- used by the `open-file-viewer-windows` action and a
 # herdr keybinding. "Launch-or-focus, toggle on repeat", scoped to the current tab:
@@ -18,7 +18,7 @@
 # (the viewer, launched via `pane run`, gets no HERDR_PLUGIN_CONTEXT_JSON, so it roots from its cwd).
 #
 # The OPEN/FOCUS/CLOSE decision is computed in-process by the viewer binary itself
-# (`herdr-file-viewer.exe --launch-decision`, fed the `pane list` JSON on stdin) -- so it is
+# (`file-viewer.exe --launch-decision`, fed the `pane list` JSON on stdin) -- so it is
 # unit-tested (src/launch.rs) and the pane id it returns is validated flag-safe. Any failure
 # degrades to OPEN. herdr has no focus-by-id, so a focus is a `zoom <id> --on/--off` cycle.
 
@@ -39,7 +39,7 @@ function Strip-Verbatim([string]$p) {
     return $p
 }
 $PluginRoot = Strip-Verbatim (Split-Path -Parent $PSScriptRoot)
-$ViewerBin = Join-Path $PluginRoot 'target\release\herdr-file-viewer.exe'
+$ViewerBin = Join-Path $PluginRoot 'target\release\file-viewer.exe'
 
 # The directory to root the tree at: the focused pane's cwd (the user's work pane) at invocation
 # time. `pane list` prints JSON by default (it rejects a `--json` flag).

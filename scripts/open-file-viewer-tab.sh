@@ -22,7 +22,7 @@ set -uo pipefail
 
 herdr_bin="${HERDR_BIN_PATH:-herdr}"
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
-viewer_bin="$script_dir/../target/release/herdr-file-viewer"
+viewer_bin="$script_dir/../target/release/file-viewer"
 
 open_tab() {
   exec "$herdr_bin" plugin pane open \

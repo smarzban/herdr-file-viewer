@@ -37,15 +37,17 @@ Companion docs:
 
 ### What this is
 
-A **herdr plugin**: a git-aware, read-only **file viewer**: a keyboard-driven TUI that opens in a
-herdr split pane, with a directory tree on the left and a content pane on the right (rendered
-markdown, diffs, or syntax-highlighted content). herdr is the host (a Rust+ratatui terminal agent
-multiplexer); this plugin is built to align with it.
+A git-aware, read-only **terminal file viewer** (`file-viewer`): a keyboard-driven TUI with a
+directory tree on the left and a content pane on the right (rendered markdown, diffs, or
+syntax-highlighted content). It supports **Rex terminal** (`file-viewer setup rex`), **herdr**
+(via `herdr-plugin.toml`, keeping `id = "herdr-file-viewer"` for zero-migration updates), and
+standalone terminals.
 
 ### Current state: BUILT & SHIPPED
 
-The plugin is fully built and shipped publicly to **`smarzban/herdr-file-viewer`**. `Cargo.toml`,
-`src/` (lib + modules + thin binary), `herdr-plugin.toml`, CI, and tagged releases all exist.
+The viewer is built and shipped publicly to **`smarzban/file-viewer`** (originally
+`smarzban/herdr-file-viewer`). `Cargo.toml`, `src/` (lib + modules + thin binary),
+`herdr-plugin.toml`, CI, and tagged releases all exist.
 `main` is **protected** (PR + green CI required; force-push/delete blocked).
 
 ### Architecture (the big picture)
@@ -113,7 +115,8 @@ These shape every decision; violating one is a design error, not a style nit:
   (`HERDR_ENV=1`). Pin the exact argv you verified in a test comment so a future change can't
   silently break it.
 - **Manifest** `herdr-plugin.toml`: declare the viewer as a `[[panes]]` entry with
-  `placement = "split"` and `command = ["./target/release/herdr-file-viewer"]`, plus an
+  `placement = "split"` and `command = ["./target/release/file-viewer"]` (keeping
+  `id = "herdr-file-viewer"` so existing herdr installs update in place with zero migration), plus an
   `[[actions]]` to summon it; `min_herdr_version = "0.7.5"` (the first herdr with popup plugin panes,
   used by the `root-picker` pane), `platforms = ["linux","macos","windows"]`
   (Windows is preview, with per-item launcher entries), and **platform-gated `[[build]]` steps**
@@ -250,7 +253,7 @@ the `?` overlay's Keybindings section, and `[keys]` remapping all derive from it
    registry name is in `docs/configuration.md`).
 
 **A change to how an agent or a launcher invokes the viewer.** The bundled skill
-(`skills/herdr-file-viewer/SKILL.md`), the paste-in block in `docs/usage.md`, and the launcher scripts
+(`skills/file-viewer/SKILL.md`), the paste-in block in `docs/usage.md`, and the launcher scripts
 (`scripts/open-file-viewer*.sh`) all teach the same launch, and they have drifted apart before: the
 skill told agents to pass `--cwd` to `herdr plugin pane open`, which cannot spawn the manifest's
 RELATIVE pane command (and inside a built plugin checkout silently runs *that* checkout's binary),
@@ -258,8 +261,9 @@ while the shipped launcher never passed it (#139). Change all of them together, 
 `no_documented_launch_passes_cwd_to_plugin_pane_open` (`tests/docs_consistency.rs`) honest — it holds
 the docs and the scripts to one rule so this divergence fails the build instead of reaching a user.
 The viewed root comes from the FOCUSED herdr pane's cwd (resolved to its worktree top level), never
-from a flag. The one explicit exception is `HERDR_FILE_VIEWER_ROOT` (passed with `--env`, never
-`--cwd`): the root picker (`--pick-root`, the `open-file-viewer-at[-tab]` actions) and agents use it to name
+from a flag. The one explicit exception is `FILE_VIEWER_ROOT` (legacy `HERDR_FILE_VIEWER_ROOT`,
+passed with `--env`, never `--cwd`): the root picker (`--pick-root`, the
+`open-file-viewer-at[-tab]` actions) and agents use it to name
 a root on purpose. A running viewer keeps its process cwd on its root; the tab launcher's
 root-aware switch depends on that, so do not add code that relies on the process cwd, and start
 any new external tool through `proc::in_launch_dir` (or an explicit dir) so it never runs inside

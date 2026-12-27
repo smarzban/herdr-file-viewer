@@ -8,21 +8,21 @@
 mod common;
 
 use common::{RecordingClipboard, TempDir, git, resolved};
-use herdr_file_viewer::config::OpenDirection;
-use herdr_file_viewer::controller::{
+use file_viewer::config::OpenDirection;
+use file_viewer::controller::{
     Components, ContentProvider, Controller, EditorHandoff, EditorOutcome, GitService,
     RenderResult, RootProviders,
 };
-use herdr_file_viewer::git::{Baseline, Status};
-use herdr_file_viewer::herdr::HerdrCli;
-use herdr_file_viewer::intent::Intent;
-use herdr_file_viewer::open_target::{CliAction, parse_args};
-use herdr_file_viewer::rex::{DetectedHost, RexCli};
-use herdr_file_viewer::root_picker::{
+use file_viewer::git::{Baseline, Status};
+use file_viewer::herdr::HerdrCli;
+use file_viewer::intent::Intent;
+use file_viewer::open_target::{CliAction, parse_args};
+use file_viewer::rex::{DetectedHost, RexCli};
+use file_viewer::root_picker::{
     Placement, Target, open_args_rex, open_viewer_for_host, open_viewer_rex,
 };
-use herdr_file_viewer::setup_rex::{RexOutput, SetupRexArgs, run_with};
-use herdr_file_viewer::view_policy::ViewMode;
+use file_viewer::setup_rex::{RexOutput, SetupRexArgs, run_with};
+use file_viewer::view_policy::ViewMode;
 use ratatui::text::Text;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
@@ -316,7 +316,7 @@ fn root_picker_rex_args_cover_split_tab_open_file_neutral_cwd_and_host_isolation
         root: PathBuf::from("/tmp/repo"),
         file: Some(PathBuf::from("/tmp/repo/src/lib.rs")),
     };
-    let exe = Path::new("/usr/local/bin/herdr-file-viewer");
+    let exe = Path::new("/usr/local/bin/file-viewer");
     let home = Path::new("/home/alice");
 
     let split = open_args_rex(
@@ -341,11 +341,11 @@ fn root_picker_rex_args_cover_split_tab_open_file_neutral_cwd_and_host_isolation
             "--label",
             "Files",
             "--env",
-            "HERDR_FILE_VIEWER_ROOT=/tmp/repo",
+            "FILE_VIEWER_ROOT=/tmp/repo",
             "--env",
-            "HERDR_FILE_VIEWER_OPEN=/tmp/repo/src/lib.rs",
+            "FILE_VIEWER_OPEN=/tmp/repo/src/lib.rs",
             "--",
-            "/usr/local/bin/herdr-file-viewer",
+            "/usr/local/bin/file-viewer",
         ]
     );
 
@@ -385,9 +385,9 @@ fn root_picker_rex_args_cover_split_tab_open_file_neutral_cwd_and_host_isolation
             "--label",
             "Files",
             "--env",
-            "HERDR_FILE_VIEWER_ROOT=/tmp/repo",
+            "FILE_VIEWER_ROOT=/tmp/repo",
             "--",
-            "/usr/local/bin/herdr-file-viewer",
+            "/usr/local/bin/file-viewer",
         ]
     );
 
@@ -509,8 +509,8 @@ fn parse_args_recognizes_setup_rex_and_print_root() {
 fn setup_rex_install_rerun_conflict_rollback_and_uninstall() {
     let dir = TempDir::new();
     let config = dir.path().join("rex/init.lua");
-    let managed = dir.path().join("rex/herdr-file-viewer.lua");
-    let bin = dir.path().join("bin/herdr-file-viewer");
+    let managed = dir.path().join("rex/file-viewer.lua");
+    let bin = dir.path().join("bin/file-viewer");
 
     let calls: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
     let fail_check = Rc::new(RefCell::new(false));
@@ -552,7 +552,7 @@ fn setup_rex_install_rerun_conflict_rollback_and_uninstall() {
                                 && let Some(act) = rest.strip_suffix("\")")
                             {
                                 items.push(format!(
-                                    r#"{{"keys":["{k}"],"action":"{act}","source":"herdr-file-viewer.lua:1"}}"#
+                                    r#"{{"keys":["{k}"],"action":"{act}","source":"file-viewer.lua:1"}}"#
                                 ));
                             }
                         }
@@ -650,10 +650,10 @@ fn setup_rex_install_rerun_conflict_rollback_and_uninstall() {
     // 3. Key conflicts refused cleanly:
     //    - modifier alias (`option+f` collides with default `alt+f`)
     //    - reversed modifier order (`shift+alt+f` collides with default `alt+shift+f`)
-    //    - unrelated file named `herdr-file-viewer.lua` in another directory is NOT exempted on
+    //    - unrelated file named `file-viewer.lua` in another directory is NOT exempted on
     //      first install!
     user_bindings.borrow_mut().push(
-        r#"{"keys":["option+f"],"action":"pane.find","source":"/dotfiles/plugins/herdr-file-viewer.lua:4"}"#
+        r#"{"keys":["option+f"],"action":"pane.find","source":"/dotfiles/plugins/file-viewer.lua:4"}"#
             .into(),
     );
     let err = run_with(
@@ -791,11 +791,11 @@ fn setup_rex_install_rerun_conflict_rollback_and_uninstall() {
 
     let picker_fn = fn_block("local function open_picker_layer(");
     assert!(
-        picker_fn.contains("HERDR_FILE_VIEWER_PICK_PLACEMENT = placement"),
+        picker_fn.contains("FILE_VIEWER_PICK_PLACEMENT = placement"),
         "{picker_fn}"
     );
     assert!(
-        picker_fn.contains("env.HERDR_FILE_VIEWER_REX_ANCHOR = block_id"),
+        picker_fn.contains("env.FILE_VIEWER_REX_ANCHOR = block_id"),
         "{picker_fn}"
     );
     assert!(picker_fn.contains("rex.session.new_layer"), "{picker_fn}");
@@ -820,10 +820,7 @@ fn setup_rex_install_rerun_conflict_rollback_and_uninstall() {
     let split_blk = action_block("file_viewer_split");
     assert!(split_blk.contains("rex.session.new_split"), "{split_blk}");
     assert!(split_blk.contains("anchor_id = block_id"), "{split_blk}");
-    assert!(
-        split_blk.contains("HERDR_FILE_VIEWER_ROOT = root"),
-        "{split_blk}"
-    );
+    assert!(split_blk.contains("FILE_VIEWER_ROOT = root"), "{split_blk}");
     assert!(
         split_blk.contains("layout = viewer_block(VIEWER_LABEL, { HFV_BIN }, env)"),
         "{split_blk}"
@@ -832,10 +829,7 @@ fn setup_rex_install_rerun_conflict_rollback_and_uninstall() {
     assert!(tab_blk.contains("find_viewer_for_root"), "{tab_blk}");
     assert!(tab_blk.contains("rex.session.new_window"), "{tab_blk}");
     assert!(tab_blk.contains("window_label = VIEWER_LABEL"), "{tab_blk}");
-    assert!(
-        tab_blk.contains("HERDR_FILE_VIEWER_ROOT = root"),
-        "{tab_blk}"
-    );
+    assert!(tab_blk.contains("FILE_VIEWER_ROOT = root"), "{tab_blk}");
     assert!(
         tab_blk.contains("layout = viewer_block(VIEWER_LABEL, { HFV_BIN }, env)"),
         "{tab_blk}"
@@ -987,7 +981,7 @@ fn setup_rex_install_rerun_conflict_rollback_and_uninstall() {
     assert!(!managed.exists());
     let init_after_uninstall = fs::read_to_string(&config).unwrap();
     assert!(
-        !init_after_uninstall.contains("herdr-file-viewer"),
+        !init_after_uninstall.contains("file-viewer"),
         "uninstall must remove our require line from init.lua: {init_after_uninstall:?}"
     );
     assert!(
@@ -1023,8 +1017,8 @@ fn setup_rex_install_rerun_conflict_rollback_and_uninstall() {
 fn setup_rex_refuses_unknown_flags_missing_values_and_unmanaged_user_module() {
     let dir = TempDir::new();
     let config = dir.path().join("rex/init.lua");
-    let managed = dir.path().join("rex/herdr-file-viewer.lua");
-    let bin = dir.path().join("bin/herdr-file-viewer");
+    let managed = dir.path().join("rex/file-viewer.lua");
+    let bin = dir.path().join("bin/file-viewer");
     fs::create_dir_all(config.parent().unwrap()).unwrap();
 
     // 1. Mistyped flag (`--chek`) and missing value (`--split-key`) produce usage_error and
@@ -1059,7 +1053,7 @@ fn setup_rex_refuses_unknown_flags_missing_values_and_unmanaged_user_module() {
         assert!(!err.to_string().is_empty());
     }
 
-    // 2. Valid UTF-8 user-owned `herdr-file-viewer.lua` (without our marker) is refused on BOTH
+    // 2. Valid UTF-8 user-owned `file-viewer.lua` (without our marker) is refused on BOTH
     // install and `--uninstall` without modifying either file.
     let user_init = "-- my init\n";
     let user_module = "-- hand-written by user\nreturn {}\n";
@@ -1115,8 +1109,8 @@ fn setup_rex_refuses_unknown_flags_missing_values_and_unmanaged_user_module() {
 fn setup_rex_refuses_non_utf8_init_or_managed_without_overwriting() {
     let dir = TempDir::new();
     let config = dir.path().join("rex/init.lua");
-    let managed = dir.path().join("rex/herdr-file-viewer.lua");
-    let bin = dir.path().join("bin/herdr-file-viewer");
+    let managed = dir.path().join("rex/file-viewer.lua");
+    let bin = dir.path().join("bin/file-viewer");
     fs::create_dir_all(config.parent().unwrap()).unwrap();
     let raw_bytes = b"-- comment with invalid utf-8 \xff\xfe\nrex.bind(\"alt+x\", \"foo\")\n";
     fs::write(&config, raw_bytes).unwrap();
@@ -1169,7 +1163,7 @@ fn setup_rex_refuses_non_utf8_init_or_managed_without_overwriting() {
     assert_eq!(
         fs::read(&managed).unwrap(),
         raw_bytes,
-        "unreadable non-UTF-8 herdr-file-viewer.lua must never be overwritten"
+        "unreadable non-UTF-8 file-viewer.lua must never be overwritten"
     );
 }
 
@@ -1205,8 +1199,8 @@ fn setup_rex_cli_binary_honors_no_reload_and_normal_reload() {
     // 1. Fresh install via CLI binary with explicit key overrides (`--split-key`, `--tab-key`,
     // `--at-key`, `--at-tab-key none`) and `--no-reload` writes those exact bindings, validates,
     // and skips `config reload`.
-    let managed = config.with_file_name("herdr-file-viewer.lua");
-    let out = Command::new(env!("CARGO_BIN_EXE_herdr-file-viewer"))
+    let managed = config.with_file_name("file-viewer.lua");
+    let out = Command::new(env!("CARGO_BIN_EXE_file-viewer"))
         .args([
             "setup",
             "rex",
@@ -1246,7 +1240,7 @@ fn setup_rex_cli_binary_honors_no_reload_and_normal_reload() {
 
     // 2. Normal `setup rex` invokes `config reload`.
     fs::write(&log, "").unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_herdr-file-viewer"))
+    let out = Command::new(env!("CARGO_BIN_EXE_file-viewer"))
         .args(["setup", "rex"])
         .env("REX_CONFIG", &config)
         .env("REX_BIN", &fake_rex)
@@ -1265,7 +1259,7 @@ fn setup_rex_cli_binary_honors_no_reload_and_normal_reload() {
 
     // 3. `--uninstall --no-reload` removes files and skips `config reload`.
     fs::write(&log, "").unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_herdr-file-viewer"))
+    let out = Command::new(env!("CARGO_BIN_EXE_file-viewer"))
         .args(["setup", "rex", "--uninstall", "--no-reload"])
         .env("REX_CONFIG", &config)
         .env("REX_BIN", &fake_rex)
@@ -1295,11 +1289,11 @@ fn setup_rex_preserves_private_permissions_dotfiles_symlinks_and_atomic_write() 
 
     let dir = TempDir::new();
     let dotfiles_init = dir.path().join("dotfiles/rex-init.lua");
-    let dotfiles_mod = dir.path().join("dotfiles/herdr-file-viewer.lua");
+    let dotfiles_mod = dir.path().join("dotfiles/file-viewer.lua");
     let rex_dir = dir.path().join("config/rex");
     let config = rex_dir.join("init.lua");
-    let managed = rex_dir.join("herdr-file-viewer.lua");
-    let bin = dir.path().join("bin/herdr-file-viewer");
+    let managed = rex_dir.join("file-viewer.lua");
+    let bin = dir.path().join("bin/file-viewer");
     fs::create_dir_all(dotfiles_init.parent().unwrap()).unwrap();
     fs::create_dir_all(&rex_dir).unwrap();
     let original_init = "-- private dotfiles init\n";
@@ -1363,7 +1357,7 @@ fn setup_rex_preserves_private_permissions_dotfiles_symlinks_and_atomic_write() 
 
     // Target file must have been updated AND retained 0600 permissions.
     let target_body = fs::read_to_string(&dotfiles_init).unwrap();
-    assert!(target_body.contains("require(\"herdr-file-viewer\")"));
+    assert!(target_body.contains("require(\"file-viewer\")"));
     assert_eq!(
         fs::metadata(&dotfiles_init).unwrap().permissions().mode() & 0o777,
         0o600,
@@ -1420,7 +1414,7 @@ fn setup_rex_preserves_private_permissions_dotfiles_symlinks_and_atomic_write() 
             .unwrap()
             .file_type()
             .is_symlink(),
-        "failed uninstall must preserve symlinked herdr-file-viewer.lua"
+        "failed uninstall must preserve symlinked file-viewer.lua"
     );
     assert_eq!(fs::read_link(&managed).unwrap(), dotfiles_mod);
 
@@ -1587,8 +1581,8 @@ fn e2e_rex_pick_root_passes_anchor_neutral_cwd_root_and_file() {
         .env("REX_SESSION", "session:e2e")
         .env("REX_BLOCK", "block:picker-layer")
         .env("REX_BIN", &fake_rex_split)
-        .env("HERDR_FILE_VIEWER_REX_ANCHOR", "block:origin")
-        .env_remove("HERDR_FILE_VIEWER_PICK_PLACEMENT");
+        .env("FILE_VIEWER_REX_ANCHOR", "block:origin")
+        .env_remove("FILE_VIEWER_PICK_PLACEMENT");
     let mut s = Session::spawn(cmd).expect("spawn --pick-root split");
     s.set_expect_timeout(Some(Duration::from_secs(15)));
     s.expect("viewer").expect("picker renders");
@@ -1615,11 +1609,11 @@ fn e2e_rex_pick_root_passes_anchor_neutral_cwd_root_and_file() {
         "{split_lines:?}"
     );
     assert!(
-        split_lines.contains(&format!("HERDR_FILE_VIEWER_ROOT={}", root_canon.display())),
+        split_lines.contains(&format!("FILE_VIEWER_ROOT={}", root_canon.display())),
         "{split_lines:?}"
     );
     assert!(
-        split_lines.contains(&format!("HERDR_FILE_VIEWER_OPEN={}", file_canon.display())),
+        split_lines.contains(&format!("FILE_VIEWER_OPEN={}", file_canon.display())),
         "{split_lines:?}"
     );
 
@@ -1631,8 +1625,8 @@ fn e2e_rex_pick_root_passes_anchor_neutral_cwd_root_and_file() {
         .env("REX_SESSION", "session:e2e")
         .env("REX_BLOCK", "block:picker-layer")
         .env("REX_BIN", &fake_rex_tab)
-        .env("HERDR_FILE_VIEWER_REX_ANCHOR", "block:origin")
-        .env("HERDR_FILE_VIEWER_PICK_PLACEMENT", "tab");
+        .env("FILE_VIEWER_REX_ANCHOR", "block:origin")
+        .env("FILE_VIEWER_PICK_PLACEMENT", "tab");
     let mut s = Session::spawn(cmd).expect("spawn --pick-root tab");
     s.set_expect_timeout(Some(Duration::from_secs(15)));
     s.expect("viewer").expect("picker renders");
@@ -1654,7 +1648,7 @@ fn e2e_rex_pick_root_passes_anchor_neutral_cwd_root_and_file() {
         "{tab_lines:?}"
     );
     assert!(
-        tab_lines.contains(&format!("HERDR_FILE_VIEWER_ROOT={}", root_canon.display())),
+        tab_lines.contains(&format!("FILE_VIEWER_ROOT={}", root_canon.display())),
         "{tab_lines:?}"
     );
 }
@@ -1667,11 +1661,239 @@ fn print_root_binary_flag_resolves_git_worktree_toplevel() {
     fs::create_dir_all(&sub).unwrap();
     git(&repo, &["init", "-q", "-b", "main"]);
 
-    let out = Command::new(env!("CARGO_BIN_EXE_herdr-file-viewer"))
+    let out = Command::new(env!("CARGO_BIN_EXE_file-viewer"))
         .args(["--print-root", sub.to_str().unwrap()])
         .output()
         .unwrap();
     assert!(out.status.success());
     let got = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
     assert_eq!(got, repo.canonicalize().unwrap());
+}
+
+#[test]
+fn setup_rex_migrates_legacy_module_preserves_keys_and_rolls_back_on_error() {
+    let dir = TempDir::new();
+    let rex_dir = dir.path().join("rex");
+    let config = rex_dir.join("init.lua");
+    let managed = rex_dir.join("file-viewer.lua");
+    let legacy = rex_dir.join("herdr-file-viewer.lua");
+    let bin = dir.path().join("bin/file-viewer");
+    fs::create_dir_all(&rex_dir).unwrap();
+
+    let legacy_body = "\
+-- Managed by herdr-file-viewer setup rex. Rerun `herdr-file-viewer setup rex` to update it.
+-- split-key: alt+v
+-- tab-key: alt+shift+v
+-- at-key: none
+-- at-tab-key: alt+shift+d
+rex.bind(\"alt+v\", \"file_viewer_split\")
+";
+    let initial_init = "local keep = true\nrequire(\"herdr-file-viewer\") -- old\n";
+    fs::write(&legacy, legacy_body).unwrap();
+    fs::write(&config, initial_init).unwrap();
+
+    // Legacy keymap entries reported by Rex before migration must NOT block the upgrade.
+    let legacy_keymap = format!(
+        r#"{{"bindings":[
+            {{"keys":["alt+v"],"action":"file_viewer_split","source":"{}:6"}},
+            {{"keys":["alt+shift+v"],"action":"file_viewer_tab","source":"herdr-file-viewer.lua:7"}}
+        ]}}"#,
+        legacy.display().to_string().replace('\\', "\\\\")
+    );
+
+    // 1. Failed `rex config check` rolls back every file, including restoring herdr-file-viewer.lua.
+    let mut failing_host = |args: &[&str]| -> std::io::Result<RexOutput> {
+        Ok(match args {
+            ["version"] => RexOutput {
+                ok: true,
+                stdout: "rex 1.0.1\napi: revision 31\n".into(),
+                stderr: String::new(),
+            },
+            ["keymap", "--json"] => RexOutput {
+                ok: true,
+                stdout: legacy_keymap.clone(),
+                stderr: String::new(),
+            },
+            ["config", "check"] => RexOutput {
+                ok: false,
+                stdout: String::new(),
+                stderr: "simulated check failure".into(),
+            },
+            _ => RexOutput {
+                ok: true,
+                stdout: String::new(),
+                stderr: String::new(),
+            },
+        })
+    };
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let res = file_viewer::setup_rex::run_with(
+        &SetupRexArgs::default(),
+        &config,
+        &bin,
+        &mut failing_host,
+        &mut out,
+        &mut err,
+    );
+    assert!(res.is_err(), "failed check must error");
+    assert!(
+        legacy.exists(),
+        "rollback must restore legacy herdr-file-viewer.lua"
+    );
+    assert_eq!(fs::read_to_string(&legacy).unwrap(), legacy_body);
+    assert!(
+        !managed.exists(),
+        "rollback must remove new file-viewer.lua"
+    );
+    assert_eq!(fs::read_to_string(&config).unwrap(), initial_init);
+
+    // 2. Successful migration removes herdr-file-viewer.lua + old require, writes file-viewer.lua
+    //    with the preserved custom keys, and adds require("file-viewer").
+    let mut ok_host = |args: &[&str]| -> std::io::Result<RexOutput> {
+        Ok(match args {
+            ["version"] => RexOutput {
+                ok: true,
+                stdout: "rex 1.0.1\napi: revision 31\n".into(),
+                stderr: String::new(),
+            },
+            ["keymap", "--json"] => RexOutput {
+                ok: true,
+                stdout: legacy_keymap.clone(),
+                stderr: String::new(),
+            },
+            ["config", "check"] => RexOutput {
+                ok: true,
+                stdout: r#"{"diagnostics":[]}"#.into(),
+                stderr: String::new(),
+            },
+            _ => RexOutput {
+                ok: true,
+                stdout: String::new(),
+                stderr: String::new(),
+            },
+        })
+    };
+    out.clear();
+    file_viewer::setup_rex::run_with(
+        &SetupRexArgs::default(),
+        &config,
+        &bin,
+        &mut ok_host,
+        &mut out,
+        &mut err,
+    )
+    .expect("migration succeeds");
+    assert!(!legacy.exists(), "legacy herdr-file-viewer.lua removed");
+    assert!(managed.exists(), "new file-viewer.lua written");
+    let new_lua = fs::read_to_string(&managed).unwrap();
+    assert!(new_lua.contains("-- split-key: alt+v"), "{new_lua}");
+    assert!(new_lua.contains("-- tab-key: alt+shift+v"), "{new_lua}");
+    assert!(new_lua.contains("-- at-key: none"), "{new_lua}");
+    assert!(new_lua.contains("-- at-tab-key: alt+shift+d"), "{new_lua}");
+    assert!(new_lua.contains("FILE_VIEWER_ROOT = root"), "{new_lua}");
+    let new_init = fs::read_to_string(&config).unwrap();
+    assert!(new_init.contains("local keep = true"), "{new_init}");
+    assert!(new_init.contains("require(\"file-viewer\")"), "{new_init}");
+    assert!(!new_init.contains("herdr-file-viewer"), "{new_init}");
+    assert!(
+        String::from_utf8_lossy(&out).contains("Migrated from:"),
+        "summary notes migration"
+    );
+}
+
+#[test]
+fn setup_rex_leaves_unmanaged_legacy_file_untouched_and_uninstalls_managed_legacy() {
+    let dir = TempDir::new();
+    let rex_dir = dir.path().join("rex");
+    let config = rex_dir.join("init.lua");
+    let legacy = rex_dir.join("herdr-file-viewer.lua");
+    let bin = dir.path().join("bin/file-viewer");
+    fs::create_dir_all(&rex_dir).unwrap();
+
+    // 1. User-owned herdr-file-viewer.lua (no legacy marker) is never touched on install or uninstall.
+    let user_legacy = "-- my own custom module\nreturn {}\n";
+    let init_with_user = "require(\"herdr-file-viewer\")\n";
+    fs::write(&legacy, user_legacy).unwrap();
+    fs::write(&config, init_with_user).unwrap();
+    let mut ok_host = |args: &[&str]| -> std::io::Result<RexOutput> {
+        Ok(match args {
+            ["version"] => RexOutput {
+                ok: true,
+                stdout: "rex 1.0.1\napi: revision 31\n".into(),
+                stderr: String::new(),
+            },
+            ["keymap", "--json"] => RexOutput {
+                ok: true,
+                stdout: r#"{"bindings":[]}"#.into(),
+                stderr: String::new(),
+            },
+            ["config", "check"] => RexOutput {
+                ok: true,
+                stdout: r#"{"diagnostics":[]}"#.into(),
+                stderr: String::new(),
+            },
+            _ => RexOutput {
+                ok: true,
+                stdout: String::new(),
+                stderr: String::new(),
+            },
+        })
+    };
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    file_viewer::setup_rex::run_with(
+        &SetupRexArgs::default(),
+        &config,
+        &bin,
+        &mut ok_host,
+        &mut out,
+        &mut err,
+    )
+    .expect("install succeeds alongside unmanaged legacy file");
+    assert_eq!(fs::read_to_string(&legacy).unwrap(), user_legacy);
+    let init_now = fs::read_to_string(&config).unwrap();
+    assert!(init_now.contains("require(\"herdr-file-viewer\")"));
+    assert!(init_now.contains("require(\"file-viewer\")"));
+
+    // 2. Uninstall removes file-viewer.lua & its require, still leaving user's herdr-file-viewer.lua intact.
+    file_viewer::setup_rex::run_with(
+        &SetupRexArgs {
+            uninstall: true,
+            ..Default::default()
+        },
+        &config,
+        &bin,
+        &mut ok_host,
+        &mut out,
+        &mut err,
+    )
+    .expect("uninstall succeeds");
+    assert_eq!(fs::read_to_string(&legacy).unwrap(), user_legacy);
+    assert_eq!(
+        fs::read_to_string(&config).unwrap().trim(),
+        "require(\"herdr-file-viewer\")"
+    );
+
+    // 3. Uninstall on a managed legacy-only install removes herdr-file-viewer.lua and its require.
+    fs::write(
+        &legacy,
+        "-- Managed by herdr-file-viewer setup rex.\n-- split-key: alt+f\n",
+    )
+    .unwrap();
+    fs::write(&config, "local a = 1\nrequire(\"herdr-file-viewer\")\n").unwrap();
+    file_viewer::setup_rex::run_with(
+        &SetupRexArgs {
+            uninstall: true,
+            ..Default::default()
+        },
+        &config,
+        &bin,
+        &mut ok_host,
+        &mut out,
+        &mut err,
+    )
+    .expect("legacy-only uninstall succeeds");
+    assert!(!legacy.exists(), "managed legacy module removed");
+    assert_eq!(fs::read_to_string(&config).unwrap(), "local a = 1\n");
 }

@@ -11,7 +11,7 @@
 # out to the herdr CLI via $HERDR_BIN_PATH (herdr injects it; fall back to `herdr` on PATH).
 #
 # The OPEN/FOCUS/CLOSE decision is computed in-process by the viewer binary itself
-# (`herdr-file-viewer --launch-decision`, fed the `pane list` JSON on stdin) — so it is unit-
+# (`file-viewer --launch-decision`, fed the `pane list` JSON on stdin) — so it is unit-
 # tested and the pane id it returns is already validated as flag-safe (option-injection guard).
 # Any failure (binary missing, parse error, no focused pane) degrades to OPEN, preserving the
 # original always-open behavior. herdr has no focus-by-id, so a focus is a `zoom <id> --on/--off`
@@ -26,7 +26,7 @@ set -uo pipefail
 
 herdr_bin="${HERDR_BIN_PATH:-herdr}"
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
-viewer_bin="$script_dir/../target/release/herdr-file-viewer"
+viewer_bin="$script_dir/../target/release/file-viewer"
 
 # The configured split direction, defaulting to `right` (today's layout) on ANY failure: no binary,
 # no config, an unreadable config, or an unrecognized value. The `case` re-validates what the binary

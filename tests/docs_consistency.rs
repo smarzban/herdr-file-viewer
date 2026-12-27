@@ -21,7 +21,7 @@ const USAGE_DOC: &str = include_str!("../docs/usage.md");
 const INSTALL_DOC: &str = include_str!("../docs/install.md");
 const SECURITY: &str = include_str!("../SECURITY.md");
 const ARCHITECTURE: &str = include_str!("../ARCHITECTURE.md");
-const AGENT_SKILL: &str = include_str!("../skills/herdr-file-viewer/SKILL.md");
+const AGENT_SKILL: &str = include_str!("../skills/file-viewer/SKILL.md");
 const OPEN_PANE_SCRIPT: &str = include_str!("../scripts/open-file-viewer.sh");
 const OPEN_PANE_PS1: &str = include_str!("../scripts/open-file-viewer.ps1");
 const OPEN_TAB_SCRIPT: &str = include_str!("../scripts/open-file-viewer-tab.sh");
@@ -61,7 +61,7 @@ fn no_documented_launch_passes_cwd_to_plugin_pane_open() {
     }
 
     for (name, doc) in [
-        ("skills/herdr-file-viewer/SKILL.md", AGENT_SKILL),
+        ("skills/file-viewer/SKILL.md", AGENT_SKILL),
         ("docs/usage.md", USAGE_DOC),
         ("scripts/open-file-viewer.sh", OPEN_PANE_SCRIPT),
         ("scripts/open-file-viewer-tab.sh", OPEN_TAB_SCRIPT),
@@ -72,7 +72,7 @@ fn no_documented_launch_passes_cwd_to_plugin_pane_open() {
             assert!(
                 !block.contains("--cwd"),
                 "#139: {name} pairs `plugin pane open` with `--cwd`, which cannot spawn the \
-                 relative pane command. Name the root with `--env HERDR_FILE_VIEWER_ROOT=<abs dir>` \
+                 relative pane command. Name the root with `--env FILE_VIEWER_ROOT=<abs dir>` \
                  instead. Offending block: {block}"
             );
         }
@@ -341,7 +341,7 @@ fn configuration_doc_documents_config_file() {
     );
     // XDG fallback location:
     assert!(
-        CONFIG_DOC.contains(".config/herdr-file-viewer") || CONFIG_DOC.contains("XDG_CONFIG_HOME"),
+        CONFIG_DOC.contains(".config/file-viewer") || CONFIG_DOC.contains("XDG_CONFIG_HOME"),
         "docs/configuration.md must document the XDG fallback location"
     );
     for key in [

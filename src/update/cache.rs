@@ -89,8 +89,8 @@ impl Cache {
     }
 }
 
-/// The plugin's cache directory: `$XDG_CACHE_HOME/herdr-file-viewer`, else
-/// `$HOME/.cache/herdr-file-viewer` (unix) / `%LOCALAPPDATA%\herdr-file-viewer` (Windows).
+/// The viewer's cache directory: `$XDG_CACHE_HOME/file-viewer`, else
+/// `$HOME/.cache/file-viewer` (unix) / `%LOCALAPPDATA%\file-viewer` (Windows).
 /// `None` when no base directory is available (then we check without persisting).
 pub fn cache_dir() -> Option<PathBuf> {
     cache_dir_from(|var| std::env::var_os(var))
@@ -101,10 +101,10 @@ pub fn cache_dir() -> Option<PathBuf> {
 /// `std::env::var_os`'s signature.
 fn cache_dir_from(get_env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
     let base = cache_base_dir(get_env)?;
-    Some(base.join("herdr-file-viewer"))
+    Some(base.join("file-viewer"))
 }
 
-/// The per-user cache base directory, before the `herdr-file-viewer` subdirectory is joined.
+/// The per-user cache base directory, before the `file-viewer` subdirectory is joined.
 /// unix: `$XDG_CACHE_HOME`, else `$HOME/.cache`. Windows: `%LOCALAPPDATA%`.
 #[cfg(not(windows))]
 fn cache_base_dir(get_env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
@@ -260,7 +260,7 @@ mod tests {
         let got = cache_dir_from(env(&[("HOME", "/home/user")]));
         #[cfg(windows)]
         let got = cache_dir_from(env(&[("LOCALAPPDATA", r"C:\Users\user\AppData\Local")]));
-        assert!(got.unwrap().ends_with("herdr-file-viewer"));
+        assert!(got.unwrap().ends_with("file-viewer"));
     }
 
     static N: AtomicU64 = AtomicU64::new(0);

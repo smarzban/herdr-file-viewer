@@ -4,7 +4,7 @@
 mod common;
 
 use common::TempDir;
-use herdr_file_viewer::tree::TreeModel;
+use file_viewer::tree::TreeModel;
 use std::fs;
 use std::time::Instant;
 

@@ -1,4 +1,4 @@
-# open-file-viewer-tab.ps1 -- Windows sibling of scripts/open-file-viewer-tab.sh.
+﻿# open-file-viewer-tab.ps1 -- Windows sibling of scripts/open-file-viewer-tab.sh.
 #
 # Idempotent launcher for the file viewer in its own TAB -- used by the `open-file-viewer-tab-windows`
 # action and a herdr keybinding (e.g. `prefix+shift+f`). "Open-or-switch, toggle on repeat",
@@ -36,7 +36,7 @@ function Strip-Verbatim([string]$p) {
     return $p
 }
 $PluginRoot = Strip-Verbatim (Split-Path -Parent $PSScriptRoot)
-$ViewerBin = Join-Path $PluginRoot 'target\release\herdr-file-viewer.exe'
+$ViewerBin = Join-Path $PluginRoot 'target\release\file-viewer.exe'
 
 # Root the tree at the focused pane's cwd (the user's work pane). `pane list` prints JSON by default.
 function Get-UserCwd {

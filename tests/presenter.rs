@@ -1,17 +1,17 @@
 //! Presenter: two-column layout, recursive tree display, status markers, notices.
 //! AC-3 (display), AC-7 (display), AC-13 (truncation notice), AC-25 (fallback notice).
 
-use herdr_file_viewer::annotation::LineRange;
-use herdr_file_viewer::git::Status;
-use herdr_file_viewer::presenter::{
+use file_viewer::annotation::LineRange;
+use file_viewer::git::Status;
+use file_viewer::presenter::{
     AnnotationEditorKind, AnnotationEditorView, AnnotationIndicatorsView, AnnotationOverviewView,
     AnnotationRowView, AnnotationTargetView, CharSelView, ContentSearch, DiscardConfirmView,
     FinderKind, FinderView, FlashLine, Focus, HelpView, LineSelectView, PickerRowView, PickerView,
     PreviewProjection, ViewState, draw, geometry,
 };
-use herdr_file_viewer::render::to_text;
-use herdr_file_viewer::search::Match;
-use herdr_file_viewer::tree::{Node, NodeKind};
+use file_viewer::render::to_text;
+use file_viewer::search::Match;
+use file_viewer::tree::{Node, NodeKind};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::layout::Rect;
@@ -82,7 +82,7 @@ fn sample_state() -> ViewState {
         tree_hscroll: 0,
         preview_split_pct: 50,
         split_pct: 40,
-        tree_position: herdr_file_viewer::config::TreePosition::Left,
+        tree_position: file_viewer::config::TreePosition::Left,
         // A high cap so the percentage governs in these fixtures (the cap only bites on very wide
         // panes; the cap's own behaviour is covered by dedicated tests).
         tree_max_cols: 1000,
@@ -497,7 +497,7 @@ fn tree_scrolls_to_keep_selection_visible() {
     // node into the fixed interior with no scroll offset, so a selection past the fold never
     // reached the buffer — the reported bug ("I can see files being selected but the tree
     // doesn't move"). Mirrors the picker's keeps-cursor-visible test.
-    use herdr_file_viewer::presenter::geometry;
+    use file_viewer::presenter::geometry;
     use ratatui::layout::Rect;
     use ratatui::style::Modifier;
     let mut state = sample_state();
@@ -582,7 +582,7 @@ fn geometry_reports_the_tree_scroll_offset_for_hit_testing() {
     // #45 coupling: the geometry fed back to the controller carries the SAME scroll offset
     // draw_tree applied, so a click maps to the node drawn on that row. It is 0 when every node
     // fits, and when overflowing it keeps the selection inside the visible window.
-    use herdr_file_viewer::presenter::geometry;
+    use file_viewer::presenter::geometry;
     use ratatui::layout::Rect;
     let area = Rect {
         x: 0,
@@ -664,7 +664,7 @@ fn tree_shows_a_horizontal_scrollbar_and_scrolls_long_rows() {
     // `tree_hscroll` clips the leading columns, like the content pane. Assertions are scoped to the
     // TREE column: the content pane's block title is the selected node's name, so a frame-wide
     // check would false-match the head there regardless of the tree's horizontal scroll.
-    use herdr_file_viewer::presenter::geometry;
+    use file_viewer::presenter::geometry;
     use ratatui::layout::Rect;
     let area = Rect {
         x: 0,
@@ -726,7 +726,7 @@ fn scrollbars_are_inside_the_pane_with_a_one_column_gap() {
     // between the text and the bar. Asserted structurally via geometry: the vertical bar is a
     // 1-col track exactly one column right of the text's right edge (the gap), spanning the text
     // rows; the horizontal bar is one row below the text's bottom edge.
-    use herdr_file_viewer::presenter::geometry;
+    use file_viewer::presenter::geometry;
     use ratatui::layout::Rect;
     let area = Rect {
         x: 0,
@@ -904,7 +904,7 @@ fn tree_vertical_thumb_tracks_the_selection() {
     // (which scrubs the selection) makes the thumb follow — rather than the thumb being driven by
     // the viewport offset while the drag moves the cursor (they'd diverge). With many nodes, a low
     // selection puts the thumb near the top; a high selection puts it near the bottom.
-    use herdr_file_viewer::presenter::geometry;
+    use file_viewer::presenter::geometry;
     use ratatui::layout::Rect;
     let area = Rect {
         x: 0,
@@ -949,7 +949,7 @@ fn content_vertical_scrollbar_thumb_reaches_the_bottom_at_max_scroll() {
     // stopping short would falsely imply more content remains. The bar is thumb-only (no track
     // line), so use its fed-back rect for the track extent and check where the thumb (`▐`) lands:
     // at scroll 0 it includes the top row but not the bottom; at max scroll it reaches the bottom.
-    use herdr_file_viewer::presenter::geometry;
+    use file_viewer::presenter::geometry;
     use ratatui::layout::Rect;
     let (w, h) = (100u16, 18u16);
     let area = Rect {
@@ -1028,7 +1028,7 @@ fn tree_scroll_is_sticky_when_the_selection_stays_visible() {
     // move the viewport. Pre-fix the offset was a pure function of the cursor, so clicking a
     // visible row in a scrolled tree snapped the view (and made a double-click land on the wrong
     // row). With sticky scrolling, geometry reports the SAME offset when the selection is in view.
-    use herdr_file_viewer::presenter::geometry;
+    use file_viewer::presenter::geometry;
     use ratatui::layout::Rect;
     let area = Rect {
         x: 0,
@@ -1261,7 +1261,7 @@ fn wide_layout_snapshot() {
 
 #[test]
 fn geometry_matches_the_wide_two_column_layout() {
-    use herdr_file_viewer::presenter::geometry;
+    use file_viewer::presenter::geometry;
     use ratatui::layout::Rect;
     let g = geometry(
         Rect {
@@ -1296,7 +1296,7 @@ fn geometry_matches_the_wide_two_column_layout() {
 fn geometry_left_position_puts_the_tree_on_the_left() {
     // AC-8: with tree_position = Left (the default), the tree column is drawn to the left of the
     // content column — today's layout, unchanged.
-    use herdr_file_viewer::presenter::geometry;
+    use file_viewer::presenter::geometry;
     use ratatui::layout::Rect;
     let area = Rect {
         x: 0,
@@ -1305,7 +1305,7 @@ fn geometry_left_position_puts_the_tree_on_the_left() {
         height: 24,
     };
     let mut s = sample_state();
-    s.tree_position = herdr_file_viewer::config::TreePosition::Left;
+    s.tree_position = file_viewer::config::TreePosition::Left;
     let g = geometry(area, &s);
     let t = g.tree_inner.expect("tree interior");
     let c = g.content_inner.expect("content interior");
@@ -1317,7 +1317,7 @@ fn geometry_right_position_puts_the_tree_on_the_right() {
     // AC-9: with tree_position = Right, the tree column is drawn to the right of the content column,
     // and the tree still occupies tree_width percent of the pane (only the side flips; the width is
     // unchanged).
-    use herdr_file_viewer::presenter::geometry;
+    use file_viewer::presenter::geometry;
     use ratatui::layout::Rect;
     let area = Rect {
         x: 0,
@@ -1326,10 +1326,10 @@ fn geometry_right_position_puts_the_tree_on_the_right() {
         height: 24,
     };
     let mut left = sample_state();
-    left.tree_position = herdr_file_viewer::config::TreePosition::Left;
+    left.tree_position = file_viewer::config::TreePosition::Left;
     left.split_pct = 30;
     let mut right = sample_state();
-    right.tree_position = herdr_file_viewer::config::TreePosition::Right;
+    right.tree_position = file_viewer::config::TreePosition::Right;
     right.split_pct = 30;
 
     let gr = geometry(area, &right);
@@ -1365,7 +1365,7 @@ fn geometry_caps_the_tree_at_tree_max_cols_on_a_wide_pane() {
     // On a very wide pane, tree_width% would over-allocate a mostly-blank tree; tree_max_cols reins
     // it in to a fixed column count. On a normal pane where the percentage is under the cap, the
     // percentage still governs and nothing changes.
-    use herdr_file_viewer::presenter::geometry;
+    use file_viewer::presenter::geometry;
     use ratatui::layout::Rect;
     let wide = Rect {
         x: 0,
@@ -1419,7 +1419,7 @@ fn geometry_ignores_the_cap_after_a_manual_resize() {
     // The cap is a DEFAULT ceiling only: once the user has resized by hand (split_manual), the tree
     // honours split_pct% exactly, even past tree_max_cols — otherwise a divider drag / grow key would
     // look frozen on a wide, capped pane.
-    use herdr_file_viewer::presenter::geometry;
+    use file_viewer::presenter::geometry;
     use ratatui::layout::Rect;
     let wide = Rect {
         x: 0,
@@ -1459,7 +1459,7 @@ fn geometry_ignores_the_cap_after_a_manual_resize() {
 fn min_tree_split_pct_yields_at_least_the_min_columns() {
     // The interactive/render floor is the % that gives >= MIN_TREE_MAX_COLS (10) columns, so it is
     // small on a wide pane (a narrow tree is representable) and larger on a narrow one (no collapse).
-    use herdr_file_viewer::presenter::min_tree_split_pct;
+    use file_viewer::presenter::min_tree_split_pct;
     for w in [80u16, 100, 170, 200, 1000] {
         let pct = min_tree_split_pct(w);
         assert!(
@@ -1478,7 +1478,7 @@ fn min_tree_split_pct_yields_at_least_the_min_columns() {
 
 #[test]
 fn split_preview_policy_keeps_prompt_below_remote_status_outside_body() {
-    use herdr_file_viewer::preview_layout::{LayoutInput, layout};
+    use file_viewer::preview_layout::{LayoutInput, layout};
 
     let layout = layout(
         LayoutInput::new(ratatui::layout::Rect::new(4, 8, 100, 12))
@@ -1507,7 +1507,7 @@ fn split_preview_policy_keeps_prompt_below_remote_status_outside_body() {
 fn geometry_allows_a_narrow_manual_tree_on_a_very_wide_pane() {
     // Medium-fix: on an ultrawide pane the tree floor is pane-aware, so a manually-narrowed (or
     // capped) tree is representable instead of jumping up to a fixed 10% of the pane (100 cols here).
-    use herdr_file_viewer::presenter::geometry;
+    use file_viewer::presenter::geometry;
     use ratatui::layout::Rect;
     let wide = Rect {
         x: 0,
@@ -1531,7 +1531,7 @@ fn geometry_allows_a_narrow_manual_tree_on_a_very_wide_pane() {
 fn geometry_caps_the_tree_on_the_right_side_too() {
     // The capped layout arm must also work with the tree on the RIGHT (content = Min(0), tree =
     // Length(cap)): tree on the right, capped to ~cap columns, content takes the larger remainder.
-    use herdr_file_viewer::presenter::geometry;
+    use file_viewer::presenter::geometry;
     use ratatui::layout::Rect;
     let wide = Rect {
         x: 0,
@@ -1540,7 +1540,7 @@ fn geometry_caps_the_tree_on_the_right_side_too() {
         height: 24,
     };
     let mut s = sample_state();
-    s.tree_position = herdr_file_viewer::config::TreePosition::Right;
+    s.tree_position = file_viewer::config::TreePosition::Right;
     s.split_pct = 30; // 30% of 200 = 60 cols would be the tree...
     s.tree_max_cols = 45; // ...capped to 45
     s.split_manual = false;
@@ -1562,7 +1562,7 @@ fn content_pad_left_insets_the_transformed_views_one_column() {
     // gains a one-column left gap. The gap must land in BOTH the drawn text and the hit-test
     // geometry (else a content click maps one column off), so assert on `content_inner` — the single
     // rect that drives both.
-    use herdr_file_viewer::presenter::geometry;
+    use file_viewer::presenter::geometry;
     use ratatui::layout::Rect;
     let area = Rect {
         x: 0,
@@ -1659,7 +1659,7 @@ fn zoomed_layout_hides_the_tree_and_fills_with_content() {
 
 #[test]
 fn geometry_is_content_only_when_zoomed() {
-    use herdr_file_viewer::presenter::geometry;
+    use file_viewer::presenter::geometry;
     use ratatui::layout::Rect;
     let mut st = sample_state();
     st.zoomed = true;
@@ -1683,7 +1683,7 @@ fn geometry_is_content_only_when_zoomed() {
 
 #[test]
 fn geometry_is_single_column_when_narrow() {
-    use herdr_file_viewer::presenter::geometry;
+    use file_viewer::presenter::geometry;
     use ratatui::layout::Rect;
     let mut st = sample_state();
     st.focus = Focus::Tree;
@@ -2535,7 +2535,7 @@ fn picker_overlay_snapshot() {
 fn remote_notice_status_carves_exactly_one_row_off_the_columns() {
     // The optional remote-notice status shrinks the content interior by exactly one row versus
     // its absence, so mouse hit-testing (which reads the same geometry) stays correct.
-    use herdr_file_viewer::presenter::geometry;
+    use file_viewer::presenter::geometry;
     use ratatui::layout::Rect;
     let area = Rect {
         x: 0,
@@ -2620,7 +2620,7 @@ fn a_million_matches_can_be_drawn_at_the_last_row_without_height_overflow() {
     assert!(out.contains("file_0999999.rs"));
     assert!(!out.contains("file_0000000.rs"));
     let geometry =
-        herdr_file_viewer::presenter::geometry(ratatui::layout::Rect::new(0, 0, 100, 24), &state);
+        file_viewer::presenter::geometry(ratatui::layout::Rect::new(0, 0, 100, 24), &state);
     assert!(geometry.finder_scroll > 999_900);
 }
 
@@ -2965,7 +2965,7 @@ fn finder_geometry_agrees_with_draw_for_mouse_click_hit_testing() {
     // match path is drawn on, then asserts that geometry().finder_rows / finder_scroll produce
     // the same row for that match index.  A mismatch here means geometry and draw have drifted
     // and a click would resolve to the wrong file.
-    use herdr_file_viewer::presenter::geometry;
+    use file_viewer::presenter::geometry;
     use ratatui::layout::Rect;
 
     let view = finder_state_with_matches();
@@ -3054,7 +3054,7 @@ fn finder_geometry_exposes_the_scrollbar_track_only_when_rows_overflow() {
     // can map a press/drag on it to a selection (click-drag scroll). It is Some exactly when the
     // match rows overflow the visible height, and is the gutter column right of the rows
     // (x == rows.x + rows.width) — the SAME rect draw_finder_overlay renders the scrollbar into.
-    use herdr_file_viewer::presenter::geometry;
+    use file_viewer::presenter::geometry;
     use ratatui::layout::Rect;
     let area = Rect {
         x: 0,
@@ -3151,7 +3151,7 @@ fn go_to_line_no_file_notice_renders_for_ac7() {
 ///
 /// cursor = 1 → match 1 is the current one.
 fn search_state() -> ViewState {
-    use herdr_file_viewer::render::to_text;
+    use file_viewer::render::to_text;
     let mut st = sample_state();
     st.active.notices = vec![];
     // Content: exactly three lines whose text is predictable byte-by-byte.
@@ -3184,8 +3184,8 @@ fn search_highlight_colors_match_cells_with_highlight_style() {
     // AC-9: every non-current match is highlighted with HIGHLIGHT (black on cyan).
     // AC-11: the current match is highlighted with CURRENT_HIGHLIGHT (REVERSED+BOLD, a
     // theme-relative style distinguishable with color stripped), distinct from the non-current ones.
-    use herdr_file_viewer::highlight::{CURRENT_HIGHLIGHT, HIGHLIGHT};
-    use herdr_file_viewer::presenter::geometry;
+    use file_viewer::highlight::{CURRENT_HIGHLIGHT, HIGHLIGHT};
+    use file_viewer::presenter::geometry;
     use ratatui::layout::Rect;
     use ratatui::style::Modifier;
 
@@ -3296,7 +3296,7 @@ fn search_highlight_snapshot() {
 /// Notices are cleared so the content sits at the top of the pane and the marked rows are easy to
 /// read in the snapshot.
 fn line_select_state(marker: usize, start: usize, end: usize) -> ViewState {
-    use herdr_file_viewer::render::to_text;
+    use file_viewer::render::to_text;
     let mut st = sample_state();
     st.active.notices = vec![];
     st.focus = Focus::Content;
@@ -3337,7 +3337,7 @@ fn selection_range_highlight_snapshot() {
 #[test]
 fn passive_range_highlight_has_no_caret_gutter() {
     // Launch open-target range flash: whole-line HIGHLIGHT only — no ▶/│ column (not line-select mode).
-    use herdr_file_viewer::render::to_text;
+    use file_viewer::render::to_text;
     let mut st = sample_state();
     st.active.notices = vec![];
     st.focus = Focus::Content;
@@ -3371,8 +3371,8 @@ fn line_select_marker_and_selection_carry_theme_styles() {
     // The marker row carries CURRENT_HIGHLIGHT (REVERSED+BOLD, theme-relative) and the other
     // selection rows carry HIGHLIGHT (black on cyan) — reusing the search theme seam, not raw
     // hardcoded colors. Rows outside the selection are untouched. (AC-1/AC-7, read-only styling.)
-    use herdr_file_viewer::highlight::{CURRENT_HIGHLIGHT, HIGHLIGHT};
-    use herdr_file_viewer::presenter::geometry;
+    use file_viewer::highlight::{CURRENT_HIGHLIGHT, HIGHLIGHT};
+    use file_viewer::presenter::geometry;
     use ratatui::layout::Rect;
     use ratatui::style::Modifier;
 
@@ -3445,9 +3445,9 @@ fn line_select_marker_and_selection_carry_theme_styles() {
 fn ambient_selection_highlights_only_selected_chars_without_shifting_content() {
     // The ambient (no-modal) selection overlay highlights ONLY the dragged characters and prepends
     // NO gutter glyph — so, unlike the L-mode overlay, the content is not shifted right one column.
-    use herdr_file_viewer::highlight::HIGHLIGHT;
-    use herdr_file_viewer::presenter::geometry;
-    use herdr_file_viewer::render::to_text;
+    use file_viewer::highlight::HIGHLIGHT;
+    use file_viewer::presenter::geometry;
+    use file_viewer::render::to_text;
     use ratatui::layout::Rect;
 
     // Content "line one\n…"; select chars [5, 8) of line 1 → "one" (gutter 0, no bat gutter).
@@ -3524,10 +3524,10 @@ fn help_state() -> ViewState {
             "Settings".to_string(),
         ],
         body: to_text(
-            "Herdr File Viewer\n\
+            "File Viewer\n\
              A git-aware, read-only file viewer\n\
              \n\
-             github.com/smarzban/herdr-file-viewer\n\
+             github.com/smarzban/file-viewer\n\
              \n\
              v1.13.0 · Up to date\n\
              MIT License\n\
@@ -3555,7 +3555,7 @@ fn help_overlay_indicates_active_section_and_shows_footer_hints() {
     );
     // The active body (About) is shown — its top line is the display title.
     assert!(
-        out.contains("Herdr File Viewer"),
+        out.contains("File Viewer"),
         "the active section's body is drawn\n{out}"
     );
     // The two-column layout is still underneath (AC-1 — partial overlay).
@@ -3577,7 +3577,7 @@ fn help_whats_new_body_preserves_the_controllers_composed_document_order() {
             "SPOTLIGHT-FIRST\n\n\
              DETAILS-SECOND\n\
              To install this update, run:\n\n\
-                 herdr plugin install smarzban/herdr-file-viewer\n\n\
+                 herdr plugin install smarzban/file-viewer\n\n\
              EMBEDDED-THIRD",
         ),
         scroll: 0,
@@ -3594,7 +3594,7 @@ fn help_whats_new_body_preserves_the_controllers_composed_document_order() {
         "the Help body stays in controller-composed order:\n{output}"
     );
     assert!(
-        output.contains("herdr plugin install smarzban/herdr-file-viewer"),
+        output.contains("herdr plugin install smarzban/file-viewer"),
         "the fixed install command is displayed as body text:\n{output}"
     );
 }
@@ -3649,7 +3649,7 @@ fn help_overlay_snapshot() {
 // Without this, the bottom of a long (wrapping) changelog is unreachable and the bar is mis-sized.
 #[test]
 fn geometry_help_body_rows_counts_wrapped_rows_and_triggers_scrollbar() {
-    use herdr_file_viewer::presenter::geometry;
+    use file_viewer::presenter::geometry;
     use ratatui::layout::Rect;
 
     // Four raw lines, each ~300 cols of space-separated words → each wraps to several rows at the
@@ -3708,7 +3708,7 @@ fn geometry_help_body_rows_counts_wrapped_rows_and_triggers_scrollbar() {
 // (post-gutter) measurement — i.e. clamping reaches the true last wrapped row.
 #[test]
 fn geometry_help_body_rows_measured_at_post_gutter_width() {
-    use herdr_file_viewer::presenter::geometry;
+    use file_viewer::presenter::geometry;
     use ratatui::layout::Rect;
 
     // A 100-wide frame ⇒ help popup inner width 72; once the vbar gutter is reserved the body draws
@@ -3772,7 +3772,7 @@ fn geometry_help_body_rows_measured_at_post_gutter_width() {
 // sits inside its reported rect; also assert the ACTIVE tab's REVERSED cell falls in its rect.
 #[test]
 fn help_tab_rects_agree_with_drawn_tab_positions() {
-    use herdr_file_viewer::presenter::geometry;
+    use file_viewer::presenter::geometry;
     use ratatui::layout::{Position, Rect};
     use ratatui::style::Modifier;
 
@@ -3986,7 +3986,7 @@ fn annotation_content_state(
 
 #[test]
 fn annotation_tree_markers_preserve_git_width_foregrounds_and_selection_style() {
-    use herdr_file_viewer::presenter::geometry;
+    use file_viewer::presenter::geometry;
     use ratatui::layout::Rect;
     use ratatui::style::{Color, Modifier};
 
@@ -4112,10 +4112,9 @@ fn annotation_source_ranges_preserve_text_syntax_foreground_and_ignore_file_or_s
     assert_eq!(buf.cell((beta_x, beta_y)).unwrap().bg, Color::DarkGray);
     let (delta_x, delta_y) = find_cell(&buf, "delta");
     assert_eq!(buf.cell((delta_x, delta_y)).unwrap().bg, Color::Reset);
-    let text =
-        herdr_file_viewer::presenter::geometry(ratatui::layout::Rect::new(0, 0, 40, 9), &state)
-            .content_inner
-            .unwrap();
+    let text = file_viewer::presenter::geometry(ratatui::layout::Rect::new(0, 0, 40, 9), &state)
+        .content_inner
+        .unwrap();
     let blank_y = text.y + 2;
     let blank_cells = (text.x..text.x + text.width)
         .filter(|&x| buf.cell((x, blank_y)).unwrap().bg == Color::DarkGray)
@@ -4133,7 +4132,7 @@ fn annotation_source_ranges_preserve_text_syntax_foreground_and_ignore_file_or_s
 
 #[test]
 fn annotation_blank_line_cell_tracks_horizontal_vertical_and_wrapped_rows_boundedly() {
-    use herdr_file_viewer::presenter::geometry;
+    use file_viewer::presenter::geometry;
     use ratatui::layout::Rect;
     use ratatui::style::Color;
     use ratatui::text::Line;
@@ -4232,7 +4231,7 @@ fn annotation_blank_line_cell_tracks_horizontal_vertical_and_wrapped_rows_bounde
 
 #[test]
 fn annotation_blank_lines_compose_exact_line_select_and_ambient_styles() {
-    use herdr_file_viewer::presenter::geometry;
+    use file_viewer::presenter::geometry;
     use ratatui::layout::Rect;
     use ratatui::style::{Color, Modifier};
     use ratatui::text::Line;
@@ -4281,7 +4280,7 @@ fn annotation_blank_lines_compose_exact_line_select_and_ambient_styles() {
 
 #[test]
 fn annotation_nonblank_active_overlays_have_exact_precedence_and_preserve_wrapped_backgrounds() {
-    use herdr_file_viewer::presenter::geometry;
+    use file_viewer::presenter::geometry;
     use ratatui::layout::Rect;
     use ratatui::style::{Color, Modifier};
     use ratatui::text::Line;
@@ -4378,7 +4377,7 @@ fn annotation_nonblank_active_overlays_have_exact_precedence_and_preserve_wrappe
 
 #[test]
 fn annotation_active_overlay_branches_keep_line_select_and_ambient_ahead_of_search() {
-    use herdr_file_viewer::presenter::geometry;
+    use file_viewer::presenter::geometry;
     use ratatui::layout::Rect;
     use ratatui::style::{Color, Modifier};
     use ratatui::text::Line;
@@ -4666,7 +4665,7 @@ fn annotation_count_chip_is_omitted_when_it_would_overlap_help() {
 
 #[test]
 fn annotation_overlays_add_no_hit_test_geometry() {
-    use herdr_file_viewer::presenter::geometry;
+    use file_viewer::presenter::geometry;
     use ratatui::layout::Rect;
 
     let area = Rect::new(0, 0, 100, 18);

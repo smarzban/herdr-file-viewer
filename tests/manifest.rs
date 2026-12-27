@@ -38,7 +38,7 @@ fn declares_split_pane_launching_the_release_binary() {
         "AC-17: the pane must declare placement = \"split\""
     );
     assert!(
-        m.contains(r#"command = ["./target/release/herdr-file-viewer"]"#),
+        m.contains(r#"command = ["./target/release/file-viewer"]"#),
         "AC-17: the pane command must launch the release binary"
     );
 }
@@ -56,7 +56,7 @@ fn declares_no_windows_pane_entry() {
         "there must be no Windows pane entry (absolute-spawn launcher, not a manifest pane): {m}"
     );
     assert!(
-        !m.contains("herdr-file-viewer.exe\"]"),
+        !m.contains("file-viewer.exe\"]"),
         "no [[panes]] command should name the .exe (the launcher spawns it by absolute path): {m}"
     );
 }
@@ -194,7 +194,7 @@ fn declares_the_root_picker_popup_and_its_action() {
         .expect("a root-picker [[panes]] entry");
     assert!(pane.contains(r#"placement = "popup""#), "{pane}");
     assert!(
-        pane.contains(r#"command = ["./target/release/herdr-file-viewer", "--pick-root"]"#),
+        pane.contains(r#"command = ["./target/release/file-viewer", "--pick-root"]"#),
         "{pane}"
     );
     assert!(pane.contains(r#"platforms = ["linux", "macos"]"#), "{pane}");

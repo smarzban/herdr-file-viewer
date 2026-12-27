@@ -1,13 +1,13 @@
 # Contributing
 
-Thanks for your interest in herdr-file-viewer. Bug reports, feature requests, and pull requests are
+Thanks for your interest in file-viewer. Bug reports, feature requests, and pull requests are
 welcome.
 
 ## Reporting bugs & requesting features
 
-[Open an issue](https://github.com/smarzban/herdr-file-viewer/issues) with the **bug report** or
-**feature request** template. For a bug, include the plugin version from the `?` overlay's About
-section and your herdr version.
+[Open an issue](https://github.com/smarzban/file-viewer/issues) with the **bug report** or
+**feature request** template. For a bug, include the version from the `?` overlay's About
+section and your terminal host version (Rex, herdr, or standalone terminal).
 
 ## Development setup
 
