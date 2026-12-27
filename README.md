@@ -121,7 +121,7 @@ See [docs/keys.md](docs/keys.md) for every binding and mouse gesture, and [docs/
 - **CLI flags and environment variables**:
   - `file-viewer --open <path>[:line[-end]]` (or `FILE_VIEWER_OPEN=<target>`, legacy `HERDR_FILE_VIEWER_OPEN`) opens the TUI directly on that file or line and blocks until the user closes it.
   - `FILE_VIEWER_ROOT=<abs-dir>` (legacy `HERDR_FILE_VIEWER_ROOT`) sets the viewed root explicitly.
-  - Non-interactive helper subcommands exit immediately without waiting for input: `file-viewer --print-root <dir>` prints the resolved canonical root (exit 0, or exit 2 if `<dir>` is missing), `file-viewer --open-direction` prints `right` or `down` (exit 0), and `file-viewer setup rex --check` prints `bound` or `unbound` (exit 0).
+  - Non-interactive helper subcommands exit immediately without waiting for input: `file-viewer --print-root <dir>` prints the resolved root (canonicalized when it exists; exit 0, or exit 2 if the `<dir>` argument is omitted or empty), `file-viewer --open-direction` prints `right` or `down` (exit 0), and `file-viewer setup rex --check` prints `bound` or `unbound` (exit 0).
 - **Opening a target pane from an agent**:
   - In **Rex**: `rex split --shell=none --label Files --env "FILE_VIEWER_ROOT=$repo" --env "FILE_VIEWER_OPEN=src/app.rs:42" -- file-viewer`
   - In **herdr**: `herdr plugin pane open --plugin herdr-file-viewer --entrypoint file-viewer --placement split --direction right --focus --env "FILE_VIEWER_OPEN=src/app.rs:42"` (pass `--env "FILE_VIEWER_ROOT=$repo"` when needed; never pass `--cwd`).
