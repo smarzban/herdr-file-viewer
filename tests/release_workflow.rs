@@ -131,11 +131,17 @@ fn generates_validates_and_atomically_publishes_release_with_homebrew_formula() 
     let upload_pos = publish
         .find("gh release upload")
         .expect("publish job must upload release/*");
+    let created_guard_pos = publish
+        .find(r#"if [ "$created_draft" = 1 ]; then"#)
+        .expect("publish job must only undraft releases created by this run");
     let undraft_pos = publish
         .find("--draft=false")
         .expect("publish job must publish the release (--draft=false) only after upload completes");
     assert!(
-        ruby_pos < draft_create_pos && draft_create_pos < upload_pos && upload_pos < undraft_pos,
-        "publish job must validate formula, create draft, upload all assets, then undraft"
+        ruby_pos < draft_create_pos
+            && draft_create_pos < upload_pos
+            && upload_pos < created_guard_pos
+            && created_guard_pos < undraft_pos,
+        "publish job must validate formula, create draft, upload all assets, then conditionally undraft"
     );
 }

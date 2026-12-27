@@ -125,10 +125,16 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          # Create as a draft first so `/releases/latest` never points at a release before all
-          # binaries, SHA256SUMS, COMMIT, and file-viewer.rb finish uploading.
+          # Create new releases as a draft first so `/releases/latest` never points at a release
+          # before all binaries, SHA256SUMS, COMMIT, and file-viewer.rb finish uploading. Only
+          # undraft when this run created the draft, so a maintainer's pre-existing draft stays
+          # unpublished until they approve it.
+          created_draft=0
           if ! gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release create "$GITHUB_REF_NAME" --draft --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes
+            created_draft=1
           fi
           gh release upload "$GITHUB_REF_NAME" release/* --clobber --repo "$GITHUB_REPOSITORY"
-          gh release edit "$GITHUB_REF_NAME" --draft=false --repo "$GITHUB_REPOSITORY"
+          if [ "$created_draft" = 1 ]; then
+            gh release edit "$GITHUB_REF_NAME" --draft=false --repo "$GITHUB_REPOSITORY"
+          fi
