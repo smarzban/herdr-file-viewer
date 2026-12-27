@@ -436,6 +436,8 @@ mod windows_launcher {
                 "$p = & $env:HERDR_BIN_PATH pane list 2>$null; ",
                 "$ec = $LASTEXITCODE; ",
                 "$txt = ($p -join \"`n\"); ",
+                "$rawFile = [System.IO.File]::ReadAllText($env:HERDR_PANES_FILE, $Utf8NoBom).Trim(); ",
+                "$same = ($txt -eq $rawFile); ",
                 "$b = $Utf8NoBom.GetBytes($txt); ",
                 "$hexHead = [BitConverter]::ToString($b, 0, [Math]::Min(24, $b.Length)); ",
                 "$hexTail = [BitConverter]::ToString($b, [Math]::Max(0, $b.Length - 16), [Math]::Min(16, $b.Length)); ",
@@ -452,13 +454,13 @@ mod windows_launcher {
                 "  $pr1.StandardInput.Close(); ",
                 "  $o1 = $pr1.StandardOutput.ReadToEnd().Trim(); ",
                 "  $pr1.WaitForExit(); ",
-                "  \"$($pr1.ExitCode):$o1\" ",
-                "} catch { \"ERR:$_\" }; ",
+                "  \"$($pr1.ExitCode)/$o1\" ",
+                "} catch { \"ERR/$_\" }; ",
                 "$pipeRes = try { ",
                 "  $OutputEncoding = $Utf8NoBom; ",
                 "  $po = ($txt | & $env:DIAG_VIEWER --launch-decision | Out-String).Trim(); ",
-                "  \"$LASTEXITCODE:$po\" ",
-                "} catch { \"ERR:$_\" }; ",
+                "  \"$($LASTEXITCODE)/$po\" ",
+                "} catch { \"ERR/$_\" }; ",
                 "$echoRes = try { ",
                 "  $psi2 = New-Object System.Diagnostics.ProcessStartInfo; ",
                 "  $psi2.FileName = 'cmd.exe'; ",
@@ -472,9 +474,9 @@ mod windows_launcher {
                 "  $pr2.StandardInput.BaseStream.Close(); ",
                 "  $eo = $pr2.StandardOutput.ReadToEnd().Trim(); ",
                 "  $pr2.WaitForExit(); ",
-                "  \"$($pr2.ExitCode):len=$($eo.Length):$($eo.Substring(0,[Math]::Min(32,$eo.Length)))\" ",
-                "} catch { \"ERR:$_\" }; ",
-                "\"LIST_EC=$ec TXT_LEN=$($txt.Length) B_LEN=$($b.Length) HEAD=$hexHead TAIL=$hexTail SI=$siRes PIPE=$pipeRes ECHO=$echoRes\""
+                "  \"$($pr2.ExitCode)/len=$($eo.Length)/$($eo.Substring(0,[Math]::Min(32,$eo.Length)))\" ",
+                "} catch { \"ERR/$_\" }; ",
+                "\"LIST_EC=$ec SAME=$same TXT_LEN=$($txt.Length) B_LEN=$($b.Length) HEAD=$hexHead TAIL=$hexTail SI=$siRes PIPE=$pipeRes ECHO=$echoRes\""
             );
             let diag = Command::new("powershell.exe")
                 .args(["-NoProfile", "-Command", diag_script])
