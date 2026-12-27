@@ -27,7 +27,7 @@ $ErrorActionPreference = 'Continue'
 # PowerShell 5.1 otherwise decodes herdr's UTF-8 JSON with the legacy console code page;
 # non-ASCII pane titles or paths can corrupt the JSON and trigger the plugin-root fallback.
 $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-[Console]::OutputEncoding = $Utf8NoBom
+try { [Console]::OutputEncoding = $Utf8NoBom } catch {}
 $OutputEncoding = $Utf8NoBom
 
 $HerdrBin = if ($env:HERDR_BIN_PATH) { $env:HERDR_BIN_PATH } else { 'herdr' }
@@ -109,14 +109,41 @@ function Open-Pane {
     exit 0
 }
 
+function Get-LaunchDecision([string]$Json) {
+    $p = $null
+    try {
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $ViewerBin
+        $psi.Arguments = '--launch-decision'
+        $psi.UseShellExecute = $false
+        $psi.RedirectStandardInput = $true
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $psi.StandardOutputEncoding = $Utf8NoBom
+        $p = [System.Diagnostics.Process]::Start($psi)
+        $p.BeginErrorReadLine()
+        $writer = New-Object System.IO.StreamWriter($p.StandardInput.BaseStream, $Utf8NoBom)
+        try {
+            $writer.Write($Json)
+        } finally {
+            $writer.Close()
+        }
+        $out = $p.StandardOutput.ReadToEnd()
+        $p.WaitForExit()
+        if ($p.ExitCode -eq 0 -and $out) { return $out.Trim() }
+    } catch {} finally {
+        if ($p) { $p.Dispose() }
+    }
+    return 'OPEN'
+}
+
 $Decision = 'OPEN'
 if (Test-Path $ViewerBin) {
     $panes = & $HerdrBin pane list 2>$null
     if ($LASTEXITCODE -ne 0) { $panes = $null }
     if ($panes) {
         $panesText = ($panes -join "`n")
-        $Decision = ($panesText | & $ViewerBin --launch-decision 2>$null | Out-String).Trim()
-        if ($LASTEXITCODE -ne 0 -or -not $Decision) { $Decision = 'OPEN' }
+        $Decision = Get-LaunchDecision $panesText
     }
 }
 

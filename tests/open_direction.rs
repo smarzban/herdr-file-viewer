@@ -399,15 +399,36 @@ mod windows_launcher {
             String::from_utf8_lossy(&focus_out.stderr)
         );
         let focus_calls = std::fs::read_to_string(&capture).expect("read focus calls");
-        assert!(
-            focus_calls
+        if !(focus_calls
+            .lines()
+            .any(|l| l.trim() == "pane zoom w1:p2 --on")
+            && focus_calls
                 .lines()
-                .any(|l| l.trim() == "pane zoom w1:p2 --on")
-                && focus_calls
-                    .lines()
-                    .any(|l| l.trim() == "pane zoom w1:p2 --off"),
-            "Windows split launcher must focus existing Files pane w1:p2:\n{focus_calls}"
-        );
+                .any(|l| l.trim() == "pane zoom w1:p2 --off"))
+        {
+            let diag = Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-Command",
+                    "$p = & $env:HERDR_BIN_PATH pane list 2>$null; \"EXIT=$LASTEXITCODE LEN=$($p.Length) RAW=$($p -join '|')\"",
+                ])
+                .env("HERDR_BIN_PATH", &fake_herdr)
+                .env("HERDR_CAPTURE", &capture)
+                .env("HERDR_PANES_FILE", &panes_file)
+                .output()
+                .ok()
+                .map(|o| {
+                    format!(
+                        "diag_stdout={} diag_stderr={}",
+                        String::from_utf8_lossy(&o.stdout),
+                        String::from_utf8_lossy(&o.stderr)
+                    )
+                })
+                .unwrap_or_default();
+            panic!(
+                "Windows split launcher must focus existing Files pane w1:p2 ({diag}):\n{focus_calls}"
+            );
+        }
         assert!(
             !focus_calls.contains("pane split"),
             "Windows split launcher must not open a duplicate split when focusing:\n{focus_calls}"
