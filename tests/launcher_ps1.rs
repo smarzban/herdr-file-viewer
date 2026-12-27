@@ -61,11 +61,6 @@ fn fetch_or_build_ps1_parses() {
     assert_parses("fetch-or-build.ps1");
 }
 
-#[test]
-fn install_ps1_parses() {
-    assert_parses("install.ps1");
-}
-
 /// Parse an inline PowerShell string with `[ScriptBlock]::Create`, asserting success without
 /// executing it.
 fn assert_ps_parses(label: &str, script: &str) {

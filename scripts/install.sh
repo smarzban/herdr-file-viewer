@@ -132,5 +132,7 @@ esac
 
 printf '\nNext steps:\n'
 printf '  file-viewer              # open in the current terminal\n'
-printf '  file-viewer setup rex    # register Rex terminal actions and shortcuts\n'
+if [ "$asset" != "$legacy_asset" ]; then
+  printf '  file-viewer setup rex    # register Rex terminal actions and shortcuts\n'
+fi
 printf '  brew install glow git-delta bat   # optional renderers (macOS/Linuxbrew)\n'

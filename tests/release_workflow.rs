@@ -94,12 +94,48 @@ fn publishes_a_commit_marker() {
 }
 
 #[test]
-fn generates_and_validates_the_homebrew_formula() {
+fn generates_validates_and_atomically_publishes_release_with_homebrew_formula() {
     let w = workflow();
+    let (_, publish) = w
+        .split_once("\n  publish:")
+        .expect("release workflow must have a publish job");
+
+    let checkout_pos = publish.find("actions/checkout@").expect(
+        "publish job must checkout the tagged repo to run scripts/render-homebrew-formula.sh",
+    );
+    let download_pos = publish
+        .find("actions/download-artifact@")
+        .expect("publish job must download build artifacts");
     assert!(
-        w.contains("scripts/render-homebrew-formula.sh")
-            && w.contains("release/file-viewer.rb")
-            && w.contains("ruby -c release/file-viewer.rb"),
-        "release must generate and syntax-check release/file-viewer.rb for smarzban/homebrew-tap"
+        checkout_pos < download_pos,
+        "publish job must checkout before downloading artifacts so checkout does not wipe artifacts"
+    );
+
+    let sums_pos = publish
+        .find("release/SHA256SUMS")
+        .expect("publish job must assemble release/SHA256SUMS");
+    let render_pos = publish
+        .find("sh scripts/render-homebrew-formula.sh")
+        .expect("publish job must invoke scripts/render-homebrew-formula.sh");
+    let ruby_pos = publish
+        .find("ruby -c release/file-viewer.rb")
+        .expect("publish job must syntax-check release/file-viewer.rb with ruby -c");
+    assert!(
+        sums_pos < render_pos && render_pos < ruby_pos,
+        "publish job must assemble SHA256SUMS, render file-viewer.rb, then run ruby -c"
+    );
+
+    let draft_create_pos = publish
+        .find("--draft ")
+        .expect("publish job must create new releases as --draft before uploading assets");
+    let upload_pos = publish
+        .find("gh release upload")
+        .expect("publish job must upload release/*");
+    let undraft_pos = publish
+        .find("--draft=false")
+        .expect("publish job must publish the release (--draft=false) only after upload completes");
+    assert!(
+        ruby_pos < draft_create_pos && draft_create_pos < upload_pos && upload_pos < undraft_pos,
+        "publish job must validate formula, create draft, upload all assets, then undraft"
     );
 }
