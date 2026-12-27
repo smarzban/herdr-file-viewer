@@ -18,11 +18,14 @@ Requires **Rex API revision 10 or newer** (tested on Rex 1.0.1 / API revision 31
 
 ## Quick setup
 
-Install `file-viewer` (no Rust toolchain required on macOS arm64/x86_64 or Linux x86_64), then
-register Rex actions and shortcuts:
+Install `file-viewer` via Homebrew (macOS / Linux) or the standalone installer (no Rust toolchain
+required on macOS arm64/x86_64 or Linux x86_64), then register Rex actions and shortcuts:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/smarzban/file-viewer/main/scripts/install.sh | sh
+brew install smarzban/tap/file-viewer
+# or without Homebrew:
+# curl -fsSL https://raw.githubusercontent.com/smarzban/file-viewer/main/scripts/install.sh | sh
+
 file-viewer setup rex
 ```
 

@@ -36,7 +36,13 @@ A git-aware, read-only terminal file viewer for Rex, herdr, and standalone termi
 
 ### Standalone (any terminal)
 
-No Rust toolchain required — install the SHA-256-verified prebuilt binary (macOS arm64/x86_64, Linux x86_64):
+No Rust toolchain required — install via Homebrew (macOS & Linux):
+
+```bash
+brew install smarzban/tap/file-viewer
+```
+
+Or use the SHA-256-verified standalone installer (macOS arm64/x86_64, Linux x86_64):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/smarzban/file-viewer/main/scripts/install.sh | sh
@@ -58,7 +64,7 @@ Then run `file-viewer` in any directory. The TUI opens with the repository tree 
 
 ### Rex terminal
 
-Requires Rex API revision 10 or newer (tested on Rex 1.0.1). Install `file-viewer` using the one-liner above, then register Rex actions and shortcuts:
+Requires Rex API revision 10 or newer (tested on Rex 1.0.1). Install `file-viewer` using Homebrew or one of the installers above, then register Rex actions and shortcuts:
 
 ```bash
 file-viewer setup rex

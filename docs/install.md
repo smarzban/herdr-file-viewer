@@ -20,8 +20,15 @@ See [external renderers](renderers.md).
 > prebuilt: an unsupported platform, or a declared version that hasn't been released yet. The install
 > command is the same either way.
 
-**Install standalone / for [Rex terminal](rex.md) (no Rust required).** The installer scripts
-download a SHA-256-verified prebuilt binary over HTTPS/TLS 1.2 without requiring `sudo`:
+**Install standalone / for [Rex terminal](rex.md) (no Rust required).** On macOS and Linux,
+install via Homebrew:
+
+```bash
+brew install smarzban/tap/file-viewer
+```
+
+Or use the standalone installer scripts, which download a SHA-256-verified prebuilt binary over
+HTTPS/TLS 1.2 without requiring Homebrew or `sudo`:
 
 ```bash
 # macOS (arm64 / x86_64) and Linux (x86_64) — installs to ~/.local/bin/file-viewer:
@@ -31,7 +38,7 @@ curl -fsSL https://raw.githubusercontent.com/smarzban/file-viewer/main/scripts/i
 file-viewer setup rex
 
 # optional: pin a specific release tag or choose an absolute install directory:
-FILE_VIEWER_VERSION=v1.18.0 FILE_VIEWER_INSTALL_DIR=/usr/local/bin \
+FILE_VIEWER_VERSION=v2.0.0 FILE_VIEWER_INSTALL_DIR=/usr/local/bin \
   sh -c "$(curl -fsSL https://raw.githubusercontent.com/smarzban/file-viewer/main/scripts/install.sh)"
 ```
 
@@ -43,8 +50,7 @@ irm https://raw.githubusercontent.com/smarzban/file-viewer/main/scripts/install.
 
 Both installers honor `FILE_VIEWER_VERSION=vX.Y.Z` and `FILE_VIEWER_INSTALL_DIR=<abs-path>`, refuse
 symlink or directory destinations, and leave any existing installation untouched on a checksum
-mismatch. Releases also publish a version-pinned Homebrew formula (`file-viewer.rb`) for
-`smarzban/homebrew-tap`.
+mismatch.
 
 On platforms without a prebuilt binary (for example Linux ARM64), build from source with Rust 1.96+:
 
@@ -87,10 +93,17 @@ so two quick steps remain:
 
 ## Updating
 
-herdr has no plugin auto-update. An advisory status row can point to `?` for release details.
-Installation remains manual: re-run the install yourself to get the latest:
+Updates are manual. An advisory status row can point to `?` for release details; re-run your
+installer to get the latest:
 
 ```bash
+# Homebrew:
+brew upgrade smarzban/tap/file-viewer
+
+# standalone installer:
+curl -fsSL https://raw.githubusercontent.com/smarzban/file-viewer/main/scripts/install.sh | sh
+
+# herdr:
 herdr plugin install smarzban/file-viewer
 ```
 
