@@ -57,7 +57,7 @@ if [ -z "$version" ]; then
   esac
 fi
 printf '%s\n' "$version" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' \
-  || fail 'FILE_VIEWER_VERSION must be a public release tag such as v1.19.0'
+  || fail 'FILE_VIEWER_VERSION must be a public release tag such as v2.0.0'
 
 install_dir=${FILE_VIEWER_INSTALL_DIR:-${HOME:?HOME is required}/.local/bin}
 case "$install_dir" in

@@ -27,7 +27,7 @@ download a SHA-256-verified prebuilt binary over HTTPS/TLS 1.2 without requiring
 # macOS (arm64 / x86_64) and Linux (x86_64) — installs to ~/.local/bin/file-viewer:
 curl -fsSL https://raw.githubusercontent.com/smarzban/file-viewer/main/scripts/install.sh | sh
 
-# then, if you use Rex terminal, register actions & shortcuts (requires v1.19.0+):
+# then, if you use Rex terminal, register actions & shortcuts (requires v2.0.0+):
 file-viewer setup rex
 
 # optional: pin a specific release tag or choose an absolute install directory:

@@ -28,7 +28,7 @@ Usage:
   powershell -NoProfile -ExecutionPolicy Bypass -File install.ps1 [-Help]
 
 Environment:
-  FILE_VIEWER_VERSION       Install a specific public release tag such as v1.19.0 (default: latest stable release)
+  FILE_VIEWER_VERSION       Install a specific public release tag such as v2.0.0 (default: latest stable release)
   FILE_VIEWER_INSTALL_DIR   Absolute install directory (default: %LOCALAPPDATA%\Programs\file-viewer\bin)
 '@ | Write-Output
         return
@@ -126,7 +126,7 @@ Environment:
         $Version = Resolve-LatestVersion $RepoUrl
     }
     if ($Version -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') {
-        Fail 'FILE_VIEWER_VERSION must be a public release tag such as v1.19.0'
+        Fail 'FILE_VIEWER_VERSION must be a public release tag such as v2.0.0'
     }
 
     if ($env:FILE_VIEWER_INSTALL_DIR) {
