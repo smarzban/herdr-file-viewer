@@ -735,20 +735,27 @@ mod windows_installers {
         repo_root().join("scripts/install.ps1")
     }
 
+    /// Hex SHA-256 of a file via the built-in `certutil` (matches `tests/fetch_or_build.rs` and
+    /// avoids `Get-FileHash` module-loading failures under restricted PowerShell policies).
     fn sha256_ps(path: &Path) -> String {
-        let quoted = path.display().to_string().replace('\'', "''");
-        let out = Command::new("powershell.exe")
-            .args([
-                "-NoProfile",
-                "-Command",
-                &format!(
-                    "(Get-FileHash -Algorithm SHA256 -LiteralPath '{quoted}').Hash.ToLowerInvariant()"
-                ),
-            ])
+        let out = Command::new("certutil")
+            .args(["-hashfile"])
+            .arg(path)
+            .arg("SHA256")
             .output()
-            .expect("compute sha256");
-        assert!(out.status.success(), "Get-FileHash failed");
-        String::from_utf8_lossy(&out.stdout).trim().to_string()
+            .expect("certutil is available on every Windows host");
+        assert!(
+            out.status.success(),
+            "certutil -hashfile failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::trim)
+            .find(|l| l.len() == 64 && l.bytes().all(|b| b.is_ascii_hexdigit()))
+            .expect("certutil prints the 64-hex-char digest line")
+            .to_lowercase()
     }
 
     #[derive(Clone, Copy)]

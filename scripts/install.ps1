@@ -40,7 +40,7 @@ Environment:
 
     function Get-FvSha256Hex([string]$Path) {
         try {
-            return (Get-FileHash -Algorithm SHA256 -Path $Path -ErrorAction Stop).Hash.ToLowerInvariant()
+            return (Get-FileHash -Algorithm SHA256 -LiteralPath $Path -ErrorAction Stop).Hash.ToLowerInvariant()
         } catch {
             try {
                 $out = & certutil -hashfile $Path SHA256 2>$null
@@ -48,7 +48,7 @@ Environment:
                 return $null
             }
             if ($LASTEXITCODE -ne 0 -or -not $out) { return $null }
-            $hashLine = $out | Where-Object { $_ -match '^[0-9a-fA-F]{64}$' } | Select-Object -First 1
+            $hashLine = $out | Where-Object { $_.Trim() -match '^[0-9a-fA-F]{64}$' } | Select-Object -First 1
             if ($hashLine) { return $hashLine.Trim().ToLowerInvariant() }
             return $null
         }
