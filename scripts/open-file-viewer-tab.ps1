@@ -84,29 +84,45 @@ function Open-Tab {
 }
 
 function Get-LaunchDecisionTab([string]$Json) {
-    $p = $null
+    # PowerShell 5.1 (.NET Framework 4.8) pipe redirection into file-viewer.exe yields an empty
+    # stdin read when the launcher runs headless (as under herdr); file redirection via
+    # Start-Process delivers the UTF-8 JSON reliably (verified on Windows CI).
+    $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ('fv-launch-' + [System.Guid]::NewGuid().ToString('N'))
+    $createdDir = $false
+    $sp = $null
     try {
-        $psi = New-Object System.Diagnostics.ProcessStartInfo
-        $psi.FileName = $ViewerBin
-        $psi.Arguments = '--launch-decision-tab'
-        $psi.UseShellExecute = $false
-        $psi.CreateNoWindow = $true
-        $psi.RedirectStandardInput = $true
-        $psi.RedirectStandardOutput = $true
-        $psi.RedirectStandardError = $true
-        $psi.StandardOutputEncoding = $Utf8NoBom
-        $psi.StandardErrorEncoding = $Utf8NoBom
-        $p = [System.Diagnostics.Process]::Start($psi)
-        $p.BeginErrorReadLine()
-        $bytes = $Utf8NoBom.GetBytes($Json)
-        $p.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length)
-        $p.StandardInput.BaseStream.Flush()
-        $p.StandardInput.BaseStream.Close()
-        $out = $p.StandardOutput.ReadToEnd()
-        $p.WaitForExit()
-        if ($p.ExitCode -eq 0 -and $out) { return $out.Trim() }
+        [void](New-Item -ItemType Directory -Path $tmpDir -ErrorAction Stop)
+        $createdDir = $true
+        $inFile = Join-Path $tmpDir 'in.json'
+        $outFile = Join-Path $tmpDir 'out.txt'
+        $errFile = Join-Path $tmpDir 'err.txt'
+        $fs = [System.IO.File]::Open($inFile, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+        try {
+            $bytes = $Utf8NoBom.GetBytes($Json)
+            $fs.Write($bytes, 0, $bytes.Length)
+        } finally {
+            $fs.Dispose()
+        }
+        $spArgs = @{
+            FilePath               = $ViewerBin
+            ArgumentList           = @('--launch-decision-tab')
+            RedirectStandardInput  = $inFile
+            RedirectStandardOutput = $outFile
+            RedirectStandardError  = $errFile
+            NoNewWindow            = $true
+            Wait                   = $true
+            PassThru               = $true
+        }
+        $sp = Start-Process @spArgs
+        if ($sp -and $sp.ExitCode -eq 0 -and (Test-Path -LiteralPath $outFile)) {
+            $out = [System.IO.File]::ReadAllText($outFile, $Utf8NoBom).Trim()
+            if ($out) { return $out }
+        }
     } catch {} finally {
-        if ($p) { $p.Dispose() }
+        if ($sp) { $sp.Dispose() }
+        if ($createdDir -and (Test-Path -LiteralPath $tmpDir)) {
+            Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
     }
     return 'OPEN'
 }
