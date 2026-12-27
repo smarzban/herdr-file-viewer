@@ -406,15 +406,38 @@ mod windows_launcher {
                 .lines()
                 .any(|l| l.trim() == "pane zoom w1:p2 --off"))
         {
+            let diag_script = concat!(
+                "$ErrorActionPreference = 'Stop'; ",
+                "$Utf8NoBom = New-Object System.Text.UTF8Encoding($false); ",
+                "$p = & $env:HERDR_BIN_PATH pane list 2>$null; ",
+                "$ec = $LASTEXITCODE; ",
+                "$txt = ($p -join \"`n\"); ",
+                "$psi = New-Object System.Diagnostics.ProcessStartInfo; ",
+                "$psi.FileName = $env:DIAG_VIEWER; ",
+                "$psi.Arguments = '--launch-decision'; ",
+                "$psi.UseShellExecute = $false; ",
+                "$psi.CreateNoWindow = $true; ",
+                "$psi.RedirectStandardInput = $true; ",
+                "$psi.RedirectStandardOutput = $true; ",
+                "$psi.RedirectStandardError = $true; ",
+                "$psi.StandardOutputEncoding = $Utf8NoBom; ",
+                "$psi.StandardErrorEncoding = $Utf8NoBom; ",
+                "$pr = [System.Diagnostics.Process]::Start($psi); ",
+                "$pr.BeginErrorReadLine(); ",
+                "$b = $Utf8NoBom.GetBytes($txt); ",
+                "$pr.StandardInput.BaseStream.Write($b, 0, $b.Length); ",
+                "$pr.StandardInput.BaseStream.Flush(); ",
+                "$pr.StandardInput.BaseStream.Close(); ",
+                "$out = $pr.StandardOutput.ReadToEnd(); ",
+                "$pr.WaitForExit(); ",
+                "\"LIST_EC=$ec TXT_LEN=$($txt.Length) DEC_EC=$($pr.ExitCode) DEC_OUT=$($out.Trim())\""
+            );
             let diag = Command::new("powershell.exe")
-                .args([
-                    "-NoProfile",
-                    "-Command",
-                    "$p = & $env:HERDR_BIN_PATH pane list 2>$null; \"EXIT=$LASTEXITCODE LEN=$($p.Length) RAW=$($p -join '|')\"",
-                ])
+                .args(["-NoProfile", "-Command", diag_script])
                 .env("HERDR_BIN_PATH", &fake_herdr)
                 .env("HERDR_CAPTURE", &capture)
                 .env("HERDR_PANES_FILE", &panes_file)
+                .env("DIAG_VIEWER", release_dir.join("file-viewer.exe"))
                 .output()
                 .ok()
                 .map(|o| {

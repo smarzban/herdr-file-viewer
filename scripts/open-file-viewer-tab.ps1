@@ -90,18 +90,18 @@ function Get-LaunchDecisionTab([string]$Json) {
         $psi.FileName = $ViewerBin
         $psi.Arguments = '--launch-decision-tab'
         $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
         $psi.RedirectStandardInput = $true
         $psi.RedirectStandardOutput = $true
         $psi.RedirectStandardError = $true
         $psi.StandardOutputEncoding = $Utf8NoBom
+        $psi.StandardErrorEncoding = $Utf8NoBom
         $p = [System.Diagnostics.Process]::Start($psi)
         $p.BeginErrorReadLine()
-        $writer = New-Object System.IO.StreamWriter($p.StandardInput.BaseStream, $Utf8NoBom)
-        try {
-            $writer.Write($Json)
-        } finally {
-            $writer.Close()
-        }
+        $bytes = $Utf8NoBom.GetBytes($Json)
+        $p.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length)
+        $p.StandardInput.BaseStream.Flush()
+        $p.StandardInput.BaseStream.Close()
         $out = $p.StandardOutput.ReadToEnd()
         $p.WaitForExit()
         if ($p.ExitCode -eq 0 -and $out) { return $out.Trim() }
