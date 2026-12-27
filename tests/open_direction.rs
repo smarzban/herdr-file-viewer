@@ -430,53 +430,40 @@ mod windows_launcher {
                     Err(e) => format!("wait_err={e}"),
                 }
             })();
+            let diag_out = temp.path().join("diag-startproc-out.txt");
             let diag_script = concat!(
                 "$ErrorActionPreference = 'Stop'; ",
                 "$Utf8NoBom = New-Object System.Text.UTF8Encoding($false); ",
                 "$p = & $env:HERDR_BIN_PATH pane list 2>$null; ",
-                "$ec = $LASTEXITCODE; ",
                 "$txt = ($p -join \"`n\"); ",
-                "$rawFile = [System.IO.File]::ReadAllText($env:HERDR_PANES_FILE, $Utf8NoBom).Trim(); ",
-                "$same = ($txt -eq $rawFile); ",
-                "$b = $Utf8NoBom.GetBytes($txt); ",
-                "$hexHead = [BitConverter]::ToString($b, 0, [Math]::Min(24, $b.Length)); ",
-                "$hexTail = [BitConverter]::ToString($b, [Math]::Max(0, $b.Length - 16), [Math]::Min(16, $b.Length)); ",
-                "$siRes = try { ",
-                "  $psi1 = New-Object System.Diagnostics.ProcessStartInfo; ",
-                "  $psi1.FileName = $env:DIAG_VIEWER; ",
-                "  $psi1.Arguments = '--launch-decision'; ",
-                "  $psi1.UseShellExecute = $false; ",
-                "  $psi1.RedirectStandardInput = $true; ",
-                "  $psi1.RedirectStandardOutput = $true; ",
-                "  $psi1.StandardOutputEncoding = $Utf8NoBom; ",
-                "  $pr1 = [System.Diagnostics.Process]::Start($psi1); ",
-                "  $pr1.StandardInput.Write($txt); ",
-                "  $pr1.StandardInput.Close(); ",
-                "  $o1 = $pr1.StandardOutput.ReadToEnd().Trim(); ",
-                "  $pr1.WaitForExit(); ",
-                "  \"$($pr1.ExitCode)/$o1\" ",
+                "$cmdFile = try { ",
+                "  $o = (& cmd.exe /c \"$env:DIAG_VIEWER --launch-decision < $env:HERDR_PANES_FILE\" | Out-String).Trim(); ",
+                "  \"$($LASTEXITCODE)/$o\" ",
                 "} catch { \"ERR/$_\" }; ",
-                "$pipeRes = try { ",
-                "  $OutputEncoding = $Utf8NoBom; ",
-                "  $po = ($txt | & $env:DIAG_VIEWER --launch-decision | Out-String).Trim(); ",
-                "  \"$($LASTEXITCODE)/$po\" ",
+                "$cmdPipe = try { ",
+                "  $o = (& cmd.exe /c \"type $env:HERDR_PANES_FILE | $env:DIAG_VIEWER --launch-decision\" | Out-String).Trim(); ",
+                "  \"$($LASTEXITCODE)/$o\" ",
                 "} catch { \"ERR/$_\" }; ",
-                "$echoRes = try { ",
-                "  $psi2 = New-Object System.Diagnostics.ProcessStartInfo; ",
-                "  $psi2.FileName = 'cmd.exe'; ",
-                "  $psi2.Arguments = '/c findstr .*'; ",
-                "  $psi2.UseShellExecute = $false; ",
-                "  $psi2.RedirectStandardInput = $true; ",
-                "  $psi2.RedirectStandardOutput = $true; ",
-                "  $pr2 = [System.Diagnostics.Process]::Start($psi2); ",
-                "  $pr2.StandardInput.BaseStream.Write($b, 0, $b.Length); ",
-                "  $pr2.StandardInput.BaseStream.Flush(); ",
-                "  $pr2.StandardInput.BaseStream.Close(); ",
-                "  $eo = $pr2.StandardOutput.ReadToEnd().Trim(); ",
-                "  $pr2.WaitForExit(); ",
-                "  \"$($pr2.ExitCode)/len=$($eo.Length)/$($eo.Substring(0,[Math]::Min(32,$eo.Length)))\" ",
+                "$spRes = try { ",
+                "  $sp = Start-Process -FilePath $env:DIAG_VIEWER -ArgumentList '--launch-decision' -RedirectStandardInput $env:HERDR_PANES_FILE -RedirectStandardOutput $env:DIAG_OUT -NoNewWindow -Wait -PassThru; ",
+                "  $o = [System.IO.File]::ReadAllText($env:DIAG_OUT, $Utf8NoBom).Trim(); ",
+                "  \"$($sp.ExitCode)/$o\" ",
                 "} catch { \"ERR/$_\" }; ",
-                "\"LIST_EC=$ec SAME=$same TXT_LEN=$($txt.Length) B_LEN=$($b.Length) HEAD=$hexHead TAIL=$hexTail SI=$siRes PIPE=$pipeRes ECHO=$echoRes\""
+                "$psi3 = New-Object System.Diagnostics.ProcessStartInfo; ",
+                "$psi3.FileName = $env:DIAG_VIEWER; ",
+                "$psi3.Arguments = '--launch-decision'; ",
+                "$psi3.UseShellExecute = $false; ",
+                "$psi3.RedirectStandardInput = $true; ",
+                "$psi3.RedirectStandardOutput = $true; ",
+                "$psi3.StandardOutputEncoding = $Utf8NoBom; ",
+                "$pr3 = [System.Diagnostics.Process]::Start($psi3); ",
+                "$b3 = $Utf8NoBom.GetBytes($txt + \"`r`n\"); ",
+                "$pr3.StandardInput.BaseStream.Write($b3, 0, $b3.Length); ",
+                "$pr3.StandardInput.BaseStream.Flush(); ",
+                "$pr3.StandardInput.BaseStream.Close(); ",
+                "$o3 = $pr3.StandardOutput.ReadToEnd().Trim(); ",
+                "$pr3.WaitForExit(); ",
+                "\"CMD_FILE=$cmdFile CMD_PIPE=$cmdPipe START_PROC=$spRes CRLF_BS=$($pr3.ExitCode)/$o3\""
             );
             let diag = Command::new("powershell.exe")
                 .args(["-NoProfile", "-Command", diag_script])
@@ -484,6 +471,7 @@ mod windows_launcher {
                 .env("HERDR_CAPTURE", &capture)
                 .env("HERDR_PANES_FILE", &panes_file)
                 .env("DIAG_VIEWER", release_dir.join("file-viewer.exe"))
+                .env("DIAG_OUT", &diag_out)
                 .output()
                 .ok()
                 .map(|o| {
@@ -494,8 +482,36 @@ mod windows_launcher {
                     )
                 })
                 .unwrap_or_default();
+            let diag_piped_stdin = (|| -> String {
+                let mut child = match Command::new("powershell.exe")
+                    .args([
+                        "-NoProfile",
+                        "-Command",
+                        "$u = New-Object System.Text.UTF8Encoding($false); $t = [System.IO.File]::ReadAllText($env:HERDR_PANES_FILE, $u); $OutputEncoding = $u; ($t | & $env:DIAG_VIEWER --launch-decision | Out-String).Trim()",
+                    ])
+                    .env("HERDR_PANES_FILE", &panes_file)
+                    .env("DIAG_VIEWER", release_dir.join("file-viewer.exe"))
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+                {
+                    Ok(c) => c,
+                    Err(e) => return format!("spawn_err={e}"),
+                };
+                drop(child.stdin.take());
+                match child.wait_with_output() {
+                    Ok(o) => format!(
+                        "ec={:?} out={:?} err={:?}",
+                        o.status.code(),
+                        String::from_utf8_lossy(&o.stdout),
+                        String::from_utf8_lossy(&o.stderr)
+                    ),
+                    Err(e) => format!("wait_err={e}"),
+                }
+            })();
             panic!(
-                "Windows split launcher must focus existing Files pane w1:p2 (direct_rust={direct_rust} {diag}):\n{focus_calls}"
+                "Windows split launcher must focus existing Files pane w1:p2 (direct_rust={direct_rust} piped_ps={diag_piped_stdin} {diag}):\n{focus_calls}"
             );
         }
         assert!(
