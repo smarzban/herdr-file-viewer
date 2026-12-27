@@ -1,4 +1,4 @@
-//! herdr-file-viewer — a git-aware, read-only file viewer that runs as a herdr TUI pane.
+//! file-viewer — a git-aware, read-only terminal file viewer for Rex, herdr, and standalone terminals.
 //!
 //! A library crate (the testable components) plus a thin binary (`src/main.rs` → [`run`]).
 

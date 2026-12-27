@@ -7,15 +7,15 @@ mod common;
 
 use common::TempDir;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
-use herdr_file_viewer::controller::{
+use file_viewer::controller::{
     Components, ContentProvider, Controller, DiffRenderMode, EditorHandoff, EditorOutcome,
     GitService, RenderResult, RootProviders,
 };
-use herdr_file_viewer::git::{Baseline, Status};
-use herdr_file_viewer::intent::Intent;
-use herdr_file_viewer::presenter::{Focus, PaneGeometry};
-use herdr_file_viewer::preview::BranchState;
-use herdr_file_viewer::view_policy::ViewMode;
+use file_viewer::git::{Baseline, Status};
+use file_viewer::intent::Intent;
+use file_viewer::presenter::{Focus, PaneGeometry};
+use file_viewer::preview::BranchState;
+use file_viewer::view_policy::ViewMode;
 use ratatui::layout::Rect;
 use ratatui::text::Text;
 use std::collections::BTreeMap;
@@ -1212,8 +1212,8 @@ impl FrameLoop {
         let mut again = false;
         terminal
             .draw(|frame| {
-                let viewports = herdr_file_viewer::presenter::draw(frame, &view);
-                let geometry = herdr_file_viewer::presenter::geometry(frame.area(), &view);
+                let viewports = file_viewer::presenter::draw(frame, &view);
+                let geometry = file_viewer::presenter::geometry(frame.area(), &view);
                 if let Some(title) = geometry.content_title_rect {
                     all_columns.store(title.width - 1, Ordering::SeqCst); // the left gap
                 }

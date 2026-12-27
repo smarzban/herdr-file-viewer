@@ -27,12 +27,14 @@ every setting is commented out. **Rename the copy to `config.toml`** because the
 
 When run under herdr, the config lives at `$HERDR_PLUGIN_CONFIG_DIR/config.toml`. herdr provides
 that directory; on Linux it is `~/.config/herdr/plugins/config/herdr-file-viewer/`, so the file is
-that path plus `config.toml`. Run standalone (outside herdr), it falls back to
-`$XDG_CONFIG_HOME/herdr-file-viewer/config.toml`, defaulting to
-`~/.config/herdr-file-viewer/config.toml` when `XDG_CONFIG_HOME` isn't set. On **Windows**, where
-neither `XDG_CONFIG_HOME` nor `HOME` is set, that resolves to
-`%USERPROFILE%\.config\herdr-file-viewer\config.toml`. A missing file is normal, and every key falls
-back to its default.
+that path plus `config.toml` (the herdr plugin id stays `herdr-file-viewer` for zero-migration
+updates). Run standalone or in Rex (outside herdr), it checks
+`$XDG_CONFIG_HOME/file-viewer/config.toml`, defaulting to
+`~/.config/file-viewer/config.toml` when `XDG_CONFIG_HOME` isn't set (falling back automatically to
+the legacy `herdr-file-viewer/config.toml` path if the new file does not exist). On **Windows**,
+where neither `XDG_CONFIG_HOME` nor `HOME` is set, that resolves to
+`%USERPROFILE%\.config\file-viewer\config.toml` (with the same legacy fallback). A missing file is
+normal, and every key falls back to its default.
 
 Print the herdr-managed directory at any time with `herdr plugin config-dir herdr-file-viewer`. The
 path has to resolve to an **absolute** location: a config file is trusted input (it can set the
@@ -43,7 +45,7 @@ than sourced from whatever repository you happen to have open.
 
 A config key always wins. Only two keys have an environment-variable fallback between the config key
 and built-in default: `editor` (`$EDITOR`) and `update_check`
-(`$HERDR_FILE_VIEWER_NO_UPDATE_CHECK`). These two use a `config > env > default` chain. Every other
+(`$FILE_VIEWER_NO_UPDATE_CHECK`, or legacy `$HERDR_FILE_VIEWER_NO_UPDATE_CHECK`). These two use a `config > env > default` chain. Every other
 key (`markdown`, `diff`, `syntax`, `open`, `reveal`, `hide_dotfiles`, `show_ignored`,
 `compact_dirs`, `expand_changed`, `changed_only`, `changed_file_view`, `baseline`,
 `confirm_discard`, `scroll_lines`, `double_click_file`, `tree_width`, `tree_position`, `tree_max_cols`,
@@ -53,7 +55,7 @@ key (`markdown`, `diff`, `syntax`, `open`, `reveal`, `hide_dotfiles`, `show_igno
 ## Keys
 
 ```toml
-# ~/.config/herdr-file-viewer/config.toml (or the herdr-provided path above)
+# ~/.config/file-viewer/config.toml (or the herdr-provided path above)
 
 editor = "code --wait"      # command to open a file with `e` (overrides $EDITOR)
 
@@ -85,7 +87,8 @@ preview_max_kib = 1024      # ...or this size before truncating, in KiB (1024 = 
 ```
 
 `update_check` governs release details and project spotlights. `false` disables all remote requests
-and their display. When the key is unset, `$HERDR_FILE_VIEWER_NO_UPDATE_CHECK` also disables it.
+and their display. When the key is unset, `$FILE_VIEWER_NO_UPDATE_CHECK` (or legacy
+`$HERDR_FILE_VIEWER_NO_UPDATE_CHECK`) also disables it.
 No separate spotlight setting exists. Pressing `u` remembers the current spotlight across launches
 without disabling release notices; see [Staying up to date](usage.md#staying-up-to-date).
 The system `curl` is optional: without it, document retrieval is unavailable without an error.

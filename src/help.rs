@@ -149,7 +149,7 @@ impl HelpState {
 /// Assemble the "About" pane text. The Presenter center-aligns this section (AC-17).
 ///
 /// Lines, in order:
-/// 1. `Herdr File Viewer` (the display title, alone — the nice form, not the raw package name)
+/// 1. `File Viewer` (the display title, alone — the nice form, not the raw package name)
 /// 2. *(blank)*
 /// 3. package description
 /// 4. *(blank)*
@@ -188,9 +188,9 @@ pub fn about_text(snapshot: &crate::update::NoticeSnapshot) -> String {
          \n\
          {star_cta}\n\
          {x_handle}",
-        // The display title (the nice form) — NOT the raw `CARGO_PKG_NAME` (`herdr-file-viewer`),
+        // The display title (the nice form) — NOT the raw `CARGO_PKG_NAME` (`file-viewer`),
         // which still appears verbatim in the bare repo URL below.
-        title = "Herdr File Viewer",
+        title = "File Viewer",
         version = env!("CARGO_PKG_VERSION"),
         description = env!("CARGO_PKG_DESCRIPTION"),
         repository = repository,
@@ -486,13 +486,18 @@ mod tests {
             "about_text must contain the package version (AC-16)"
         );
         // The About top line is the DISPLAY title (the nice form), not the raw package name.
+        assert_eq!(
+            text.lines().next(),
+            Some("File Viewer"),
+            "about_text top line must be the display title 'File Viewer' (AC-17)"
+        );
         assert!(
-            text.contains("Herdr File Viewer"),
-            "about_text must contain the display title (AC-17)"
+            !text.contains("Herdr File Viewer"),
+            "about_text must not contain the pre-rename title"
         );
         // The raw package name still appears verbatim — in the bare repo URL.
         assert!(
-            text.contains("herdr-file-viewer"),
+            text.contains("file-viewer"),
             "about_text must still contain the package name in the repo URL (AC-17)"
         );
         assert!(
@@ -501,7 +506,7 @@ mod tests {
         );
         // The repo URL is rendered BARE — host+path only, the https:// scheme stripped.
         assert!(
-            text.contains("github.com/smarzban/herdr-file-viewer"),
+            text.contains("github.com/smarzban/file-viewer"),
             "about_text must contain the bare repository URL (AC-17)"
         );
         assert!(
@@ -1250,11 +1255,11 @@ mod tests {
         let text = settings_text(
             &eff,
             &LoadOutcome::Absent,
-            std::path::Path::new("/home/u/.config/herdr-file-viewer/config.toml"),
+            std::path::Path::new("/home/u/.config/file-viewer/config.toml"),
             &wired,
         );
         assert!(
-            text.contains("/home/u/.config/herdr-file-viewer/config.toml"),
+            text.contains("/home/u/.config/file-viewer/config.toml"),
             "the config-file location must be shown:\n{text}"
         );
     }

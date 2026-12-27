@@ -2,16 +2,14 @@ mod common;
 
 use common::TempDir;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use herdr_file_viewer::controller::{
+use file_viewer::controller::{
     Components, ContentProvider, Controller, EditorHandoff, EditorOutcome, GitService,
     RenderResult, RootProviders,
 };
-use herdr_file_viewer::git::{Baseline, Status};
-use herdr_file_viewer::intent::Intent;
-use herdr_file_viewer::repo_search::{
-    SearchControl, SearchHit, SearchOutput, SearchRequest, Searcher,
-};
-use herdr_file_viewer::view_policy::ViewMode;
+use file_viewer::git::{Baseline, Status};
+use file_viewer::intent::Intent;
+use file_viewer::repo_search::{SearchControl, SearchHit, SearchOutput, SearchRequest, Searcher};
+use file_viewer::view_policy::ViewMode;
 use ratatui::text::Text;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

@@ -1,5 +1,5 @@
-use herdr_file_viewer::project_search::ProjectSearchState;
-use herdr_file_viewer::repo_search::{SearchHit, SearchOutput};
+use file_viewer::project_search::ProjectSearchState;
+use file_viewer::repo_search::{SearchHit, SearchOutput};
 
 fn hit(path: &str, line: usize) -> SearchHit {
     SearchHit {

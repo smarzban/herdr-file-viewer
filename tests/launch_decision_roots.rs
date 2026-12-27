@@ -13,7 +13,7 @@ use std::process::{Command, Stdio};
 
 fn decide(panes: &[String]) -> String {
     let json = format!(r#"{{"result":{{"panes":[{}]}}}}"#, panes.join(","));
-    let mut child = Command::new(env!("CARGO_BIN_EXE_herdr-file-viewer"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_file-viewer"))
         .arg("--launch-decision-tab")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

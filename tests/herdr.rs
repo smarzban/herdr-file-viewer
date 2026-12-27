@@ -1,7 +1,7 @@
 //! herdr query seam: `HerdrCli` + `LiveHerdr` + `CommandRunner` (AC-3, AC-15).
 //! Tests are hermetic — nothing is really spawned.
 
-use herdr_file_viewer::herdr::{CommandRunner, HerdrCli, LiveHerdr};
+use file_viewer::herdr::{CommandRunner, HerdrCli, LiveHerdr};
 use std::ffi::OsStr;
 use std::io;
 use std::process::{ExitStatus, Output};
@@ -180,7 +180,7 @@ fn run_returns_err_on_non_zero_exit() {
 #[cfg(unix)]
 #[test]
 fn resolve_program_uses_herdr_bin_path_when_set() {
-    use herdr_file_viewer::herdr::resolve_program;
+    use file_viewer::herdr::resolve_program;
     let result = resolve_program(Some("/custom/herdr".to_string()));
     assert_eq!(result, std::ffi::OsString::from("/custom/herdr"));
 }
@@ -192,7 +192,7 @@ fn resolve_program_uses_herdr_bin_path_when_set() {
 #[cfg(windows)]
 #[test]
 fn resolve_program_uses_herdr_bin_path_when_set() {
-    use herdr_file_viewer::herdr::resolve_program;
+    use file_viewer::herdr::resolve_program;
     let result = resolve_program(Some(r"C:\definitely\not\a\real\path\herdr".to_string()));
     assert_eq!(
         result,
@@ -202,14 +202,14 @@ fn resolve_program_uses_herdr_bin_path_when_set() {
 
 #[test]
 fn resolve_program_falls_back_to_herdr_when_var_is_none() {
-    use herdr_file_viewer::herdr::resolve_program;
+    use file_viewer::herdr::resolve_program;
     let result = resolve_program(None);
     assert_eq!(result, std::ffi::OsString::from("herdr"));
 }
 
 #[test]
 fn resolve_program_falls_back_to_herdr_when_var_is_empty() {
-    use herdr_file_viewer::herdr::resolve_program;
+    use file_viewer::herdr::resolve_program;
     let result = resolve_program(Some(String::new()));
     assert_eq!(result, std::ffi::OsString::from("herdr"));
 }

@@ -3,7 +3,7 @@
 //! Runs inside a herdr popup (the manifest's `root-picker` pane, `placement = "popup"`). The user
 //! edits a path pre-filled with `~/`; `Tab` completes directory and file names, `Enter` hands the
 //! chosen directory (or a file: its directory, with the file opened) to a fresh viewer — a split beside the invoking pane, or a new tab, per
-//! [`PLACEMENT_ENV`] — through `plugin pane open --env HERDR_FILE_VIEWER_ROOT=<dir>` (never
+//! [`PLACEMENT_ENV`] — through `plugin pane open --env FILE_VIEWER_ROOT=<dir>` (never
 //! `--cwd`: the manifest pane command is relative, #139), and `Esc` / `Ctrl-C` cancel.
 //! Exiting closes the popup.
 //!
@@ -28,12 +28,29 @@ pub const INITIAL_INPUT: &str = "~/";
 
 /// Env var the launcher (`scripts/open-file-viewer-at.sh` / Rex Lua actions) sets on the popup to
 /// say where the viewer opens: `tab` for a new tab/window; anything else (or unset) for a split.
-pub const PLACEMENT_ENV: &str = "HERDR_FILE_VIEWER_PICK_PLACEMENT";
+pub const PLACEMENT_ENV: &str = "FILE_VIEWER_PICK_PLACEMENT";
+
+/// Legacy alias for [`PLACEMENT_ENV`], honoured as a fallback when [`PLACEMENT_ENV`] is unset.
+pub const LEGACY_PLACEMENT_ENV: &str = "HERDR_FILE_VIEWER_PICK_PLACEMENT";
 
 /// Env var Rex's Lua launcher sets on the floating `--pick-root` layer naming the originating
 /// block id, so `rex split -b <anchor>` places the new viewer beside the calling pane rather than
 /// splitting inside the floating layer.
-pub const REX_ANCHOR_ENV: &str = "HERDR_FILE_VIEWER_REX_ANCHOR";
+pub const REX_ANCHOR_ENV: &str = "FILE_VIEWER_REX_ANCHOR";
+
+/// Legacy alias for [`REX_ANCHOR_ENV`], honoured as a fallback when [`REX_ANCHOR_ENV`] is unset.
+pub const LEGACY_REX_ANCHOR_ENV: &str = "HERDR_FILE_VIEWER_REX_ANCHOR";
+
+/// Read `primary`, falling back to `legacy` when unset or blank.
+pub fn env_with_fallback(
+    get: impl Fn(&str) -> Option<String>,
+    primary: &str,
+    legacy: &str,
+) -> Option<String> {
+    get(primary)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| get(legacy).filter(|s| !s.trim().is_empty()))
+}
 
 /// Where the picked viewer opens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -603,10 +620,10 @@ fn opened_tab_id(json: &str) -> Option<String> {
 ///
 /// Verified against Rex 1.0.1 (`rex split --help` and `rex run --help`):
 /// - Split: `split --shell=none --split <right|below> [-b <anchor>] [--cwd <neutral>]
-///   --label Files --env HERDR_FILE_VIEWER_ROOT=<root> [--env HERDR_FILE_VIEWER_OPEN=<file>]
+///   --label Files --env FILE_VIEWER_ROOT=<root> [--env FILE_VIEWER_OPEN=<file>]
 ///   -- <exe>`
 /// - Tab (Rex window): `run --shell=none [--cwd <neutral>] --label Files
-///   --env HERDR_FILE_VIEWER_ROOT=<root> [--env HERDR_FILE_VIEWER_OPEN=<file>] -- <exe>`
+///   --env FILE_VIEWER_ROOT=<root> [--env FILE_VIEWER_OPEN=<file>] -- <exe>`
 ///
 /// `--shell=none` starts `<exe>` directly with no shell parsing. `anchor_block` is passed through
 /// `-b` only when flag-safe. `neutral_cwd` (e.g. `$HOME`) keeps the spawned viewer's initial
@@ -763,15 +780,21 @@ pub fn run() -> io::Result<()> {
     // the plugin's HERDR_PLUGIN_CONFIG_DIR, so the config resolves exactly as it does there.
     let (config, _) = crate::config::load_config_from_env();
     let eff = crate::config::resolve(&config, |k| std::env::var(k).ok());
-    let placement = Placement::from_env_value(
-        std::env::var(PLACEMENT_ENV).ok().as_deref(),
-        eff.open_direction,
+    let placement_raw = env_with_fallback(
+        |k| std::env::var(k).ok(),
+        PLACEMENT_ENV,
+        LEGACY_PLACEMENT_ENV,
     );
+    let placement = Placement::from_env_value(placement_raw.as_deref(), eff.open_direction);
     let host = crate::rex::detect_host(|k| std::env::var(k).ok());
     let herdr = crate::herdr::LiveHerdr::patient_from_env();
     let rex = crate::rex::LiveRex::patient_from_env();
-    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("herdr-file-viewer"));
-    let rex_anchor = std::env::var(REX_ANCHOR_ENV).ok();
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("file-viewer"));
+    let rex_anchor = env_with_fallback(
+        |k| std::env::var(k).ok(),
+        REX_ANCHOR_ENV,
+        LEGACY_REX_ANCHOR_ENV,
+    );
     let neutral_cwd = RealFs.home();
     let outcome = drive_with_opener(
         &mut picker,
@@ -1365,9 +1388,9 @@ mod tests {
             &args[args.len() - 4..],
             [
                 "--env",
-                "HERDR_FILE_VIEWER_ROOT=/tmp/x",
+                "FILE_VIEWER_ROOT=/tmp/x",
                 "--env",
-                "HERDR_FILE_VIEWER_OPEN=/tmp/x/starter-config.toml",
+                "FILE_VIEWER_OPEN=/tmp/x/starter-config.toml",
             ]
         );
     }
@@ -1445,7 +1468,7 @@ mod tests {
                 "tab",
                 "--focus",
                 "--env",
-                "HERDR_FILE_VIEWER_ROOT=/home/u/Workspace/patch",
+                "FILE_VIEWER_ROOT=/home/u/Workspace/patch",
             ]
         );
         assert!(!args.iter().any(|a| a == "--cwd"));
@@ -1479,7 +1502,7 @@ mod tests {
                     label,
                     "--focus",
                     "--env",
-                    "HERDR_FILE_VIEWER_ROOT=/r",
+                    "FILE_VIEWER_ROOT=/r",
                 ]
             );
         }
@@ -1488,7 +1511,30 @@ mod tests {
     #[test]
     fn placement_env_selects_tab_else_defaults_to_split() {
         use crate::config::OpenDirection::{Down, Right};
-        assert_eq!(PLACEMENT_ENV, "HERDR_FILE_VIEWER_PICK_PLACEMENT");
+        assert_eq!(PLACEMENT_ENV, "FILE_VIEWER_PICK_PLACEMENT");
+        assert_eq!(LEGACY_PLACEMENT_ENV, "HERDR_FILE_VIEWER_PICK_PLACEMENT");
+        assert_eq!(REX_ANCHOR_ENV, "FILE_VIEWER_REX_ANCHOR");
+        assert_eq!(LEGACY_REX_ANCHOR_ENV, "HERDR_FILE_VIEWER_REX_ANCHOR");
+        assert_eq!(
+            env_with_fallback(
+                |k| (k == LEGACY_PLACEMENT_ENV).then(|| "tab".to_string()),
+                PLACEMENT_ENV,
+                LEGACY_PLACEMENT_ENV,
+            ),
+            Some("tab".to_string())
+        );
+        assert_eq!(
+            env_with_fallback(
+                |k| match k {
+                    PLACEMENT_ENV => Some("split".to_string()),
+                    LEGACY_PLACEMENT_ENV => Some("tab".to_string()),
+                    _ => None,
+                },
+                PLACEMENT_ENV,
+                LEGACY_PLACEMENT_ENV,
+            ),
+            Some("split".to_string())
+        );
         assert_eq!(
             Placement::from_env_value(Some("tab"), Right),
             Placement::Tab
@@ -1531,7 +1577,7 @@ mod tests {
         .unwrap();
         let calls = herdr.calls.borrow();
         // One open (then the tab rename, covered by its own test).
-        assert_eq!(calls[0].last().unwrap(), "HERDR_FILE_VIEWER_ROOT=/home/u");
+        assert_eq!(calls[0].last().unwrap(), "FILE_VIEWER_ROOT=/home/u");
         assert_eq!(
             calls
                 .iter()

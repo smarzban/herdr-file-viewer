@@ -13,8 +13,8 @@
 use ratatui::text::Line;
 use std::time::{Duration, Instant};
 
-use herdr_file_viewer::highlight::apply;
-use herdr_file_viewer::search::find_matches;
+use file_viewer::highlight::apply;
+use file_viewer::search::find_matches;
 
 /// N for the scaling pair. Large enough that the base timing is ~tens of ms (robust against
 /// scheduler jitter when the full suite runs in parallel), small enough to keep the test cheap

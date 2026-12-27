@@ -27,6 +27,24 @@ fn manifest() -> String {
 }
 
 #[test]
+fn preserves_herdr_plugin_id_for_zero_migration_updates() {
+    // Option 1 zero-migration contract: top-level `id` stays `herdr-file-viewer` so existing
+    // `herdr-file-viewer.open-file-viewer*` keybindings and plugin config dirs keep working,
+    // while display `name` is `file-viewer`.
+    let m = manifest();
+    let top = m.split("[[").next().unwrap_or(&m);
+    assert!(
+        top.lines()
+            .any(|l| l.trim() == r#"id = "herdr-file-viewer""#),
+        "top-level manifest id must stay `herdr-file-viewer`:\n{top}"
+    );
+    assert!(
+        top.lines().any(|l| l.trim() == r#"name = "file-viewer""#),
+        "top-level manifest name must be `file-viewer`:\n{top}"
+    );
+}
+
+#[test]
 fn declares_split_pane_launching_the_release_binary() {
     let m = manifest();
     assert!(
@@ -38,7 +56,7 @@ fn declares_split_pane_launching_the_release_binary() {
         "AC-17: the pane must declare placement = \"split\""
     );
     assert!(
-        m.contains(r#"command = ["./target/release/herdr-file-viewer"]"#),
+        m.contains(r#"command = ["./target/release/file-viewer"]"#),
         "AC-17: the pane command must launch the release binary"
     );
 }
@@ -56,7 +74,7 @@ fn declares_no_windows_pane_entry() {
         "there must be no Windows pane entry (absolute-spawn launcher, not a manifest pane): {m}"
     );
     assert!(
-        !m.contains("herdr-file-viewer.exe\"]"),
+        !m.contains("file-viewer.exe\"]"),
         "no [[panes]] command should name the .exe (the launcher spawns it by absolute path): {m}"
     );
 }
@@ -194,7 +212,7 @@ fn declares_the_root_picker_popup_and_its_action() {
         .expect("a root-picker [[panes]] entry");
     assert!(pane.contains(r#"placement = "popup""#), "{pane}");
     assert!(
-        pane.contains(r#"command = ["./target/release/herdr-file-viewer", "--pick-root"]"#),
+        pane.contains(r#"command = ["./target/release/file-viewer", "--pick-root"]"#),
         "{pane}"
     );
     assert!(pane.contains(r#"platforms = ["linux", "macos"]"#), "{pane}");

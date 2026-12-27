@@ -1,4 +1,4 @@
-use herdr_file_viewer::fuzzy::match_and_rank;
+use file_viewer::fuzzy::match_and_rank;
 
 // (a) AC-3: case-insensitive subsequence matching
 #[test]

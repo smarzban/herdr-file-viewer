@@ -19,8 +19,8 @@ A clear description of the bug, and what you expected instead.
 ## Environment
 
 - OS + version:
-- herdr version (`herdr --version`):
-- Plugin version (`?` overlay, then About, or `herdr plugin list`):
+- Host (Rex / herdr / standalone) & version (`rex version` / `herdr --version`):
+- file-viewer version (`?` overlay -> About):
 - Renderers installed (glow / delta / bat)?:
 - Terminal (and multiplexer, if any):
 

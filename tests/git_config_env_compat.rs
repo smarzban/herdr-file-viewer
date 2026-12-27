@@ -14,7 +14,7 @@
 mod common;
 
 use common::{TempDir, canon, git, init_repo_with_commit};
-use herdr_file_viewer::git::{Baseline, Status, changed_set, diff, status};
+use file_viewer::git::{Baseline, Status, changed_set, diff, status};
 use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;

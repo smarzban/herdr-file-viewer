@@ -8,21 +8,19 @@ mod common;
 
 use common::{TempDir, git, init_repo_with_commit};
 use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
-use herdr_file_viewer::controller::{
+use file_viewer::controller::{
     Components, ContentProvider, Controller, EditorHandoff, EditorOutcome, GitService,
     RenderResult, RootProviders,
 };
-use herdr_file_viewer::git::{Baseline, Status};
-use herdr_file_viewer::herdr::HerdrCli;
-use herdr_file_viewer::intent::Intent;
-use herdr_file_viewer::opener::{Opener, OpenerOutcome};
-use herdr_file_viewer::presenter::{Focus, PaneGeometry};
-use herdr_file_viewer::render::Renderers;
-use herdr_file_viewer::update::spotlight_policy::{
-    SpotlightCache, SpotlightInput, cache_delta, project,
-};
-use herdr_file_viewer::update::{NoticeSnapshot, UpdateState, Version};
-use herdr_file_viewer::view_policy::{ChangedFileView, ViewMode};
+use file_viewer::git::{Baseline, Status};
+use file_viewer::herdr::HerdrCli;
+use file_viewer::intent::Intent;
+use file_viewer::opener::{Opener, OpenerOutcome};
+use file_viewer::presenter::{Focus, PaneGeometry};
+use file_viewer::render::Renderers;
+use file_viewer::update::spotlight_policy::{SpotlightCache, SpotlightInput, cache_delta, project};
+use file_viewer::update::{NoticeSnapshot, UpdateState, Version};
+use file_viewer::view_policy::{ChangedFileView, ViewMode};
 use ratatui::layout::Rect;
 use ratatui::text::Text;
 use std::cell::RefCell;
@@ -798,7 +796,7 @@ fn changed_only_config_keeps_the_filter_for_a_launch_target_on_a_changed_file() 
     let (mut ctrl, _, _) = controller(dir.path(), true, git, false);
     ctrl.apply_changed_only(true);
 
-    let target = herdr_file_viewer::open_target::parse_open_target("src/z.rs").unwrap();
+    let target = file_viewer::open_target::parse_open_target("src/z.rs").unwrap();
     ctrl.apply_open_target(&target);
 
     assert!(ctrl.changed_only(), "a changed target needs no relaxing");
@@ -817,7 +815,7 @@ fn changed_only_config_relaxes_for_a_launch_target_on_an_unchanged_file() {
     let (mut ctrl, _, _) = controller(dir.path(), true, git, false);
     ctrl.apply_changed_only(true);
 
-    let target = herdr_file_viewer::open_target::parse_open_target("a.rs").unwrap();
+    let target = file_viewer::open_target::parse_open_target("a.rs").unwrap();
     ctrl.apply_open_target(&target);
 
     assert!(
@@ -1194,7 +1192,7 @@ fn config_changed_file_view_flows_through_resolve_to_the_startup_view_policy() {
     // that resolved the key and then ignored it. Mirrors
     // `config_scroll_lines_flows_through_resolve_to_the_content_wheel_step` (the literal one-line
     // `app::run` call mirrors the pre-existing `apply_hide_dotfiles` seam).
-    use herdr_file_viewer::config::{parse_config, resolve};
+    use file_viewer::config::{parse_config, resolve};
     let (cfg, _outcome) = parse_config("changed_file_view = \"content\"\n");
     let eff = resolve(&cfg, |_| None);
     assert_eq!(
@@ -3045,7 +3043,7 @@ fn double_click_content_title_toggles_zoom() {
 fn double_click_content_title_unzooms_with_real_zoomed_geometry() {
     // The feature exists so the title is still hit-testable when zoomed (tree + divider gone).
     // Build geometry from the real presenter path with `zoomed = true`, not a hand-rolled fixture.
-    use herdr_file_viewer::presenter;
+    use file_viewer::presenter;
     use ratatui::layout::Rect;
 
     let dir = TempDir::new();
@@ -3919,7 +3917,7 @@ fn a_jump_in_wrapped_wide_text_lands_on_the_line_that_is_drawn() {
             let state = ctrl.view_state();
             let mut viewports = Default::default();
             terminal
-                .draw(|frame| viewports = herdr_file_viewer::presenter::draw(frame, &state))
+                .draw(|frame| viewports = file_viewer::presenter::draw(frame, &state))
                 .unwrap();
             ctrl.set_preview_viewports(viewports);
             let buffer = terminal.backend().buffer();
@@ -4350,13 +4348,13 @@ fn apply_tree_position_sets_the_side() {
     let mut ctrl = controller_with_lines(dir.path(), 1);
     assert_eq!(
         ctrl.view_state().tree_position,
-        herdr_file_viewer::config::TreePosition::Left,
+        file_viewer::config::TreePosition::Left,
         "the default tree side is left"
     );
-    ctrl.apply_tree_position(herdr_file_viewer::config::TreePosition::Right);
+    ctrl.apply_tree_position(file_viewer::config::TreePosition::Right);
     assert_eq!(
         ctrl.view_state().tree_position,
-        herdr_file_viewer::config::TreePosition::Right,
+        file_viewer::config::TreePosition::Right,
         "the applier sets the tree side to right"
     );
 }
@@ -4504,7 +4502,7 @@ fn config_scroll_lines_flows_through_resolve_to_the_content_wheel_step() {
     // chain end-to-end to a real wheel event, closing the gap between resolution and application
     // (the literal one-line app::run call mirrors the pre-existing apply_hide_dotfiles seam and is
     // additionally live-verified).
-    use herdr_file_viewer::config::{parse_config, resolve};
+    use file_viewer::config::{parse_config, resolve};
     let (cfg, _outcome) = parse_config("scroll_lines = 2\n");
     let eff = resolve(&cfg, |_| None);
     assert_eq!(
@@ -4613,7 +4611,7 @@ fn dragging_the_divider_grows_the_tree_on_each_side() {
     // Tree on the LEFT: dragging the divider right (toward content) grows the tree to 60%.
     let (mut left, _, _) = controller(dir.path(), false, StubGit::default(), false);
     left.set_pane_geometry(wide_geometry());
-    left.apply_tree_position(herdr_file_viewer::config::TreePosition::Left);
+    left.apply_tree_position(file_viewer::config::TreePosition::Left);
     left.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 40, 0)); // grab the divider
     left.handle_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), 60, 0)); // drag right
     assert_eq!(
@@ -4626,7 +4624,7 @@ fn dragging_the_divider_grows_the_tree_on_each_side() {
     // taken from the right edge, so a drag to col 25 gives 100 - 25 = 75% tree.
     let (mut right, _, _) = controller(dir.path(), false, StubGit::default(), false);
     right.set_pane_geometry(wide_geometry());
-    right.apply_tree_position(herdr_file_viewer::config::TreePosition::Right);
+    right.apply_tree_position(file_viewer::config::TreePosition::Right);
     right.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 40, 0)); // grab the divider
     right.handle_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), 25, 0)); // drag left
     assert_eq!(
@@ -5621,7 +5619,7 @@ impl ContentProvider for PaneWidthContent {
         _raw_diff: Option<&str>,
         _width: Option<u16>,
         pane_width: Option<u16>,
-        _diff_render_mode: herdr_file_viewer::controller::DiffRenderMode,
+        _diff_render_mode: file_viewer::controller::DiffRenderMode,
     ) -> RenderResult {
         RenderResult {
             content: Text::raw(format!("width={}", pane_width.unwrap_or(0))),
@@ -5808,7 +5806,7 @@ fn expanding_a_row_that_became_a_symlink_lists_nothing_outside() {
         assert_eq!(visible_names(&s.ctrl), ["sub", "z.txt"], "{intent:?}");
         assert_eq!(
             s.ctrl.tree().visible_nodes()[0].kind,
-            herdr_file_viewer::tree::NodeKind::File,
+            file_viewer::tree::NodeKind::File,
             "{intent:?}: the link is a file row"
         );
     }
@@ -7692,16 +7690,13 @@ fn wait_finder_ready(ctrl: &mut Controller) {
     }
 }
 
-fn open_finder_ready(ctrl: &mut Controller) -> herdr_file_viewer::controller::Effects {
+fn open_finder_ready(ctrl: &mut Controller) -> file_viewer::controller::Effects {
     let fx = ctrl.handle(Intent::OpenFinder);
     wait_finder_ready(ctrl);
     fx
 }
 
-fn finder_key_ready(
-    ctrl: &mut Controller,
-    key: KeyEvent,
-) -> herdr_file_viewer::controller::Effects {
+fn finder_key_ready(ctrl: &mut Controller, key: KeyEvent) -> file_viewer::controller::Effects {
     let fx = ctrl.handle_finder_key(key);
     wait_finder_ready(ctrl);
     fx
@@ -7761,7 +7756,7 @@ fn finder_horizontal_scroll_range_follows_the_published_row_width() {
         "only the long path matches 'z'"
     );
     assert!(
-        herdr_file_viewer::presenter::geometry(area, &ctrl.view_state()).finder_max_hscroll > 0,
+        file_viewer::presenter::geometry(area, &ctrl.view_state()).finder_max_hscroll > 0,
         "a row wider than the popup must be scrollable"
     );
 
@@ -7769,7 +7764,7 @@ fn finder_horizontal_scroll_range_follows_the_published_row_width() {
     finder_key_ready(&mut ctrl, key(KeyCode::Char('b')));
     assert_eq!(match_paths(&ctrl), ["beta.rs"]);
     assert_eq!(
-        herdr_file_viewer::presenter::geometry(area, &ctrl.view_state()).finder_max_hscroll,
+        file_viewer::presenter::geometry(area, &ctrl.view_state()).finder_max_hscroll,
         0,
         "the narrowed ranking's width replaces the previous one"
     );
@@ -8097,7 +8092,7 @@ fn open_finder_opens_finder_with_full_candidate_list_and_empty_query() {
     assert!(ctrl.finder_open(), "finder_open() is true after OpenFinder");
 
     // Candidates must equal index::build(root) — same set, order may differ.
-    let mut expected = herdr_file_viewer::index::build(dir.path());
+    let mut expected = file_viewer::index::build(dir.path());
     expected.sort();
     let mut got = ctrl.finder_candidates().to_vec();
     got.sort();
@@ -9046,7 +9041,7 @@ fn finder_candidates_are_independent_of_changed_only_filter() {
 
     let mut got = ctrl.finder_candidates().to_vec();
     got.sort();
-    let mut expected = herdr_file_viewer::index::build(dir.path());
+    let mut expected = file_viewer::index::build(dir.path());
     expected.sort();
 
     assert_eq!(
@@ -9091,7 +9086,7 @@ fn finder_candidates_include_dotfiles_even_with_hide_hidden_on() {
     // Cross-check against index::build — the sets must be identical.
     let mut got = candidates.clone();
     got.sort();
-    let mut expected = herdr_file_viewer::index::build(dir.path());
+    let mut expected = file_viewer::index::build(dir.path());
     expected.sort();
     assert_eq!(
         got, expected,
@@ -9125,7 +9120,7 @@ fn finder_works_fully_in_a_non_git_directory() {
     // 2. Candidate list must be non-empty and equal to index::build(root).
     let mut got = ctrl.finder_candidates().to_vec();
     got.sort();
-    let mut expected = herdr_file_viewer::index::build(dir.path());
+    let mut expected = file_viewer::index::build(dir.path());
     expected.sort();
     assert!(!got.is_empty(), "non-git root has files to list (AC-19)");
     assert_eq!(
@@ -9338,7 +9333,7 @@ fn ac_n4_fresh_controller_rebuilds_candidates_from_disk_with_no_persistent_state
 
     let mut got = ctrl2.finder_candidates().to_vec();
     got.sort();
-    let mut expected_candidates = herdr_file_viewer::index::build(dir.path());
+    let mut expected_candidates = file_viewer::index::build(dir.path());
     expected_candidates.sort();
 
     assert_eq!(
@@ -10175,7 +10170,7 @@ fn open_search_opens_a_search_prompt_in_any_view() {
 #[test]
 fn open_search_opens_prompt_with_search_mode() {
     // AC-8: the opened prompt must be in Search mode, not GoToLine mode.
-    use herdr_file_viewer::infile::PromptMode;
+    use file_viewer::infile::PromptMode;
 
     let dir = TempDir::new();
     std::fs::write(dir.path().join("a.rs"), "fn a() {}\n").unwrap();
@@ -10305,7 +10300,7 @@ fn controller_with_search_content(root: &Path) -> Controller {
 fn search_typing_populates_matches_and_scrolls_to_first_match() {
     // AC-9: typing into the search prompt populates matches from the displayed content.
     // AC-10: when matches exist the content scrolls so a match is within the viewport.
-    use herdr_file_viewer::infile::PromptMode;
+    use file_viewer::infile::PromptMode;
 
     let dir = TempDir::new();
     std::fs::write(dir.path().join("a.txt"), "x\n").unwrap();
@@ -11560,7 +11555,7 @@ fn current_highlight_is_theme_relative_and_distinct_from_highlight() {
     // style that inverts whatever the terminal palette is, so the active match is distinguishable
     // with color stripped (colorblind users, non-default themes). HIGHLIGHT (other matches) stays
     // black-on-cyan. The two styles must remain distinct.
-    use herdr_file_viewer::highlight::{CURRENT_HIGHLIGHT, HIGHLIGHT};
+    use file_viewer::highlight::{CURRENT_HIGHLIGHT, HIGHLIGHT};
     use ratatui::style::{Color, Modifier};
     assert!(
         CURRENT_HIGHLIGHT.add_modifier.contains(Modifier::REVERSED),
@@ -12523,7 +12518,7 @@ fn help_area() -> Rect {
 fn set_live_help_geometry(ctrl: &mut Controller) -> PaneGeometry {
     let area = help_area();
     let vs = ctrl.view_state();
-    let g = herdr_file_viewer::presenter::geometry(area, &vs);
+    let g = file_viewer::presenter::geometry(area, &vs);
     ctrl.set_pane_geometry(g.clone());
     g
 }
@@ -12936,8 +12931,8 @@ fn open_help_builds_exactly_two_sections_whats_new_and_about() {
 // order, and their scroll offsets remain individual state across tab navigation.
 #[test]
 fn open_help_orders_optional_sections_after_whats_new_and_keeps_independent_scroll() {
-    use herdr_file_viewer::config::{EffectiveSettings, LoadOutcome};
-    use herdr_file_viewer::help::SettingsWired;
+    use file_viewer::config::{EffectiveSettings, LoadOutcome};
+    use file_viewer::help::SettingsWired;
 
     let dir = TempDir::new();
     let (mut ctrl, _, _) = controller(dir.path(), false, StubGit::default(), false);
@@ -12954,16 +12949,16 @@ fn open_help_orders_optional_sections_after_whats_new_and_keeps_independent_scro
         compact_dirs: false,
         expand_changed: false,
         changed_only: false,
-        changed_file_view: herdr_file_viewer::view_policy::ChangedFileView::Diff,
+        changed_file_view: file_viewer::view_policy::ChangedFileView::Diff,
         baseline: None,
         update_check: true,
         confirm_discard: true,
         scroll_lines: 3,
-        double_click_file: herdr_file_viewer::config::DoubleClickFile::Activate,
+        double_click_file: file_viewer::config::DoubleClickFile::Activate,
         tree_width: 30,
-        tree_position: herdr_file_viewer::config::TreePosition::Left,
+        tree_position: file_viewer::config::TreePosition::Left,
         tree_max_cols: 45,
-        open_direction: herdr_file_viewer::config::OpenDirection::Right,
+        open_direction: file_viewer::config::OpenDirection::Right,
         preview_max_lines: 5000,
         preview_max_kib: 1024,
     };
@@ -12971,7 +12966,7 @@ fn open_help_orders_optional_sections_after_whats_new_and_keeps_independent_scro
         editor: None,
         open: "xdg-open".to_string(),
         reveal: "xdg-open".to_string(),
-        baseline: herdr_file_viewer::git::Baseline::Head,
+        baseline: file_viewer::git::Baseline::Head,
     };
     ctrl.set_settings_display(
         &eff,
@@ -13070,7 +13065,7 @@ fn help_path_issues_no_git_command() {
 // field directly, it does not start a check).
 #[test]
 fn help_path_derives_about_status_from_cached_notice_snapshot_without_network_probe() {
-    use herdr_file_viewer::update::{NoticeSnapshot, UpdateState, Version};
+    use file_viewer::update::{NoticeSnapshot, UpdateState, Version};
 
     let dir = TempDir::new();
     let (mut ctrl, _, _) = controller(dir.path(), false, StubGit::default(), false);
@@ -13824,7 +13819,7 @@ fn double_click_file_open_with_app_opens_file_without_zooming_and_consumes_pair(
     let (mut ctrl, _, edited) = controller(dir.path(), false, StubGit::default(), false);
     let (opener, log) = FakeOpener::new(OutcomeKind::Launched);
     ctrl.set_opener(Box::new(opener));
-    ctrl.apply_double_click_file(herdr_file_viewer::config::DoubleClickFile::OpenWithApp);
+    ctrl.apply_double_click_file(file_viewer::config::DoubleClickFile::OpenWithApp);
     ctrl.set_pane_geometry(wide_geometry());
 
     // Single click selects only.
@@ -13859,7 +13854,7 @@ fn double_click_file_open_in_editor_opens_file_without_zooming_and_consumes_pair
     let (mut ctrl, _, edited) = controller(dir.path(), false, StubGit::default(), false);
     let (opener, log) = FakeOpener::new(OutcomeKind::Launched);
     ctrl.set_opener(Box::new(opener));
-    ctrl.apply_double_click_file(herdr_file_viewer::config::DoubleClickFile::OpenInEditor);
+    ctrl.apply_double_click_file(file_viewer::config::DoubleClickFile::OpenInEditor);
     ctrl.set_pane_geometry(wide_geometry());
 
     // Single click selects only.
@@ -13887,8 +13882,8 @@ fn double_click_file_open_in_editor_opens_file_without_zooming_and_consumes_pair
 #[test]
 fn double_click_folder_keeps_expand_collapse_under_file_hand_off_modes() {
     for mode in [
-        herdr_file_viewer::config::DoubleClickFile::OpenWithApp,
-        herdr_file_viewer::config::DoubleClickFile::OpenInEditor,
+        file_viewer::config::DoubleClickFile::OpenWithApp,
+        file_viewer::config::DoubleClickFile::OpenInEditor,
     ] {
         let dir = TempDir::new();
         std::fs::create_dir(dir.path().join("sub")).unwrap();
@@ -13933,8 +13928,8 @@ fn double_click_file_hand_off_does_not_open_fallback_when_clicked_file_vanished(
     // Regression guard: if the clicked file disappears between click 1 and click 2, double-click
     // must report a notice and never fall through to opening the next row in the tree.
     for mode in [
-        herdr_file_viewer::config::DoubleClickFile::OpenWithApp,
-        herdr_file_viewer::config::DoubleClickFile::OpenInEditor,
+        file_viewer::config::DoubleClickFile::OpenWithApp,
+        file_viewer::config::DoubleClickFile::OpenInEditor,
     ] {
         let dir = TempDir::new();
         let a = dir.path().join("a.txt");
@@ -13983,8 +13978,8 @@ fn double_click_stale_deleted_row_before_first_click_does_not_open_next_file() {
     // b.txt, double-clicking row 1 must not let click 1 drop a.txt into b.txt and then let
     // click 2 launch b.txt externally.
     for mode in [
-        herdr_file_viewer::config::DoubleClickFile::OpenWithApp,
-        herdr_file_viewer::config::DoubleClickFile::OpenInEditor,
+        file_viewer::config::DoubleClickFile::OpenWithApp,
+        file_viewer::config::DoubleClickFile::OpenInEditor,
     ] {
         let dir = TempDir::new();
         let a = dir.path().join("a.txt");
@@ -14031,7 +14026,7 @@ fn double_click_file_does_not_open_fallback_after_focus_gain_shifts_row() {
     let (mut ctrl, _, _) = controller(dir.path(), false, StubGit::default(), false);
     let (opener, log) = FakeOpener::new(OutcomeKind::Launched);
     ctrl.set_opener(Box::new(opener));
-    ctrl.apply_double_click_file(herdr_file_viewer::config::DoubleClickFile::OpenWithApp);
+    ctrl.apply_double_click_file(file_viewer::config::DoubleClickFile::OpenWithApp);
     ctrl.set_pane_geometry(wide_geometry());
 
     ctrl.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 6, 1));
@@ -14053,8 +14048,8 @@ fn double_click_file_hand_off_refuses_file_behind_symlinked_folder() {
     use std::os::unix::fs::symlink;
 
     for mode in [
-        herdr_file_viewer::config::DoubleClickFile::OpenWithApp,
-        herdr_file_viewer::config::DoubleClickFile::OpenInEditor,
+        file_viewer::config::DoubleClickFile::OpenWithApp,
+        file_viewer::config::DoubleClickFile::OpenInEditor,
     ] {
         let dir = TempDir::new();
         let outside = TempDir::new();
@@ -14106,7 +14101,7 @@ fn double_click_file_not_triggered_after_cursor_moves_away_or_tree_wheels() {
         let (mut ctrl, _, _) = controller(dir.path(), false, StubGit::default(), false);
         let (opener, log) = FakeOpener::new(OutcomeKind::Launched);
         ctrl.set_opener(Box::new(opener));
-        ctrl.apply_double_click_file(herdr_file_viewer::config::DoubleClickFile::OpenWithApp);
+        ctrl.apply_double_click_file(file_viewer::config::DoubleClickFile::OpenWithApp);
         ctrl.set_pane_geometry(wide_geometry());
 
         ctrl.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 6, 1));
@@ -14129,7 +14124,7 @@ fn double_click_file_not_triggered_after_cursor_moves_away_or_tree_wheels() {
         let (mut ctrl, _, _) = controller(dir.path(), false, StubGit::default(), false);
         let (opener, log) = FakeOpener::new(OutcomeKind::Launched);
         ctrl.set_opener(Box::new(opener));
-        ctrl.apply_double_click_file(herdr_file_viewer::config::DoubleClickFile::OpenWithApp);
+        ctrl.apply_double_click_file(file_viewer::config::DoubleClickFile::OpenWithApp);
         ctrl.set_pane_geometry(wide_geometry());
 
         ctrl.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 6, 1));

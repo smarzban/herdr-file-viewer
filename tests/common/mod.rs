@@ -4,14 +4,14 @@
 
 #![allow(dead_code)] // not every integration test uses every helper
 
-use herdr_file_viewer::controller::{
+use file_viewer::controller::{
     Clipboard, ContentProvider, EditorHandoff, EditorOutcome, GitService, RenderResult,
 };
-use herdr_file_viewer::git::{Baseline, Status};
-use herdr_file_viewer::presenter::PreviewProjection;
-use herdr_file_viewer::root::Resolved;
-use herdr_file_viewer::text_layout::{MarkedLines, WrapIndex};
-use herdr_file_viewer::view_policy::ViewMode;
+use file_viewer::git::{Baseline, Status};
+use file_viewer::presenter::PreviewProjection;
+use file_viewer::root::Resolved;
+use file_viewer::text_layout::{MarkedLines, WrapIndex};
+use file_viewer::view_policy::ViewMode;
 use ratatui::text::Text;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -202,11 +202,11 @@ pub fn canon(p: &Path) -> PathBuf {
 /// A `Command` that runs the built viewer binary with its cwd set to `dir`. The e2e tests
 /// wrap this in an `expectrl` pty session; callers add env (e.g. `EDITOR`) before spawning.
 pub fn viewer_command(dir: &Path) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_herdr-file-viewer"));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_file-viewer"));
     cmd.current_dir(dir);
     // Tests must never reach the network: disable the once-a-day update check in every spawned
     // viewer (it would otherwise run `git ls-remote` against the real repo).
-    cmd.env("HERDR_FILE_VIEWER_NO_UPDATE_CHECK", "1");
+    cmd.env("FILE_VIEWER_NO_UPDATE_CHECK", "1");
     // Scrub ambient host env vars so e2e tests are hermetic whether cargo test runs inside herdr,
     // inside Rex, or in a standalone shell. Individual tests re-add the host vars they want.
     for var in [
@@ -218,6 +218,8 @@ pub fn viewer_command(dir: &Path) -> Command {
         "REX_SESSION",
         "REX_BLOCK",
         "REX_BIN",
+        "FILE_VIEWER_ROOT",
+        "HERDR_FILE_VIEWER_ROOT",
     ] {
         cmd.env_remove(var);
     }
@@ -226,14 +228,15 @@ pub fn viewer_command(dir: &Path) -> Command {
 
 /// A viewer command for an e2e fixture that deliberately supplies fresh cached remote notices.
 ///
-/// This is opt-in: it removes only [`herdr_file_viewer::update::DISABLE_ENV`] from
-/// [`viewer_command`], leaving
+/// This is opt-in: it removes only [`file_viewer::update::DISABLE_ENV`] (and legacy
+/// [`file_viewer::update::LEGACY_DISABLE_ENV`]) from [`viewer_command`], leaving
 /// every other suite environment setting intact. The caller must set an isolated cache directory
 /// with a current successful-check timestamp, so cache freshness, never a network request, suppresses
 /// refresh.
 pub fn viewer_command_with_notices(dir: &Path) -> Command {
     let mut cmd = viewer_command(dir);
-    cmd.env_remove(herdr_file_viewer::update::DISABLE_ENV);
+    cmd.env_remove(file_viewer::update::DISABLE_ENV)
+        .env_remove(file_viewer::update::LEGACY_DISABLE_ENV);
     cmd
 }
 

@@ -33,7 +33,7 @@ open and toggle actions.
 - **Preview support does not guarantee parity.** The project's required CI gate has no Windows host;
   the `windows-latest` job is advisory. A Windows-specific regression can therefore land between
   releases. Full feature parity with Linux and macOS is the goal. [Open an
-  issue](https://github.com/smarzban/herdr-file-viewer/issues) for a Windows-specific problem.
+  issue](https://github.com/smarzban/file-viewer/issues) for a Windows-specific problem.
 - **Open at another directory is Linux/macOS only for now.** `open-file-viewer-at` and
   `open-file-viewer-at-tab` (and their root-picker popup) are not declared for Windows; use WSL.
 - **`e` falls back to Notepad.** With neither `editor` nor `$EDITOR` set, the editor hand-off opens

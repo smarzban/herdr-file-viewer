@@ -89,7 +89,7 @@ mod unix_sh {
         let root = tmp("root");
         let stub = root.join("bin");
         let server = root.join("server");
-        let out = root.join("target/release/herdr-file-viewer");
+        let out = root.join("target/release/file-viewer");
         let urllog = root.join("urls.log");
         fs::create_dir_all(&stub).unwrap();
         fs::create_dir_all(&server).unwrap();
@@ -97,7 +97,7 @@ mod unix_sh {
         let cargo_toml = root.join("Cargo.toml");
         fs::write(
             &cargo_toml,
-            format!("[package]\nname = \"herdr-file-viewer\"\nversion = \"{version}\"\n"),
+            format!("[package]\nname = \"file-viewer\"\nversion = \"{version}\"\n"),
         )
         .unwrap();
 
@@ -116,7 +116,7 @@ mod unix_sh {
             let hash = if corrupt_sums { "0".repeat(64) } else { real };
             fs::write(
                 server.join("SHA256SUMS"),
-                format!("{hash}  herdr-file-viewer-{triple}\n"),
+                format!("{hash}  file-viewer-{triple}\n"),
             )
             .unwrap();
         }
@@ -246,7 +246,7 @@ mod unix_sh {
         assert!(
             o.urls
                 .iter()
-                .any(|u| u.ends_with("/v1.2.0/herdr-file-viewer-aarch64-apple-darwin")),
+                .any(|u| u.ends_with("/v1.2.0/file-viewer-aarch64-apple-darwin")),
             "fetched exactly the version+triple asset, never 'latest'; urls: {:?}",
             o.urls
         );
@@ -264,7 +264,7 @@ mod unix_sh {
         assert!(
             o.urls
                 .iter()
-                .any(|u| u.ends_with("/v1.2.0/herdr-file-viewer-x86_64-apple-darwin")),
+                .any(|u| u.ends_with("/v1.2.0/file-viewer-x86_64-apple-darwin")),
             "urls: {:?}",
             o.urls
         );
@@ -277,7 +277,7 @@ mod unix_sh {
         assert!(
             o.urls
                 .iter()
-                .any(|u| u.ends_with("/v1.2.0/herdr-file-viewer-x86_64-unknown-linux-musl")),
+                .any(|u| u.ends_with("/v1.2.0/file-viewer-x86_64-unknown-linux-musl")),
             "urls: {:?}",
             o.urls
         );
@@ -398,7 +398,7 @@ mod unix_sh {
         assert!(
             o.urls
                 .iter()
-                .any(|u| u.contains("herdr-file-viewer-x86_64-unknown-linux-musl")),
+                .any(|u| u.contains("file-viewer-x86_64-unknown-linux-musl")),
             "the binary download must happen (no commit gate before it); urls: {:?}",
             o.urls
         );
@@ -428,6 +428,138 @@ mod unix_sh {
         assert!(o.fell_back(), "stdout: {}\nstderr: {}", o.stdout, o.stderr);
         assert!(o.placed.is_none(), "must not install anything");
         let _ = fs::remove_dir_all(&gitdir);
+    }
+
+    #[test]
+    fn default_out_and_base_url_download_from_renamed_repo_to_renamed_binary() {
+        let root = tmp("defaults");
+        let stub = root.join("bin");
+        let server = root.join("server");
+        let urllog = root.join("urls.log");
+        fs::create_dir_all(&stub).unwrap();
+        fs::create_dir_all(&server).unwrap();
+
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"file-viewer\"\nversion = \"1.19.0\"\n",
+        )
+        .unwrap();
+        let bin_blob: &[u8] = b"#!/bin/sh\necho default-path-viewer\n";
+        fs::write(server.join("bin"), bin_blob).unwrap();
+        let hash = sha256_of(&server.join("bin"));
+        fs::write(
+            server.join("SHA256SUMS"),
+            format!("{hash}  file-viewer-aarch64-apple-darwin\n"),
+        )
+        .unwrap();
+
+        write_exec(
+            &stub.join("uname"),
+            "#!/bin/sh\ncase \"$1\" in -s) echo Darwin ;; -m) echo arm64 ;; *) echo Darwin ;; esac\n",
+        );
+        write_exec(
+            &stub.join("curl"),
+            &format!(
+                "#!/bin/sh\ndest=\"\"; url=\"\"\n\
+                 while [ $# -gt 0 ]; do case \"$1\" in -o) dest=\"$2\"; shift 2 ;; -*) shift ;; *) url=\"$1\"; shift ;; esac; done\n\
+                 echo \"$url\" >> \"{log}\"\n\
+                 case \"$url\" in\n  */SHA256SUMS) cp \"{srv}/SHA256SUMS\" \"$dest\" ;;\n  */file-viewer-aarch64-apple-darwin) cp \"{srv}/bin\" \"$dest\" ;;\n  *) exit 22 ;;\nesac\n",
+                log = urllog.display(),
+                srv = server.display(),
+            ),
+        );
+        write_exec(&stub.join("cargo"), "#!/bin/sh\nexit 99\n");
+
+        let path = format!("{}:{}", stub.display(), std::env::var("PATH").unwrap());
+        let output = Command::new("sh")
+            .arg(script_path())
+            .env("PATH", path)
+            .env("HOME", &root)
+            .env("FV_REPO_ROOT", &root)
+            .env_remove("FV_CARGO_TOML")
+            .env_remove("FV_OUT")
+            .env_remove("FV_BASE_URL")
+            .output()
+            .expect("run fetch-or-build.sh with default FV_OUT and FV_BASE_URL");
+        assert!(
+            output.status.success(),
+            "stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let urls = fs::read_to_string(&urllog).unwrap();
+        assert!(
+            urls.lines()
+                .any(|u| u == "https://github.com/smarzban/file-viewer/releases/download/v1.19.0/file-viewer-aarch64-apple-darwin"),
+            "expected exact GitHub release URL in:\n{urls}"
+        );
+        let installed = fs::read(root.join("target/release/file-viewer"))
+            .expect("must install to default target/release/file-viewer");
+        assert_eq!(installed, bin_blob);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn falls_back_to_legacy_asset_name_for_pre_rename_release() {
+        let root = tmp("legacy-asset");
+        let stub = root.join("bin");
+        let server = root.join("server");
+        let urllog = root.join("urls.log");
+        fs::create_dir_all(&stub).unwrap();
+        fs::create_dir_all(&server).unwrap();
+
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"file-viewer\"\nversion = \"1.18.0\"\n",
+        )
+        .unwrap();
+        let bin_blob: &[u8] = b"#!/bin/sh\necho pre-rename-v1.18.0\n";
+        fs::write(server.join("bin"), bin_blob).unwrap();
+        let hash = sha256_of(&server.join("bin"));
+        fs::write(
+            server.join("SHA256SUMS"),
+            format!("{hash}  herdr-file-viewer-x86_64-unknown-linux-musl\n"),
+        )
+        .unwrap();
+
+        write_exec(
+            &stub.join("uname"),
+            "#!/bin/sh\ncase \"$1\" in -s) echo Linux ;; -m) echo x86_64 ;; *) echo Linux ;; esac\n",
+        );
+        write_exec(
+            &stub.join("curl"),
+            &format!(
+                "#!/bin/sh\ndest=\"\"; url=\"\"\n\
+                 while [ $# -gt 0 ]; do case \"$1\" in -o) dest=\"$2\"; shift 2 ;; -*) shift ;; *) url=\"$1\"; shift ;; esac; done\n\
+                 echo \"$url\" >> \"{log}\"\n\
+                 case \"$url\" in\n  */SHA256SUMS) cp \"{srv}/SHA256SUMS\" \"$dest\" ;;\n  */herdr-file-viewer-x86_64-unknown-linux-musl) cp \"{srv}/bin\" \"$dest\" ;;\n  *) exit 22 ;;\nesac\n",
+                log = urllog.display(),
+                srv = server.display(),
+            ),
+        );
+        write_exec(&stub.join("cargo"), "#!/bin/sh\nexit 99\n");
+
+        let path = format!("{}:{}", stub.display(), std::env::var("PATH").unwrap());
+        let output = Command::new("sh")
+            .arg(script_path())
+            .env("PATH", path)
+            .env("HOME", &root)
+            .env("FV_REPO_ROOT", &root)
+            .env_remove("FV_CARGO_TOML")
+            .env_remove("FV_OUT")
+            .env_remove("FV_BASE_URL")
+            .output()
+            .expect("run fetch-or-build.sh on pre-rename v1.18.0 release");
+        assert!(
+            output.status.success(),
+            "stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let installed = fs::read(root.join("target/release/file-viewer"))
+            .expect("legacy prebuilt must still install to target/release/file-viewer");
+        assert_eq!(installed, bin_blob);
+        let _ = fs::remove_dir_all(&root);
     }
 } // mod unix_sh
 
@@ -541,7 +673,7 @@ function Invoke-WebRequest {{
         let root = tmp("root-ps1");
         let stub = root.join("bin");
         let server = root.join("server");
-        let out = root.join("target/release/herdr-file-viewer.exe");
+        let out = root.join("target/release/file-viewer.exe");
         let urllog = root.join("urls.log");
         fs::create_dir_all(&stub).unwrap();
         fs::create_dir_all(&server).unwrap();
@@ -549,12 +681,12 @@ function Invoke-WebRequest {{
         let cargo_toml = root.join("Cargo.toml");
         fs::write(
             &cargo_toml,
-            format!("[package]\nname = \"herdr-file-viewer\"\nversion = \"{version}\"\n"),
+            format!("[package]\nname = \"file-viewer\"\nversion = \"{version}\"\n"),
         )
         .unwrap();
 
         let triple = "x86_64-pc-windows-msvc";
-        let asset = format!("herdr-file-viewer-{triple}.exe");
+        let asset = format!("file-viewer-{triple}.exe");
         let bin_blob: &[u8] = b"fake windows prebuilt binary\r\n";
         fs::write(server.join("bin"), bin_blob).unwrap();
         let real_hash = sha256_of(&server.join("bin"));
@@ -637,7 +769,7 @@ function Invoke-WebRequest {{
         assert!(
             o.urls
                 .iter()
-                .any(|u| u.ends_with("/v1.2.0/herdr-file-viewer-x86_64-pc-windows-msvc.exe")),
+                .any(|u| u.ends_with("/v1.2.0/file-viewer-x86_64-pc-windows-msvc.exe")),
             "fetched exactly the version+triple .exe asset, never 'latest'; urls: {:?}",
             o.urls
         );
@@ -695,14 +827,14 @@ function Invoke-WebRequest {{
         let root = tmp("root-ps1-unmapped");
         let stub = root.join("bin");
         let server = root.join("server");
-        let out = root.join("target/release/herdr-file-viewer.exe");
+        let out = root.join("target/release/file-viewer.exe");
         let urllog = root.join("urls.log");
         fs::create_dir_all(&stub).unwrap();
         fs::create_dir_all(&server).unwrap();
         let cargo_toml = root.join("Cargo.toml");
         fs::write(
             &cargo_toml,
-            "[package]\nname = \"herdr-file-viewer\"\nversion = \"1.2.0\"\n",
+            "[package]\nname = \"file-viewer\"\nversion = \"1.2.0\"\n",
         )
         .unwrap();
         fs::write(
@@ -757,5 +889,67 @@ function Invoke-WebRequest {{
             s.contains("rustup.rs"),
             "the no-cargo message must point at how to get Rust, like the sh script"
         );
+    }
+
+    #[test]
+    fn default_out_and_base_url_download_from_renamed_repo_to_renamed_binary() {
+        let root = tmp("ps1-defaults");
+        let stub = root.join("bin");
+        let server = root.join("server");
+        let urllog = root.join("urls.log");
+        fs::create_dir_all(&stub).unwrap();
+        fs::create_dir_all(&server).unwrap();
+
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"file-viewer\"\nversion = \"1.19.0\"\n",
+        )
+        .unwrap();
+        let bin_blob: &[u8] = b"windows default-path binary\r\n";
+        fs::write(server.join("bin"), bin_blob).unwrap();
+        let hash = sha256_of(&server.join("bin"));
+        fs::write(
+            server.join("SHA256SUMS"),
+            format!("{hash}  file-viewer-x86_64-pc-windows-msvc.exe\n"),
+        )
+        .unwrap();
+        fs::write(server.join("COMMIT"), "unused\n").unwrap();
+        fs::write(stub.join("cargo.cmd"), "@echo off\r\nexit /b 99\r\n").unwrap();
+
+        let driver = root.join("driver.ps1");
+        write_driver(&driver, &script_path(), &server, &urllog, true);
+        let path = format!(
+            "{};{}",
+            stub.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let output = Command::new("powershell.exe")
+            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+            .arg(&driver)
+            .env("PATH", path)
+            .env("PROCESSOR_ARCHITECTURE", "AMD64")
+            .env("FV_REPO_ROOT", &root)
+            .env_remove("FV_CARGO_TOML")
+            .env_remove("FV_OUT")
+            .env_remove("FV_BASE_URL")
+            .output()
+            .expect("run fetch-or-build.ps1 with default FV_OUT and FV_BASE_URL");
+        assert!(
+            output.status.success(),
+            "stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let urls = fs::read_to_string(&urllog).unwrap();
+        assert!(
+            urls.lines().any(|u| {
+                u == "https://github.com/smarzban/file-viewer/releases/download/v1.19.0/file-viewer-x86_64-pc-windows-msvc.exe"
+            }),
+            "expected exact GitHub release URL in:\n{urls}"
+        );
+        let installed = fs::read(root.join("target/release/file-viewer.exe"))
+            .expect("must install to default target/release/file-viewer.exe");
+        assert_eq!(installed, bin_blob);
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -30,7 +30,7 @@ fn default_viewer_command_keeps_remote_notices_disabled_for_the_rest_of_the_e2e_
     let command = viewer_command(dir.path());
     let disabled = command
         .get_envs()
-        .find(|(name, _)| *name == OsStr::new("HERDR_FILE_VIEWER_NO_UPDATE_CHECK"))
+        .find(|(name, _)| *name == OsStr::new("FILE_VIEWER_NO_UPDATE_CHECK"))
         .map(|(_, value)| value.map(|value| value.to_owned()));
 
     assert_eq!(
@@ -141,5 +141,42 @@ fn help_overlay_consumes_nav_keys_and_esc_returns() {
             assert_eq!(code, 0, "AC-20: no help-overlay key crashed the viewer")
         }
         other => panic!("expected a clean exit, got {other:?}"),
+    }
+}
+
+#[test]
+fn settings_tab_shows_legacy_config_path_when_loaded_via_fallback() {
+    let dir = TempDir::new();
+    let xdg = TempDir::new();
+    std::fs::write(dir.path().join("hello.txt"), "LEGACY_CFG_MARKER\n").unwrap();
+    let legacy_dir = xdg.path().join("herdr-file-viewer");
+    std::fs::create_dir_all(&legacy_dir).unwrap();
+    std::fs::write(legacy_dir.join("config.toml"), "scroll_lines = 7\n").unwrap();
+
+    let mut cmd = viewer_command(dir.path());
+    cmd.env("XDG_CONFIG_HOME", xdg.path())
+        .env("HOME", xdg.path())
+        .env_remove("HERDR_PLUGIN_CONFIG_DIR");
+
+    let mut s = Session::spawn(cmd).expect("spawn the viewer in a pty");
+    s.set_expect_timeout(Some(Duration::from_secs(15)));
+    s.expect("hello.txt").expect("viewer started");
+
+    // Open Help (`?`) and jump directly to tab 3 (Settings: 1=What's New, 2=Keybindings, 3=Settings).
+    s.send("?").expect("open help");
+    s.expect("Settings").expect("help overlay rendered");
+    s.send("3").expect("switch to Settings tab");
+    // Single-token anchor matching the legacy path directory actually loaded.
+    s.expect("herdr-file-viewer")
+        .expect("Settings tab must display the legacy config path when loaded via fallback");
+
+    // First `q` closes Help, second `q` exits the viewer.
+    s.send("q").expect("close help");
+    std::thread::sleep(Duration::from_millis(100));
+    s.send("q").expect("quit viewer");
+    s.expect(Eof).expect("viewer exits cleanly");
+    match s.get_process().wait().expect("reap") {
+        WaitStatus::Exited(_, code) => assert_eq!(code, 0),
+        other => panic!("expected clean exit, got {other:?}"),
     }
 }

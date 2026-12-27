@@ -7,12 +7,16 @@ use crate::context::LaunchContext;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
-/// Env var the root picker (`--pick-root`) sets through herdr's `plugin pane open --env` to root
-/// the viewer at an explicitly chosen directory instead of the invoking pane's cwd. It is the one
-/// sanctioned exception to "the root comes from the focused pane": a separate, explicit launch,
-/// never a flag on the default summon (the manifest pane command is relative, so `--cwd` would
-/// break the spawn — #139).
-pub const ROOT_ENV: &str = "HERDR_FILE_VIEWER_ROOT";
+/// Env var the root picker (`--pick-root`) or an agent sets to root the viewer at an explicitly
+/// chosen directory instead of the invoking pane's cwd. It is the one sanctioned exception to
+/// "the root comes from the focused pane": a separate, explicit launch, never a flag on the
+/// default summon (the manifest pane command is relative, so `--cwd` would break the spawn —
+/// #139).
+pub const ROOT_ENV: &str = "FILE_VIEWER_ROOT";
+
+/// Legacy alias for [`ROOT_ENV`], honoured as a fallback so existing scripts and agent prompts
+/// continue to work without migration.
+pub const LEGACY_ROOT_ENV: &str = "HERDR_FILE_VIEWER_ROOT";
 
 /// The shape of `HERDR_PLUGIN_CONTEXT_JSON`. Every field is optional so a partial or absent
 /// object degrades gracefully rather than failing to parse; unknown fields are ignored.
@@ -30,14 +34,30 @@ struct RawContext {
     workspace_id: Option<String>,
 }
 
+/// Read [`ROOT_ENV`], falling back to [`LEGACY_ROOT_ENV`] when unset or blank.
+pub fn root_env_with(get: impl Fn(&str) -> Option<String>) -> Option<String> {
+    get(ROOT_ENV)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| get(LEGACY_ROOT_ENV).filter(|s| !s.trim().is_empty()))
+}
+
+/// Build a `LaunchContext` from an injected env getter, fallback cwd, and directory predicate.
+pub fn from_env_with(
+    get: impl Fn(&str) -> Option<String>,
+    fallback_cwd: PathBuf,
+    is_dir: impl Fn(&Path) -> bool,
+) -> LaunchContext {
+    let json = get("HERDR_PLUGIN_CONTEXT_JSON");
+    let ctx = parse_context(json.as_deref(), fallback_cwd);
+    let root = root_env_with(get);
+    apply_root_override(ctx, root.as_deref(), is_dir)
+}
+
 /// Build a `LaunchContext` from the process environment: the injected context JSON, falling
 /// back to the process working directory. Never panics (AC-26).
 pub fn from_env() -> LaunchContext {
-    let json = std::env::var("HERDR_PLUGIN_CONTEXT_JSON").ok();
     let cwd = std::env::current_dir().unwrap_or_default();
-    let ctx = parse_context(json.as_deref(), cwd);
-    let root = std::env::var(ROOT_ENV).ok();
-    apply_root_override(ctx, root.as_deref(), Path::is_dir)
+    from_env_with(|k| std::env::var(k).ok(), cwd, Path::is_dir)
 }
 
 /// Layer an explicit [`ROOT_ENV`] root over the host context. A blank, relative, or

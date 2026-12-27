@@ -37,7 +37,7 @@ pub struct PreviewIdentity {
 /// after capture, allowing a pinned preview to survive a worktree switch or removal.
 ///
 /// ```compile_fail
-/// use herdr_file_viewer::preview::{
+/// use file_viewer::preview::{
 ///     BranchState, PreviewDocument, PreviewOrigin, PreviewPresentation,
 /// };
 ///

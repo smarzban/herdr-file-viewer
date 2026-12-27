@@ -4,8 +4,8 @@
 mod common;
 
 use common::{TempDir, init_repo_with_commit};
-use herdr_file_viewer::git::Status;
-use herdr_file_viewer::tree::{Node, NodeKind, TreeModel};
+use file_viewer::git::Status;
+use file_viewer::tree::{Node, NodeKind, TreeModel};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;

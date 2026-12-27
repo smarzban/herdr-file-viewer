@@ -40,9 +40,10 @@ fn picker_session(
         .env("HOME", home)
         .env("HERDR_BIN_PATH", herdr)
         .env("HERDR_PLUGIN_CONFIG_DIR", config_dir)
+        .env_remove("FILE_VIEWER_PICK_PLACEMENT")
         .env_remove("HERDR_FILE_VIEWER_PICK_PLACEMENT");
     if let Some(p) = placement {
-        cmd.env("HERDR_FILE_VIEWER_PICK_PLACEMENT", p);
+        cmd.env("FILE_VIEWER_PICK_PLACEMENT", p);
     }
     let mut s = Session::spawn(cmd).expect("spawn the picker in a pty");
     s.set_expect_timeout(Some(Duration::from_secs(15)));
@@ -79,7 +80,7 @@ fn tab_completes_and_enter_opens_a_viewer_tab_rooted_there() {
     let root = canon(&home.path().join("project-alpha"));
     let expected = format!(
         "plugin\npane\nopen\n--plugin\nherdr-file-viewer\n--entrypoint\nfile-viewer\n\
-         --placement\ntab\n--focus\n--env\nHERDR_FILE_VIEWER_ROOT={}\n",
+         --placement\ntab\n--focus\n--env\nFILE_VIEWER_ROOT={}\n",
         root.display()
     );
     assert_eq!(argv, expected);
@@ -130,7 +131,7 @@ fn default_placement_opens_a_split_in_the_configured_direction() {
     let argv = std::fs::read_to_string(&out).expect("herdr was called");
     let expected = format!(
         "plugin\npane\nopen\n--plugin\nherdr-file-viewer\n--entrypoint\nfile-viewer\n\
-         --placement\nsplit\n--direction\ndown\n--focus\n--env\nHERDR_FILE_VIEWER_ROOT={}\n",
+         --placement\nsplit\n--direction\ndown\n--focus\n--env\nFILE_VIEWER_ROOT={}\n",
         canon(&home.path().join("beta")).display()
     );
     assert_eq!(argv, expected);
@@ -185,7 +186,7 @@ fn picking_a_file_roots_at_its_directory_and_opens_it() {
     let dir = canon(&home.path().join("cfg"));
     assert!(
         argv.ends_with(&format!(
-            "--env\nHERDR_FILE_VIEWER_ROOT={}\n--env\nHERDR_FILE_VIEWER_OPEN={}\n",
+            "--env\nFILE_VIEWER_ROOT={}\n--env\nFILE_VIEWER_OPEN={}\n",
             dir.display(),
             dir.join("starter-config.toml").display()
         )),
@@ -202,8 +203,8 @@ fn viewer_opens_an_absolute_file_handed_over_with_its_root() {
     let root = canon(chosen.path());
 
     let mut cmd = viewer_command(launched_from.path());
-    cmd.env("HERDR_FILE_VIEWER_ROOT", &root)
-        .env("HERDR_FILE_VIEWER_OPEN", root.join("pick.txt"));
+    cmd.env("FILE_VIEWER_ROOT", &root)
+        .env("FILE_VIEWER_OPEN", root.join("pick.txt"));
     let mut s = Session::spawn(cmd).expect("spawn the viewer");
     s.set_expect_timeout(Some(Duration::from_secs(15)));
     s.expect("PICKED_FILE_MARKER")
@@ -224,8 +225,8 @@ fn a_picked_file_in_a_repo_subdirectory_opens_under_the_worktree_root() {
     let sub = canon(&repo.path().join("sub"));
 
     let mut cmd = viewer_command(launched_from.path());
-    cmd.env("HERDR_FILE_VIEWER_ROOT", &sub)
-        .env("HERDR_FILE_VIEWER_OPEN", sub.join("deep.txt"));
+    cmd.env("FILE_VIEWER_ROOT", &sub)
+        .env("FILE_VIEWER_OPEN", sub.join("deep.txt"));
     let mut s = Session::spawn(cmd).expect("spawn the viewer");
     s.set_expect_timeout(Some(Duration::from_secs(15)));
     s.expect("DEEP_FILE_MARKER")
@@ -247,8 +248,8 @@ fn renderers_run_from_the_launch_dir_not_the_followed_root() {
     std::fs::write(config.path().join("config.toml"), "syntax = \"ls\"\n").unwrap();
 
     let mut cmd = viewer_command(launched_from.path());
-    cmd.env("HERDR_FILE_VIEWER_ROOT", canon(root.path()))
-        .env("HERDR_FILE_VIEWER_OPEN", "view.txt")
+    cmd.env("FILE_VIEWER_ROOT", canon(root.path()))
+        .env("FILE_VIEWER_OPEN", "view.txt")
         .env("HERDR_PLUGIN_CONFIG_DIR", config.path());
     let mut s = Session::spawn(cmd).expect("spawn the viewer");
     s.set_expect_timeout(Some(Duration::from_secs(15)));
@@ -267,8 +268,8 @@ fn a_file_named_like_a_line_reference_opens_literally() {
     let root = canon(root.path());
 
     let mut cmd = viewer_command(launched_from.path());
-    cmd.env("HERDR_FILE_VIEWER_ROOT", &root)
-        .env("HERDR_FILE_VIEWER_OPEN", root.join("notes:12"));
+    cmd.env("FILE_VIEWER_ROOT", &root)
+        .env("FILE_VIEWER_OPEN", root.join("notes:12"));
     let mut s = Session::spawn(cmd).expect("spawn the viewer");
     s.set_expect_timeout(Some(Duration::from_secs(15)));
     s.expect("LITERAL_NAME_MARKER")
@@ -280,22 +281,25 @@ fn a_file_named_like_a_line_reference_opens_literally() {
 #[test]
 fn viewer_roots_at_the_handed_over_directory_not_its_cwd() {
     // The viewer herdr launches for the picker starts in the plugin dir with the invoking pane's
-    // context; HERDR_FILE_VIEWER_ROOT must win so the tree shows the chosen directory.
+    // context; FILE_VIEWER_ROOT (and legacy HERDR_FILE_VIEWER_ROOT) must win so the tree shows
+    // the chosen directory.
     let launched_from = TempDir::new();
     let chosen = TempDir::new();
     std::fs::write(launched_from.path().join("WRONG.txt"), "x\n").unwrap();
     std::fs::write(chosen.path().join("CHOSEN.txt"), "x\n").unwrap();
 
-    let mut cmd = viewer_command(launched_from.path());
-    cmd.env("HERDR_FILE_VIEWER_ROOT", chosen.path());
-    let mut s = Session::spawn(cmd).expect("spawn the viewer");
-    s.set_expect_timeout(Some(Duration::from_secs(15)));
-    s.expect("CHOSEN.txt")
-        .expect("the tree is rooted at the handed-over directory");
-    // The viewer moves its process cwd onto the root before the first frame, which is how the
-    // root-aware tab launcher reads a running viewer's root from herdr's `pane list`.
-    let pid = s.get_process().pid().as_raw() as u32;
-    assert_eq!(process_cwd(pid), canon(chosen.path()));
-    s.send("q").unwrap();
-    s.expect(Eof).expect("viewer exits");
+    for var in ["FILE_VIEWER_ROOT", "HERDR_FILE_VIEWER_ROOT"] {
+        let mut cmd = viewer_command(launched_from.path());
+        cmd.env(var, chosen.path());
+        let mut s = Session::spawn(cmd).expect("spawn the viewer");
+        s.set_expect_timeout(Some(Duration::from_secs(15)));
+        s.expect("CHOSEN.txt")
+            .expect("the tree is rooted at the handed-over directory");
+        // The viewer moves its process cwd onto the root before the first frame, which is how the
+        // root-aware tab launcher reads a running viewer's root from herdr's `pane list`.
+        let pid = s.get_process().pid().as_raw() as u32;
+        assert_eq!(process_cwd(pid), canon(chosen.path()));
+        s.send("q").unwrap();
+        s.expect(Eof).expect("viewer exits");
+    }
 }

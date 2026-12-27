@@ -4,20 +4,18 @@ mod common;
 
 use common::TempDir;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
-use herdr_file_viewer::controller::{
+use file_viewer::controller::{
     Components, ContentProvider, Controller, EditorHandoff, EditorOutcome, GitService,
     RenderResult, RootProviders,
 };
-use herdr_file_viewer::git::{Baseline, Status};
-use herdr_file_viewer::infile::SearchState;
-use herdr_file_viewer::intent::Intent;
-use herdr_file_viewer::opener::{Opener, OpenerOutcome};
-use herdr_file_viewer::presenter::{
-    Focus, PaneGeometry, PreviewProjection, PreviewViewports, draw,
-};
-use herdr_file_viewer::preview::PreviewPresentation;
-use herdr_file_viewer::search::Match;
-use herdr_file_viewer::view_policy::ViewMode;
+use file_viewer::git::{Baseline, Status};
+use file_viewer::infile::SearchState;
+use file_viewer::intent::Intent;
+use file_viewer::opener::{Opener, OpenerOutcome};
+use file_viewer::presenter::{Focus, PaneGeometry, PreviewProjection, PreviewViewports, draw};
+use file_viewer::preview::PreviewPresentation;
+use file_viewer::search::Match;
+use file_viewer::view_policy::ViewMode;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
@@ -356,12 +354,12 @@ fn pin_ready_controller() -> (TempDir, Controller) {
     std::fs::write(dir.path().join("preview.rs"), "placeholder\n").unwrap();
     let mut ctrl = controller(dir.path());
     await_content(&mut ctrl);
-    ctrl.set_preview_viewports(herdr_file_viewer::presenter::PreviewViewports {
+    ctrl.set_preview_viewports(file_viewer::presenter::PreviewViewports {
         active: (8, 4),
         pinned: None,
     });
     ctrl.handle(Intent::PinPreview);
-    ctrl.set_preview_viewports(herdr_file_viewer::presenter::PreviewViewports {
+    ctrl.set_preview_viewports(file_viewer::presenter::PreviewViewports {
         active: (8, 4),
         pinned: Some((8, 4)),
     });
@@ -654,12 +652,12 @@ fn pinned_unavailable_actions_are_consumed_with_a_notice() {
         components,
     );
     await_content(&mut ctrl);
-    ctrl.set_preview_viewports(herdr_file_viewer::presenter::PreviewViewports {
+    ctrl.set_preview_viewports(file_viewer::presenter::PreviewViewports {
         active: (8, 4),
         pinned: None,
     });
     ctrl.handle(Intent::PinPreview);
-    ctrl.set_preview_viewports(herdr_file_viewer::presenter::PreviewViewports {
+    ctrl.set_preview_viewports(file_viewer::presenter::PreviewViewports {
         active: (8, 4),
         pinned: Some((8, 4)),
     });

@@ -1,12 +1,12 @@
 //! Pinned and active preview projections share one drawing path.
 
-use herdr_file_viewer::presenter::{
+use file_viewer::presenter::{
     AnnotationIndicatorsView, CharSelView, ContentSearch, Focus, PreviewProjection, ViewState,
     draw, geometry,
 };
-use herdr_file_viewer::preview::{BranchState, PreviewOrigin};
-use herdr_file_viewer::render::to_text;
-use herdr_file_viewer::search::Match;
+use file_viewer::preview::{BranchState, PreviewOrigin};
+use file_viewer::render::to_text;
+use file_viewer::search::Match;
 use ratatui::{Terminal, backend::TestBackend};
 use std::path::PathBuf;
 
@@ -42,7 +42,7 @@ fn state(pinned: PreviewProjection) -> ViewState {
         tree_hscroll: 0,
         preview_split_pct: 50,
         split_pct: 20,
-        tree_position: herdr_file_viewer::config::TreePosition::Left,
+        tree_position: file_viewer::config::TreePosition::Left,
         tree_max_cols: 20,
         split_manual: false,
         zoomed: false,
@@ -75,7 +75,7 @@ fn render(
     state: &ViewState,
     width: u16,
     height: u16,
-) -> (String, herdr_file_viewer::presenter::PreviewViewports) {
+) -> (String, file_viewer::presenter::PreviewViewports) {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
     let mut viewports = Default::default();
     terminal

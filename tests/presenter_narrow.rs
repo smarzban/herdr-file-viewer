@@ -2,15 +2,15 @@
 //! Under 80 columns the focused column takes the full width and the other is hidden;
 //! at ≥ 80 columns both columns are shown.
 
-use herdr_file_viewer::annotation::LineRange;
-use herdr_file_viewer::git::Status;
-use herdr_file_viewer::presenter::{
+use file_viewer::annotation::LineRange;
+use file_viewer::git::Status;
+use file_viewer::presenter::{
     AnnotationEditorKind, AnnotationEditorView, AnnotationIndicatorsView, AnnotationOverviewView,
     AnnotationRowView, AnnotationTargetView, Focus, PreviewProjection, ViewState, draw,
 };
-use herdr_file_viewer::preview_layout::{LayoutInput, layout};
-use herdr_file_viewer::render::to_text;
-use herdr_file_viewer::tree::{Node, NodeKind};
+use file_viewer::preview_layout::{LayoutInput, layout};
+use file_viewer::render::to_text;
+use file_viewer::tree::{Node, NodeKind};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use std::path::PathBuf;
@@ -44,7 +44,7 @@ fn state(focus: Focus) -> ViewState {
         tree_hscroll: 0,
         preview_split_pct: 50,
         split_pct: 40,
-        tree_position: herdr_file_viewer::config::TreePosition::Left,
+        tree_position: file_viewer::config::TreePosition::Left,
         tree_max_cols: 1000, // high cap: percentage governs (narrow-layout tests ignore it anyway)
         split_manual: false,
         zoomed: false,

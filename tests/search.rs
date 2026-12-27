@@ -1,4 +1,4 @@
-use herdr_file_viewer::search::{Match, find_matches, smartcase_needle};
+use file_viewer::search::{Match, find_matches, smartcase_needle};
 
 // ── AC-9: every occurrence found, multiple per line, document order ──────────
 

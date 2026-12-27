@@ -1,6 +1,6 @@
 # Security
 
-`herdr-file-viewer` is a **read-only** viewer that routinely opens **untrusted** content. It may
+`file-viewer` is a **read-only** viewer that routinely opens **untrusted** content. It may
 browse an agent's worktree, a fresh clone, or files from a collaborator. Its security controls
 assume that this content is hostile.
 

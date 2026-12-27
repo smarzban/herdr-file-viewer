@@ -4,11 +4,11 @@
 mod common;
 
 use common::{TempDir, git};
-use herdr_file_viewer::git::{
+use file_viewer::git::{
     Baseline, Status, changed_set, commands_built, default_baseline, diff, diff_directory,
     diff_directory_unless, diff_unless, status,
 };
-use herdr_file_viewer::root::Resolved;
+use file_viewer::root::Resolved;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -1421,7 +1421,7 @@ fn head_state_reports_branch_and_head_commit() {
     // Its own repo from the start, so a git repo around the temp dir cannot answer instead.
     git(repo, &["init", "-q"]);
     assert_eq!(
-        herdr_file_viewer::git::head_state(repo),
+        file_viewer::git::head_state(repo),
         (None, None),
         "unborn HEAD"
     );
@@ -1433,11 +1433,11 @@ fn head_state_reports_branch_and_head_commit() {
     git(repo, &["checkout", "-q", "-b", "feature"]);
     let oid = git(repo, &["rev-parse", "HEAD"]);
     assert_eq!(
-        herdr_file_viewer::git::head_state(repo),
+        file_viewer::git::head_state(repo),
         (Some("feature".to_string()), Some(oid.clone()))
     );
     git(repo, &["checkout", "-q", "--detach"]);
-    assert_eq!(herdr_file_viewer::git::head_state(repo), (None, Some(oid)));
+    assert_eq!(file_viewer::git::head_state(repo), (None, Some(oid)));
 }
 
 /// A repo where the untracked `app/[id]/page.tsx` sits beside a tracked, modified `app/i/page.tsx`.

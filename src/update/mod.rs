@@ -28,10 +28,13 @@ pub(crate) const CHECK_INTERVAL_SECS: u64 = 24 * 60 * 60;
 const REFRESH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// Setting this env var (to anything) disables the update check and status notice entirely.
-pub const DISABLE_ENV: &str = "HERDR_FILE_VIEWER_NO_UPDATE_CHECK";
+pub const DISABLE_ENV: &str = "FILE_VIEWER_NO_UPDATE_CHECK";
+
+/// Legacy alias for [`DISABLE_ENV`], honoured as a fallback so existing setups keep working.
+pub const LEGACY_DISABLE_ENV: &str = "HERDR_FILE_VIEWER_NO_UPDATE_CHECK";
 
 /// The only authority the public-source gateway may query (and the source of [`repo_slug`]).
-const OFFICIAL_REPOSITORY_URL: &str = "https://github.com/smarzban/herdr-file-viewer";
+const OFFICIAL_REPOSITORY_URL: &str = "https://github.com/smarzban/file-viewer";
 
 /// The fixed official repository HTTPS URL.
 pub fn repo_url() -> &'static str {
@@ -698,7 +701,7 @@ mod tests {
     #[test]
     fn repo_slug_is_owner_repo() {
         // Derived from CARGO_PKG_REPOSITORY so it stays correct if the repo moves.
-        assert_eq!(repo_slug(), "smarzban/herdr-file-viewer");
+        assert_eq!(repo_slug(), "smarzban/file-viewer");
     }
 
     #[test]

@@ -1,7 +1,7 @@
 mod common;
 
 use common::TempDir;
-use herdr_file_viewer::repo_search::{self, SearchControl, SearchHit, SearchRequest};
+use file_viewer::repo_search::{self, SearchControl, SearchHit, SearchRequest};
 use std::fs;
 
 #[test]

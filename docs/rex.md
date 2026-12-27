@@ -1,6 +1,6 @@
 # Using with Rex terminal
 
-**herdr-file-viewer** supports [Rex terminal](https://www.superlogical.com/rex/docs) natively
+**file-viewer** supports [Rex terminal](https://www.superlogical.com/rex/docs) natively
 alongside herdr. Every core viewer feature works identically — `glow`/`delta`/`bat` rendering
 (including the bundled WCAG AA markdown palette even from a standalone binary), `f`, `s`, `/`,
 `:`, `L`, `a`/`A`, `p`, `c`/`d`/`b`/`D`/`v`/`w`/`i`/`x`, `y`/`Y` (OSC 52 clipboard), `e`
@@ -18,19 +18,21 @@ Requires **Rex API revision 10 or newer** (tested on Rex 1.0.1 / API revision 31
 
 ## Quick setup
 
-Build or install the `herdr-file-viewer` binary, then run:
+Build or install the `file-viewer` binary, then run:
 
 ```bash
-herdr-file-viewer setup rex
+file-viewer setup rex
 ```
 
 `setup rex`:
 1. Verifies the Rex CLI version (`rex --autostart=false version`).
 2. Checks `rex keymap --json` so it never silently overwrites an existing shortcut.
-3. Writes a managed module `herdr-file-viewer.lua` beside Rex's `init.lua` and adds one
-   `require("herdr-file-viewer")` line to `init.lua` (backing up `init.lua` first).
-4. Runs `rex config check` (restoring both files byte-for-byte if Rex reports an error) and
-   reloads Rex (`rex config reload`).
+3. Writes a managed module `file-viewer.lua` beside Rex's `init.lua` and adds one
+   `require("file-viewer")` line to `init.lua` (backing up `init.lua` first, and automatically
+   migrating any older managed `herdr-file-viewer.lua` install in place while preserving your
+   custom shortcuts).
+4. Runs `rex config check` (restoring every modified file byte-for-byte if Rex reports an error)
+   and reloads Rex (`rex config reload`).
 
 ## Actions & default shortcuts
 
@@ -47,26 +49,27 @@ All four actions also appear in Rex's command palette under **File Viewer**.
 
 ```bash
 # Override any default shortcut (or pass `none` to keep an action palette-only):
-herdr-file-viewer setup rex --split-key alt+v --at-tab-key none
+file-viewer setup rex --split-key alt+v --at-tab-key none
 
 # Re-running without key flags keeps your previously chosen shortcuts:
-herdr-file-viewer setup rex
+file-viewer setup rex
 
 # Probe whether Rex integration is installed (prints `bound` or `unbound`, never calls `rex`):
-herdr-file-viewer setup rex --check
+file-viewer setup rex --check
 
 # Skip reloading Rex after writing:
-herdr-file-viewer setup rex --no-reload
+file-viewer setup rex --no-reload
 
-# Remove `herdr-file-viewer.lua` and its `require` line cleanly:
-herdr-file-viewer setup rex --uninstall
+# Remove `file-viewer.lua` (and any legacy `herdr-file-viewer.lua`) and its `require` line cleanly:
+file-viewer setup rex --uninstall
 ```
 
 ## Configuration & environment
 
-- **Viewer config:** outside herdr, the viewer reads `~/.config/herdr-file-viewer/config.toml`
-  (or `$XDG_CONFIG_HOME/herdr-file-viewer/config.toml`; `%USERPROFILE%\.config\herdr-file-viewer\config.toml`
-  on Windows). See [Configuration](configuration.md).
+- **Viewer config:** outside herdr, the viewer reads `~/.config/file-viewer/config.toml`
+  (or `$XDG_CONFIG_HOME/file-viewer/config.toml`; `%USERPROFILE%\.config\file-viewer\config.toml`
+  on Windows), falling back automatically to the legacy `~/.config/herdr-file-viewer/config.toml`
+  path if present. See [Configuration](configuration.md).
 - **Rex CLI discovery:** uses `$REX_BIN` if set, then `rex` on `PATH`, then on macOS
   `/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex`.
 - **Rex config path:** uses `$REX_CONFIG` if set, else `$XDG_CONFIG_HOME/rex/init.lua` /

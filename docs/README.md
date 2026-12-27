@@ -1,12 +1,14 @@
 # Documentation
 
-These are the full docs for **herdr-file-viewer**, a git-aware, read-only file viewer that runs as a
-herdr TUI pane. Start with the [README](../README.md) for an overview and quick start.
+These are the full docs for **file-viewer**, a git-aware, read-only terminal file viewer for Rex,
+herdr, and standalone terminals. Start with the [README](../README.md) for an overview and quick
+start.
 
 ## Where to start
 
-- **Just installed it?** Read [Summoning the viewer](summoning.md) to bind a key and open it, then
-  read the [Usage guide](usage.md).
+- **Using Rex terminal?** Read [Using with Rex terminal](rex.md) (`file-viewer setup rex`).
+- **Using herdr?** Read [Summoning the viewer](summoning.md) to bind a key and open it, then read
+  the [Usage guide](usage.md).
 - **Want to know a key?** See [Keys and mouse](keys.md).
 - **Customizing it?** See [Configuration](configuration.md).
 - **On Windows?** See [Windows (preview)](windows.md).

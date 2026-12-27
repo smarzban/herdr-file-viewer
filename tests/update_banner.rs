@@ -6,21 +6,19 @@
 mod common;
 
 use common::TempDir;
-use herdr_file_viewer::controller::{
+use file_viewer::controller::{
     Components, ContentProvider, Controller, EditorHandoff, EditorOutcome, GitService,
     RenderResult, RootProviders,
 };
-use herdr_file_viewer::git::{Baseline, Status};
-use herdr_file_viewer::intent::Intent;
-use herdr_file_viewer::update::cache::{self, Cache};
-use herdr_file_viewer::update::dismissal::{
+use file_viewer::git::{Baseline, Status};
+use file_viewer::intent::Intent;
+use file_viewer::update::cache::{self, Cache};
+use file_viewer::update::dismissal::{
     DismissedSpotlight, FileSpotlightDismissalStore, SpotlightDismissalStore,
 };
-use herdr_file_viewer::update::spotlight_policy::{
-    SpotlightCache, SpotlightInput, cache_delta, project,
-};
-use herdr_file_viewer::update::{self, NoticeSnapshot, UpdateState, Version};
-use herdr_file_viewer::view_policy::ViewMode;
+use file_viewer::update::spotlight_policy::{SpotlightCache, SpotlightInput, cache_delta, project};
+use file_viewer::update::{self, NoticeSnapshot, UpdateState, Version};
+use file_viewer::view_policy::ViewMode;
 use ratatui::text::Text;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -717,7 +715,7 @@ fn withdrawal_freshness_and_replacement_remain_independent_of_a_prior_session_di
     assert!(fresh_withdrawal.spotlight.status_title().is_none());
     assert!(fresh_withdrawal.spotlight.whats_new_body().is_none());
     assert!(
-        !herdr_file_viewer::update::spotlight_policy::should_retrieve(
+        !file_viewer::update::spotlight_policy::should_retrieve(
             session_started_at_unix,
             &fresh_withdrawal.spotlight
         ),
@@ -733,7 +731,7 @@ fn withdrawal_freshness_and_replacement_remain_independent_of_a_prior_session_di
         session_started_at_unix,
     );
     assert!(
-        herdr_file_viewer::update::spotlight_policy::should_retrieve(
+        file_viewer::update::spotlight_policy::should_retrieve(
             session_started_at_unix,
             &stale_withdrawal.spotlight
         ),

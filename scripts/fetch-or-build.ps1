@@ -1,11 +1,11 @@
-# fetch-or-build.ps1 -- herdr [[build]] step for herdr-file-viewer (Windows).
+﻿# fetch-or-build.ps1 -- herdr [[build]] step for file-viewer (Windows).
 #
 # Windows PowerShell 5.1 (Desktop) compatible -- the in-box shell on Windows 10/11/Server, so
 # installing the viewer needs no extra tooling. The Windows sibling of fetch-or-build.sh: same
 # behaviour, different shell.
 #
 # Fast path: download the prebuilt binary that matches THIS source's declared version + platform
-# from the GitHub release, verify its SHA-256, and install it at target\release\herdr-file-viewer.exe.
+# from the GitHub release, verify its SHA-256, and install it at target\release\file-viewer.exe.
 # The match is by VERSION, not by exact commit: a checkout that is AHEAD of the matching release
 # (e.g. main has merged work that isn't tagged yet) still uses that released binary, so landing a
 # PR no longer forces new users to compile while a release is pending. Integrity is unchanged -- the
@@ -23,11 +23,11 @@
 
 $ErrorActionPreference = 'Stop'
 
-$Repo = 'smarzban/herdr-file-viewer'
+$Repo = 'smarzban/file-viewer'
 
 $RepoRoot = if ($env:FV_REPO_ROOT) { $env:FV_REPO_ROOT } else { Join-Path $PSScriptRoot '..' }
 $CargoToml = if ($env:FV_CARGO_TOML) { $env:FV_CARGO_TOML } else { Join-Path $RepoRoot 'Cargo.toml' }
-$Out = if ($env:FV_OUT) { $env:FV_OUT } else { Join-Path $RepoRoot 'target\release\herdr-file-viewer.exe' }
+$Out = if ($env:FV_OUT) { $env:FV_OUT } else { Join-Path $RepoRoot 'target\release\file-viewer.exe' }
 $BaseUrl = if ($env:FV_BASE_URL) { $env:FV_BASE_URL } else { "https://github.com/$Repo/releases/download" }
 
 # Build from source -- the original, unconditional behavior. A missing cargo gets a clear message
@@ -35,7 +35,7 @@ $BaseUrl = if ($env:FV_BASE_URL) { $env:FV_BASE_URL } else { "https://github.com
 function Build-FromSource {
     $cargo = Get-Command cargo -ErrorAction SilentlyContinue
     if (-not $cargo) {
-        [Console]::Error.WriteLine("herdr-file-viewer needs Rust 1.96+ to build, but cargo was not found. Install Rust from https://rustup.rs then re-run: herdr plugin install $Repo")
+        [Console]::Error.WriteLine("file-viewer needs Rust 1.96+ to build, but cargo was not found. Install Rust from https://rustup.rs then re-run: herdr plugin install $Repo")
         exit 1
     }
     & cargo build --release
@@ -44,7 +44,7 @@ function Build-FromSource {
 
 function Invoke-FvFallback {
     param([string]$Reason)
-    [Console]::Error.WriteLine("herdr-file-viewer: $Reason - building from source instead.")
+    [Console]::Error.WriteLine("file-viewer: $Reason - building from source instead.")
     if ($script:TmpDir -and (Test-Path $script:TmpDir)) {
         Remove-Item -Recurse -Force $script:TmpDir -ErrorAction SilentlyContinue
     }
@@ -107,7 +107,8 @@ if (Test-Path $CargoToml) {
 }
 if (-not $Version) { Invoke-FvFallback "could not read version from $CargoToml" }
 
-$Asset = "herdr-file-viewer-$Triple.exe"
+$Asset = "file-viewer-$Triple.exe"
+$LegacyAsset = "herdr-file-viewer-$Triple.exe"
 
 $script:TmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("fv-fob-" + [System.Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $script:TmpDir -Force | Out-Null
@@ -144,7 +145,17 @@ $SumsUrl = "$BaseUrl/v$Version/SHA256SUMS"
 $TmpBin = Join-Path $script:TmpDir $Asset
 $TmpSums = Join-Path $script:TmpDir 'SHA256SUMS'
 
-if (-not (Invoke-FvDownload $BinUrl $TmpBin)) { Invoke-FvFallback "prebuilt binary not available for v$Version ($Asset)" }
+# Try the current `file-viewer-$Triple.exe` asset first; if missing (e.g. a pre-rename release such
+# as v1.18.0 whose assets were published under `herdr-file-viewer-$Triple.exe`), fall back to the
+# legacy asset name and still verify its SHA-256 and install it to `target\release\file-viewer.exe`.
+if (-not (Invoke-FvDownload $BinUrl $TmpBin)) {
+    $LegacyUrl = "$BaseUrl/v$Version/$LegacyAsset"
+    if (Invoke-FvDownload $LegacyUrl $TmpBin) {
+        $Asset = $LegacyAsset
+    } else {
+        Invoke-FvFallback "prebuilt binary not available for v$Version ($Asset)"
+    }
+}
 if (-not (Invoke-FvDownload $SumsUrl $TmpSums)) { Invoke-FvFallback "checksums not available for v$Version" }
 
 # Expected hash = the SHA256SUMS line for our asset filename.
@@ -171,6 +182,6 @@ if ($OutDir -and -not (Test-Path $OutDir)) {
     New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
 }
 Move-Item -Force $TmpBin $Out
-[Console]::Out.WriteLine("herdr-file-viewer: installed prebuilt v$Version ($Triple), verified SHA-256.$AheadNote")
+[Console]::Out.WriteLine("file-viewer: installed prebuilt v$Version ($Triple), verified SHA-256.$AheadNote")
 Remove-Item -Recurse -Force $script:TmpDir -ErrorAction SilentlyContinue
 exit 0

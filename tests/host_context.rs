@@ -1,6 +1,6 @@
 //! Host Adapter: parse the injected launch context (AC-26).
 
-use herdr_file_viewer::host::{ROOT_ENV, apply_root_override, from_env, parse_context};
+use file_viewer::host::{ROOT_ENV, apply_root_override, from_env_with, parse_context};
 use std::path::{Path, PathBuf};
 
 #[test]
@@ -37,10 +37,33 @@ fn json_without_cwd_falls_back_but_keeps_other_fields() {
 
 #[test]
 fn from_env_without_context_is_cwd_only() {
-    // HERDR_PLUGIN_CONTEXT_JSON is unset in the test env → degrade to cwd (AC-26).
-    let ctx = from_env();
-    assert_eq!(ctx.cwd, std::env::current_dir().unwrap());
+    // Neither HERDR_PLUGIN_CONTEXT_JSON nor FILE_VIEWER_ROOT / HERDR_FILE_VIEWER_ROOT is set ->
+    // degrade to cwd (AC-26). Uses `from_env_with` so an ambient FILE_VIEWER_ROOT in the caller's
+    // shell never causes a false failure.
+    let cwd = std::env::current_dir().unwrap();
+    let ctx = from_env_with(|_| None, cwd.clone(), |_| true);
+    assert_eq!(ctx.cwd, cwd);
     assert_eq!(ctx.base_branch, None);
+
+    // Also prove `from_env_with` honors legacy HERDR_FILE_VIEWER_ROOT and prefers FILE_VIEWER_ROOT.
+    let old = abs("/legacy-root");
+    let new = abs("/new-root");
+    let ctx_legacy = from_env_with(
+        |k| (k == "HERDR_FILE_VIEWER_ROOT").then(|| old.clone()),
+        cwd.clone(),
+        |_| true,
+    );
+    assert_eq!(ctx_legacy.cwd, PathBuf::from(&old));
+    let ctx_new = from_env_with(
+        |k| match k {
+            "FILE_VIEWER_ROOT" => Some(new.clone()),
+            "HERDR_FILE_VIEWER_ROOT" => Some(old.clone()),
+            _ => None,
+        },
+        cwd,
+        |_| true,
+    );
+    assert_eq!(ctx_new.cwd, PathBuf::from(&new));
 }
 
 #[test]
@@ -116,9 +139,9 @@ fn malformed_json_still_yields_none_workspace_id() {
     assert_eq!(ctx.workspace_id, None);
 }
 
-// --- Explicit root override (`HERDR_FILE_VIEWER_ROOT`, set by the `--pick-root` popup) ---
+// --- Explicit root override (`FILE_VIEWER_ROOT` / legacy `HERDR_FILE_VIEWER_ROOT`) ---
 
-fn picked_ctx() -> herdr_file_viewer::context::LaunchContext {
+fn picked_ctx() -> file_viewer::context::LaunchContext {
     parse_context(
         Some(r#"{"focused_pane_cwd":"/repo/sub","base_branch":"main","workspace_id":"w1"}"#),
         PathBuf::from("/fallback"),
@@ -128,9 +151,22 @@ fn picked_ctx() -> herdr_file_viewer::context::LaunchContext {
 #[test]
 fn root_env_var_name_is_pinned() {
     // The picker hands the chosen directory over under this exact name (`plugin pane open --env
-    // HERDR_FILE_VIEWER_ROOT=<dir>`); renaming it on one side only would silently root at the
-    // invoking pane again.
-    assert_eq!(ROOT_ENV, "HERDR_FILE_VIEWER_ROOT");
+    // FILE_VIEWER_ROOT=<dir>`); renaming it on one side only would silently root at the
+    // invoking pane again. Legacy `HERDR_FILE_VIEWER_ROOT` stays honoured as a fallback.
+    assert_eq!(ROOT_ENV, "FILE_VIEWER_ROOT");
+    assert_eq!(file_viewer::host::LEGACY_ROOT_ENV, "HERDR_FILE_VIEWER_ROOT");
+    assert_eq!(
+        file_viewer::host::root_env_with(|k| (k == "HERDR_FILE_VIEWER_ROOT").then(|| "/old".into())),
+        Some("/old".into())
+    );
+    assert_eq!(
+        file_viewer::host::root_env_with(|k| match k {
+            "FILE_VIEWER_ROOT" => Some("/new".into()),
+            "HERDR_FILE_VIEWER_ROOT" => Some("/old".into()),
+            _ => None,
+        }),
+        Some("/new".into())
+    );
 }
 
 /// An absolute path on this platform: `/x` on unix, `C:/x` on Windows (where a rootless `/x`

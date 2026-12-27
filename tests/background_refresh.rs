@@ -7,14 +7,14 @@ mod common;
 
 use common::TempDir;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use herdr_file_viewer::controller::{
+use file_viewer::controller::{
     Components, ContentProvider, Controller, EditorHandoff, EditorOutcome, GitService,
     RenderResult, RootProviders,
 };
-use herdr_file_viewer::git::{Baseline, Status};
-use herdr_file_viewer::intent::Intent;
-use herdr_file_viewer::preview::BranchState;
-use herdr_file_viewer::view_policy::ViewMode;
+use file_viewer::git::{Baseline, Status};
+use file_viewer::intent::Intent;
+use file_viewer::preview::BranchState;
+use file_viewer::view_policy::ViewMode;
 use ratatui::text::Text;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -1203,7 +1203,7 @@ fn settle(ctrl: &mut Controller) {
 #[test]
 fn judge_drag_across_a_branch_only_refresh() {
     use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
-    use herdr_file_viewer::presenter::geometry;
+    use file_viewer::presenter::geometry;
     use ratatui::layout::Rect;
     for change in [false, true] {
         let mut repo = OnBranches::new(MAIN, None, Box::new(Lines));

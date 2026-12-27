@@ -1,8 +1,8 @@
 #!/bin/sh
-# fetch-or-build.sh — herdr [[build]] step for herdr-file-viewer.
+# fetch-or-build.sh — herdr [[build]] step for file-viewer.
 #
 # Fast path: download the prebuilt binary that matches THIS source's declared version + platform
-# from the GitHub release, verify its SHA-256, and install it at target/release/herdr-file-viewer.
+# from the GitHub release, verify its SHA-256, and install it at target/release/file-viewer.
 # The match is by VERSION, not by exact commit: a checkout that is AHEAD of the matching release
 # (e.g. main has merged work that isn't tagged yet) still uses that released binary, so landing a
 # PR no longer forces new users to compile while a release is pending. Integrity is unchanged — the
@@ -15,12 +15,12 @@
 # FV_BASE_URL) so the logic is exercised by a hermetic test with stubbed uname/curl/cargo/git.
 set -u
 
-repo="smarzban/herdr-file-viewer"
+repo="smarzban/file-viewer"
 
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 repo_root="${FV_REPO_ROOT:-$script_dir/..}"
 cargo_toml="${FV_CARGO_TOML:-$repo_root/Cargo.toml}"
-out="${FV_OUT:-$repo_root/target/release/herdr-file-viewer}"
+out="${FV_OUT:-$repo_root/target/release/file-viewer}"
 base_url="${FV_BASE_URL:-https://github.com/$repo/releases/download}"
 
 have() { command -v "$1" >/dev/null 2>&1; }
@@ -31,14 +31,14 @@ have() { command -v "$1" >/dev/null 2>&1; }
 build_from_source() {
   [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
   if ! have cargo; then
-    echo "herdr-file-viewer needs Rust 1.96+ to build, but cargo was not found. Install Rust from https://rustup.rs then re-run: herdr plugin install $repo" >&2
+    echo "file-viewer needs Rust 1.96+ to build, but cargo was not found. Install Rust from https://rustup.rs then re-run: herdr plugin install $repo" >&2
     exit 1
   fi
   exec cargo build --release
 }
 
 fallback() {
-  echo "herdr-file-viewer: $1 — building from source instead." >&2
+  echo "file-viewer: $1 — building from source instead." >&2
   [ -n "${tmpdir:-}" ] && rm -rf "$tmpdir"
   build_from_source
 }
@@ -86,7 +86,8 @@ esac
 version=$(grep -E '^version *= *"' "$cargo_toml" 2>/dev/null | head -n 1 | sed -E 's/^version *= *"([^"]+)".*/\1/')
 [ -n "$version" ] || fallback "could not read version from $cargo_toml"
 
-asset="herdr-file-viewer-$triple"
+asset="file-viewer-$triple"
+legacy_asset="herdr-file-viewer-$triple"
 
 tmpdir=$(mktemp -d 2>/dev/null) || fallback "could not create a temp dir"
 trap 'rm -rf "$tmpdir"' EXIT
@@ -119,7 +120,17 @@ sums_url="$base_url/v$version/SHA256SUMS"
 tmpbin="$tmpdir/$asset"
 tmpsums="$tmpdir/SHA256SUMS"
 
-download "$bin_url" "$tmpbin"   || fallback "prebuilt binary not available for v$version ($asset)"
+# Try the current `file-viewer-$triple` asset first; if missing (e.g. a pre-rename release such as
+# v1.18.0 whose assets were published under `herdr-file-viewer-$triple`), fall back to the legacy
+# asset name and still verify its SHA-256 and install it to `target/release/file-viewer`.
+if ! download "$bin_url" "$tmpbin"; then
+  legacy_url="$base_url/v$version/$legacy_asset"
+  if download "$legacy_url" "$tmpbin"; then
+    asset="$legacy_asset"
+  else
+    fallback "prebuilt binary not available for v$version ($asset)"
+  fi
+fi
 download "$sums_url" "$tmpsums" || fallback "checksums not available for v$version"
 
 # Expected hash = the SHA256SUMS line for our asset filename. The separator before the name is
@@ -138,5 +149,5 @@ fi
 chmod +x "$tmpbin"
 mkdir -p "$(dirname "$out")"
 mv -f "$tmpbin" "$out" || fallback "could not install the verified binary to $out"
-echo "herdr-file-viewer: installed prebuilt v$version ($triple), verified SHA-256.$ahead_note"
+echo "file-viewer: installed prebuilt v$version ($triple), verified SHA-256.$ahead_note"
 exit 0

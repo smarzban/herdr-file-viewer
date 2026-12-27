@@ -12,8 +12,8 @@ use common::{
 use expectrl::process::unix::{PtyStream, UnixProcess, WaitStatus};
 use expectrl::process::{NonBlocking, Process};
 use expectrl::{Eof, Expect, Session};
-use herdr_file_viewer::update::cache::{self, Cache, PersistedReleaseDetails};
-use herdr_file_viewer::update::dismissal::{FileSpotlightDismissalStore, SpotlightDismissalStore};
+use file_viewer::update::cache::{self, Cache, PersistedReleaseDetails};
+use file_viewer::update::dismissal::{FileSpotlightDismissalStore, SpotlightDismissalStore};
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -119,7 +119,7 @@ fn spotlight_dismissal_survives_real_process_relaunch_and_keeps_updates() {
     let support = TempDir::new();
     std::fs::write(workspace.path().join("notice.txt"), "workspace bytes\n").unwrap();
     let cache_base = support.path().join("cache");
-    let cache_dir = cache_base.join("herdr-file-viewer");
+    let cache_dir = cache_base.join("file-viewer");
     seed_fresh_notices(&cache_dir);
     let config_dir = support.path().join("config");
     std::fs::create_dir_all(&config_dir).unwrap();
@@ -143,6 +143,7 @@ fn spotlight_dismissal_survives_real_process_relaunch_and_keeps_updates() {
         cmd.env("XDG_CACHE_HOME", &cache_base)
             .env("HERDR_PLUGIN_CONFIG_DIR", &config_dir)
             .env_remove("HERDR_PLUGIN_CONTEXT_JSON")
+            .env_remove("FILE_VIEWER_OPEN")
             .env_remove("HERDR_FILE_VIEWER_OPEN");
         let transcript = Transcript(Arc::new(Mutex::new(Vec::new())));
         let mut process = UnixProcess::spawn_command(cmd).unwrap();
@@ -202,7 +203,7 @@ fn cached_remote_notices_render_without_external_effects_or_workspace_mutation()
     git(root, &["commit", "-q", "-m", "remote-notice fixture"]);
 
     let cache_base = support.path().join("xdg-cache");
-    seed_fresh_notices(&cache_base.join("herdr-file-viewer"));
+    seed_fresh_notices(&cache_base.join("file-viewer"));
 
     let markers = support.path().join("markers");
     std::fs::create_dir_all(&markers).expect("create marker directory");
