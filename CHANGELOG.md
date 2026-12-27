@@ -7,46 +7,33 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-27
+
 ### Added
-- Standalone zero-Rust installers (`scripts/install.sh` for macOS/Linux and `scripts/install.ps1` for Windows PowerShell 5.1+) that download and SHA-256-verify published binaries with `FILE_VIEWER_VERSION` and `FILE_VIEWER_INSTALL_DIR` support, plus automated Homebrew formula generation (`file-viewer.rb` via `scripts/render-homebrew-formula.sh`) in the release workflow for `smarzban/homebrew-tap`. → [install](docs/install.md) · [Rex terminal](docs/rex.md)
-- Native [Rex terminal](docs/rex.md) support via `file-viewer setup rex` (`alt+f` split, `alt+shift+f` root-aware window, `alt+d` / `alt+shift+d` floating directory picker), native `Z` block zoom, `W` worktree agent badges/pre-select, `--print-root`, host-environment isolation (so running outside herdr never talks to a background herdr server), and an embedded `markdown-style.json` fallback for standalone installs. → [Rex terminal](docs/rex.md)
-- `double_click_file` configures what double-clicking a file in the tree does: `"activate"` (default zoom, same as `Enter`), `"open_with_app"` (same as `O`), or `"open_in_editor"` (same as `e`); folders always keep expand/collapse. Thanks @erkobg for the request (#232) → [configuration](docs/configuration.md) · [keys](docs/keys.md#mouse)
+- Native [Rex terminal](docs/rex.md) support via `file-viewer setup rex` (`alt+f` split, `alt+shift+f` window, `alt+d`/`alt+shift+d` directory picker), native `Z` zoom, `W` agent badges, `--print-root`, and standalone `glow` palette. → [Rex terminal](docs/rex.md)
+- Zero-Rust standalone installers for macOS, Linux, and Windows PowerShell (`FILE_VIEWER_VERSION`, `FILE_VIEWER_INSTALL_DIR`), plus a version-pinned Homebrew formula (`file-viewer.rb`) for `smarzban/homebrew-tap`. → [install](docs/install.md)
+- `double_click_file` configures double-clicking a file in the tree (`"activate"`, `"open_with_app"`, or `"open_in_editor"`). Thanks @erkobg for the request (#232) → [configuration](docs/configuration.md) · [keys](docs/keys.md#mouse)
 
 ### Changed
-- Renamed the crate, binary, release assets, Rex module (`file-viewer.lua`), standalone config/cache dirs (`~/.config/file-viewer`, `~/.cache/file-viewer`), and environment variables (`FILE_VIEWER_*`) from `herdr-file-viewer` to `file-viewer` (`smarzban/file-viewer`). Existing herdr installs need zero migration (the herdr plugin id remains `herdr-file-viewer`), `FILE_VIEWER_*` falls back to `HERDR_FILE_VIEWER_*`, standalone config falls back to `~/.config/herdr-file-viewer/config.toml`, and `file-viewer setup rex` automatically migrates an older `herdr-file-viewer.lua` setup in place while keeping custom shortcuts. → [install](docs/install.md) · [Rex terminal](docs/rex.md)
-- Scrolling a file no longer slows down with the number of its lines, wrapped or not. → [usage](docs/usage.md#viewing-a-file)
-- The `f` finder now ranks matches with fzf-style scoring: consecutive letters and word starts rank higher (e.g. `set` puts `settings.rs` above `sweet.rs`), file-name matches still outrank directory-only matches, shorter paths break ties, and case folding covers non-ASCII letters. Thanks @shakhin85 (#233) → [usage](docs/usage.md#finding-a-file-fast)
-- The viewer opens, refreshes and shows diffs faster: it starts fewer git processes and no longer pauses after each one. → [usage](docs/usage.md#git-awareness)
-- Returning to the pane, `r` and leaving the editor no longer freeze the viewer while git runs; change markers follow when it answers, and `r` replaces a git that hangs. → [usage](docs/usage.md#git-awareness)
-- In the `d` view, moving off a folder with many new files shows the next file at once instead of waiting for the whole folder diff. → [usage](docs/usage.md#git-awareness)
-- Markdown files and diffs appear at the width that suits them. A long one used to render up to three times while you watched, because the scrollbar disappearing behind `Rendering…` counted as a resize. In the `d` view a folder's diff now follows the pane when you resize it. → [usage](docs/usage.md#viewing-a-file)
+- Renamed the project, binary, release assets, config/cache dirs (`~/.config/file-viewer`), Rex module (`file-viewer.lua`), and `FILE_VIEWER_*` env vars from `herdr-file-viewer` to `file-viewer` (`smarzban/file-viewer`). Zero migration for existing herdr installs (`id` stays `herdr-file-viewer`); `HERDR_FILE_VIEWER_*`, legacy standalone config, and `herdr-file-viewer.lua` fall back or migrate automatically. → [install](docs/install.md) · [Rex terminal](docs/rex.md)
+- `f` finder ranks matches with fzf-style scoring (consecutive letters, word starts, filename over path, non-ASCII case folding). Thanks @shakhin85 (#233) → [usage](docs/usage.md#finding-a-file-fast)
+- Faster launch, tab summon, rapid `j` browsing, and scrolling: fewer git calls, background git refreshes on focus/`r`/editor return, instant folder-diff cancellation in `d`, and viewport-only rendering. → [usage](docs/usage.md#git-awareness)
+- Markdown files and diffs render once at their final width instead of flickering during scrollbar layout, and folder diffs in `d` resize with the pane. → [usage](docs/usage.md#viewing-a-file)
+- `?` Keybindings and remapping docs now describe `L` (tree-scroll / line-select) and `Tab` (tree, active preview, pinned preview). → [keys](docs/keys.md) · [configuration](docs/configuration.md#keybindings)
 
 ### Fixed
-- Untrusted partial clones can no longer trigger lazy fetches or remote transport helpers (`uploadpack`, `ssh`, `ext::`) while browsing, and an inherited `GIT_CONFIG` can no longer hide repository filters from the filter inventory. → [security](SECURITY.md)
-- Control characters hidden inside a malformed colour sequence are dropped from file content, and names in the open-at-directory prompt are cleaned like every other name. Neither reached the terminal before. → [security](SECURITY.md)
-- Wheel bursts coalesce intermediate redraws while input is queued, and scroll steps at a preview or tree edge skip redundant redraws and rescans, so rapid scrolling stays responsive. Thanks @gavraz (#222) → [usage](docs/usage.md#using-the-mouse)
-- `/` no longer freezes the viewer on a minified file with thousands of matches on one line. → [usage](docs/usage.md#navigating-within-a-file)
-- On Windows, `O` and `R` pass native backslash paths and quote the path for Explorer (`/select,"<path>"`), so files in folders with spaces, commas, or `=` open and reveal instead of falling back to Documents. Thanks @oakbal (#227) → [usage](docs/usage.md#handing-a-file-off)
-- A crash in a background render or search no longer leaves the terminal unusable while the viewer is still running, and a crashed project search says so instead of `No matches`.
-- Moving through the tree no longer lags in a directory with thousands of files: the tree reads each open folder once and remembers it. A file created or deleted elsewhere now shows at the next refresh (`r`, regaining focus, returning from the editor, or `b`) or when its folder is reopened, not on the next keypress. Thanks @shakhin85 (#234) → [usage](docs/usage.md#the-tree)
-- The `c` and `d` views stay responsive with thousands of changed files spread over many folders. → [usage](docs/usage.md#git-awareness)
-- Deleting a file elsewhere while selecting its lines with `L`, or annotating them, no longer attributes the copied reference or the note to another file. → [usage](docs/usage.md#git-awareness)
-- A note started with `a` right after `L` is no longer lost when the source view finishes loading. Any popup opened in that moment now stays open. → [usage](docs/usage.md#annotating-files-and-ranges)
-- In the `c` and `d` views, `e`, `O` and `R` no longer open a file outside the tree when its folder was replaced by a symlink. → [usage](docs/usage.md#the-tree)
-- A file's content appears sooner after you select it, and holding `j` shows the files that load fast enough instead of only `Rendering…`. → [usage](docs/usage.md#viewing-a-file)
-- A repository can no longer run a program through a submodule `diff.external` (or, on older git, a submodule textconv) while a diff is shown. Nested submodule diffs stay a one-line gitlink summary. → [security](SECURITY.md)
-- The tab launcher answers faster when the workspace has no viewer yet: it no longer asks git which repository you are in. → [summoning](docs/summoning.md)
-- A filter configured only inside a populated submodule no longer runs when the viewer reads status or a diff. Submodule worktrees are skipped during status and diff; changed submodule commits are still shown, and opening a submodule as the root inspects its files as usual. → [security](SECURITY.md) · [usage](docs/usage.md#git-awareness)
-- A file or folder whose name contains `[`, `*` or `?`, or starts with `:`, now shows its own diff. An untracked `app/[id]/page.tsx` could show the diff of `app/i/page.tsx`. → [usage](docs/usage.md#git-awareness)
-- The `?` Keybindings list and the remappable-actions table now describe `L` as tree-scroll or line-select, and `Tab` as cycling tree, active preview, and pinned preview. → [keys](docs/keys.md) · [configuration](docs/configuration.md#keybindings)
-- With wrapping on, `:`, `/`, the scroll end and mouse selection now land on the right row in files with Chinese, Japanese or Korean text, emoji or combined characters, and on indented lines in `L`. → [usage](docs/usage.md#navigating-within-a-file)
-- An emoji made of several characters, such as one with a skin tone, is marked and copied as one: a search match or a selection no longer cuts it in two, and the mouse picks the character under the pointer after it. → [usage](docs/usage.md#using-the-mouse)
-- The scrollbar of a wrapped file has the right size as soon as it appears, instead of after the next key press. → [usage](docs/usage.md#viewing-a-file)
-- A markdown file that needs a scrollbar at the full width but not at the narrower one no longer renders over and over at that exact pane height.
-- Reading a repository's filter configuration no longer waits forever when an included file does not return. The read gives up after a short budget and git features are unavailable in that repository, rather than running git with an unknown filter set.
-- A herdr that stops answering no longer freezes the viewer: `W` and `Z` wait at most 5 seconds for each answer they need from it. → [usage](docs/usage.md#switching-worktree)
-- A repository `core.worktree` that points at another directory no longer becomes the viewed tree. The viewer stays on the directory that was opened. → [usage](docs/usage.md#the-tree)
-- After a worktree switch, git status arriving late no longer resets the scroll and search of a file it does not change, replaces a file while its lines are being selected, or drops a queued `:` jump. Pressing `b` during the switch no longer empties the `d` view. → [usage](docs/usage.md#switching-worktree)
+- Untrusted repos can no longer run remote fetches, submodule `diff.external`/filters, or stall filter-config reads, and `core.worktree` cannot redirect the tree outside the opened directory. → [security](SECURITY.md)
+- Control characters in malformed ANSI escapes and open-at-directory prompt names are stripped before rendering. → [security](SECURITY.md)
+- Moving through large directories no longer lags: open folders cache their listings until refresh (`r`, focus, editor return, `b`) or reopen. Thanks @shakhin85 (#234) → [usage](docs/usage.md#the-tree)
+- Rapid mouse-wheel scrolling coalesces redraws and skips edge no-ops so scrolling stays responsive. Thanks @gavraz for the report (#222) → [usage](docs/usage.md#using-the-mouse)
+- On Windows, `O` and `R` quote native backslash paths for Explorer so files in folders with spaces, commas, or `=` open properly. Thanks @oakbal for the report (#227) → [usage](docs/usage.md#handing-a-file-off)
+- Wrapped `:`, `/`, `L`, mouse selection, and scrollbars now align across CJK, emoji, and indented lines, without re-rendering Markdown at the scrollbar threshold. → [usage](docs/usage.md#navigating-within-a-file)
+- Deleting a file or switching views during `L` no longer misattributes references or closes an `a` popup, and `e`/`O`/`R` block symlink escapes in `c`/`d`. → [usage](docs/usage.md#annotating-files-and-ranges)
+- `/` no longer freezes on minified files with thousands of matches on a single line. → [usage](docs/usage.md#navigating-within-a-file)
+- Background render or search panics no longer leave the terminal broken, and a crashed project search reports the error instead of `No matches`.
+- Files with `[`, `*`, `?`, or leading `:` show their own diffs, and `c`/`d` stay responsive with thousands of changed files. → [usage](docs/usage.md#git-awareness)
+- `W` and `Z` time out after 5 seconds if herdr stops answering, and late git status after a worktree switch preserves scroll, search, `L`, and `:` jumps. → [usage](docs/usage.md#switching-worktree)
+- On Windows, summoning the viewer in herdr focuses an existing Files pane or switches to its tab instead of opening a duplicate. → [windows](docs/windows.md)
 
 ## [1.18.0] - 2026-10-08
 

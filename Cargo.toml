@@ -1,6 +1,6 @@
 [package]
 name = "file-viewer"
-version = "1.18.0"
+version = "2.0.0"
 edition = "2024"
 rust-version = "1.96"
 description = "A git-aware, read-only terminal file viewer for Rex, herdr, and standalone terminals"
