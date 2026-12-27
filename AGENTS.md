@@ -291,15 +291,19 @@ assignment for every scalar `Config` field — keep its key list in lockstep wit
 4. **Tag `vX.Y.Z` AT the merge commit** (`git tag -a vX.Y.Z <merge-sha>` → push) so a bare
    `herdr plugin install`'s tagless-clone `HEAD` matches the published `COMMIT` asset. The tag push
    triggers `release.yml` (builds **4 binaries** — Linux musl, macOS arm64 + x86_64, Windows `.exe` —
-   plus `SHA256SUMS` + `COMMIT`, `--generate-notes`).
+   plus `SHA256SUMS`, `COMMIT`, and the syntax-checked Homebrew formula `file-viewer.rb`,
+   `--generate-notes`).
 5. **Set the release body FROM the CHANGELOG section** (single source of truth, so the notes can't
    drift from the changelog): extract this tag's `## [X.Y.Z]` block, drop the trailing `→ [docs]`
    pointers (a release note is a self-contained, pinned artifact), append a
    `**Full changelog:** <repo>/compare/vPREV...vX.Y.Z` line, then
    `gh release edit vX.Y.Z --notes-file <f>`. Extract with e.g.
    `awk '/^## \[X.Y.Z\]/{f=1;next} f&&/^## \[/{exit} f' CHANGELOG.md`.
-6. **Verify**: `gh release view vX.Y.Z` shows **6 assets** (4 binaries + `SHA256SUMS` + `COMMIT`),
-   not draft/prerelease.
+6. **Verify**: `gh release view vX.Y.Z` shows **7 assets** (4 binaries + `SHA256SUMS` + `COMMIT` +
+   `file-viewer.rb`), not draft/prerelease.
+7. **Update Homebrew tap (`smarzban/homebrew-tap`)**: download the published `file-viewer.rb`
+   release asset and commit it to `smarzban/homebrew-tap/Formula/file-viewer.rb` so
+   `brew install smarzban/tap/file-viewer` tracks `vX.Y.Z`.
 
 **Install gate (current, since PR #50):** the prebuilt binary is used by **declared version match**,
 not commit-exact; main being ahead of the tag no longer forces a source build. So features can

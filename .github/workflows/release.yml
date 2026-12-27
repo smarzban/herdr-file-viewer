@@ -93,13 +93,18 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
 
-      - name: Assemble release assets + SHA256SUMS
+      - name: Assemble release assets + SHA256SUMS + Homebrew formula
         shell: bash
         run: |
+          set -euo pipefail
           mkdir -p release
           # Flatten the per-target binaries and concatenate their checksum lines into one file.
           find artifacts -type f -name 'file-viewer-*' ! -name '*.sha256' -exec cp {} release/ \;
@@ -110,12 +115,26 @@ jobs:
           # informational only: fetch-or-build.sh fetches it best-effort to note when the working
           # tree is ahead of the released v$version. Its absence is not an error.
           printf '%s\n' "$GITHUB_SHA" > release/COMMIT
+          # Render and syntax-check the version-pinned Homebrew formula for smarzban/homebrew-tap.
+          sh scripts/render-homebrew-formula.sh "$GITHUB_REF_NAME" release/SHA256SUMS "$GITHUB_REPOSITORY" > release/file-viewer.rb
+          ruby -c release/file-viewer.rb
           echo "Publishing:"; ls -l release; echo "--- SHA256SUMS ---"; cat release/SHA256SUMS; echo "--- COMMIT ---"; cat release/COMMIT
 
       - name: Create-or-update the release and upload assets
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
-            || gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes
+          set -euo pipefail
+          # Create new releases as a draft first so `/releases/latest` never points at a release
+          # before all binaries, SHA256SUMS, COMMIT, and file-viewer.rb finish uploading. Only
+          # undraft when this run created the draft, so a maintainer's pre-existing draft stays
+          # unpublished until they approve it.
+          created_draft=0
+          if ! gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$GITHUB_REF_NAME" --draft --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes
+            created_draft=1
+          fi
           gh release upload "$GITHUB_REF_NAME" release/* --clobber --repo "$GITHUB_REPOSITORY"
+          if [ "$created_draft" = 1 ]; then
+            gh release edit "$GITHUB_REF_NAME" --draft=false --repo "$GITHUB_REPOSITORY"
+          fi

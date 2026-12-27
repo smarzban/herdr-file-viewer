@@ -2,10 +2,14 @@
 
 Native Windows (`x86_64-pc-windows-msvc`) support is a **preview**, matching herdr's Windows
 support. The crate builds and the test suite runs as an advisory `windows-latest` CI job.
-Installation follows the Linux and macOS flow. `herdr plugin install` downloads a SHA-256-verified
-prebuilt binary through `scripts/fetch-or-build.ps1` or falls back to `cargo build --release`. It
-requires no extra tooling beyond Windows PowerShell 5.1. PowerShell launcher scripts implement the
-open and toggle actions.
+Installation follows the Linux and macOS flow. For standalone or Rex use, install the
+SHA-256-verified prebuilt binary with zero Rust via PowerShell 5.1+
+(`irm https://raw.githubusercontent.com/smarzban/file-viewer/main/scripts/install.ps1 | iex`,
+installing to `%LOCALAPPDATA%\Programs\file-viewer\bin\file-viewer.exe`; override with
+`FILE_VIEWER_VERSION` / `FILE_VIEWER_INSTALL_DIR`). For herdr, `herdr plugin install` downloads a
+SHA-256-verified prebuilt binary through `scripts/fetch-or-build.ps1` or falls back to
+`cargo build --release`. Both require no extra tooling beyond Windows PowerShell 5.1. PowerShell
+launcher scripts implement the open and toggle actions.
 
 - **On Windows, bind the `-windows` action ids.** herdr requires every action id to be unique, so
   the Windows launchers register as **`open-file-viewer-windows`** and
