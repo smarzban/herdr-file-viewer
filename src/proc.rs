@@ -325,7 +325,7 @@ fn strip_leading_ascii_bytes(s: &OsStr, n: usize) -> Option<OsString> {
     {
         use std::os::windows::ffi::{OsStrExt, OsStringExt};
         let wide: Vec<u16> = s.encode_wide().collect();
-        return wide.get(n..).map(OsString::from_wide);
+        wide.get(n..).map(OsString::from_wide)
     }
     #[cfg(not(windows))]
     {

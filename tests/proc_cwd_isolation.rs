@@ -1,4 +1,4 @@
-//! End-to-end subprocess CWD-isolation tests (own integration binary because recording
+//! End-to-end subprocess CWD-isolation test (own single-test integration binary because recording
 //! `LAUNCH_DIR`, changing process CWD to simulate `app::follow_root`, and prepending `.` onto
 //! `PATH` are process-wide).
 //!
@@ -12,8 +12,10 @@
 //! 3. A relative configured program (`./tools/...`) resolves against `launch_dir`, never against
 //!    the followed untrusted repository, on both Unix and Windows.
 //! 4. `git::status` never executes a planted `git` / `git.exe` decoy in the viewed repository.
-//! 5. No non-test source line outside `src/proc.rs` (and `src/git.rs`'s relative-repo fallback)
-//!    bypasses `proc::command` with a raw `Command::new`.
+//!
+//! Keep this binary strictly single-test so `unsafe { std::env::set_var / remove_var }` never
+//! runs concurrently with another test thread. (The static `Command::new` drift guard lives in
+//! `tests/docs_consistency.rs`.)
 
 mod common;
 
@@ -36,7 +38,7 @@ struct RestoreEnv {
 impl Drop for RestoreEnv {
     fn drop(&mut self) {
         let _ = std::env::set_current_dir(&self.cwd);
-        // SAFETY: isolated single-test integration binary; restored on drop.
+        // SAFETY: strictly single-test integration binary; no concurrent test threads exist.
         unsafe {
             match &self.path {
                 Some(p) => std::env::set_var("PATH", p),
@@ -147,15 +149,18 @@ fn marker_path(dir: &Path, stem: &str) -> PathBuf {
 fn subprocesses_never_resolve_or_run_in_followed_untrusted_cwd() {
     let orig_cwd = std::env::current_dir().expect("read initial cwd");
     let orig_path = std::env::var_os("PATH");
+
+    // Declare TempDirs BEFORE `_restore` so reverse drop order restores process CWD away from
+    // `untrusted` before `TempDir::drop` deletes it (Windows holds an open handle on CWD).
+    let launch = TempDir::new();
+    let untrusted = TempDir::new();
+    let trusted_bin = TempDir::new();
+    let probe_dir = TempDir::new();
     let _restore = RestoreEnv {
         cwd: orig_cwd,
         path: orig_path.clone(),
     };
 
-    let launch = TempDir::new();
-    let untrusted = TempDir::new();
-    let trusted_bin = TempDir::new();
-    let probe_dir = TempDir::new();
     init_repo_with_commit(untrusted.path());
 
     let template = MarkerTemplate::build(probe_dir.path());
@@ -189,7 +194,7 @@ fn subprocesses_never_resolve_or_run_in_followed_untrusted_cwd() {
         path_entries.extend(std::env::split_paths(orig));
     }
     let poisoned_path = std::env::join_paths(path_entries).expect("join PATH");
-    // SAFETY: isolated integration binary; `_restore` puts PATH back on drop.
+    // SAFETY: strictly single-test integration binary; `_restore` puts PATH back on drop.
     unsafe { std::env::set_var("PATH", &poisoned_path) };
 
     // Case A: bare program absent from trusted PATH must NOT execute the planted repo binary and
@@ -272,7 +277,7 @@ fn subprocesses_never_resolve_or_run_in_followed_untrusted_cwd() {
     // Case D: `git::status` against `untrusted` must run the real `git` on PATH, never the
     // decoy `git` / `git.exe` planted inside `untrusted` (even with `.` first in PATH).
     let out_d = probe_dir.path().join("case_d.txt");
-    // SAFETY: isolated integration binary; removed immediately below.
+    // SAFETY: strictly single-test integration binary; removed immediately below.
     unsafe { std::env::set_var(PROBE_GIT_DECOY_ENV, &out_d) };
     let statuses = file_viewer::git::status(untrusted.path());
     unsafe { std::env::remove_var(PROBE_GIT_DECOY_ENV) };
@@ -285,360 +290,5 @@ fn subprocesses_never_resolve_or_run_in_followed_untrusted_cwd() {
     assert!(
         !statuses.is_empty(),
         "real git should report the untracked markers in the temp repo"
-    );
-}
-
-/// Extract production (non-`#[cfg(test)]`) source lines with their 1-based line numbers.
-///
-/// Unlike splitting at the first `#[cfg(test)]`, this skips only each item, statement, or struct
-/// field actually annotated by `#[cfg(test)]` / `#[cfg(all(test, ...))]` (balancing braces,
-/// parens, brackets, and generics while ignoring strings, chars, and comments), so production
-/// code that follows inline `#[cfg(test)]` helpers or fields is still scanned.
-fn extract_production_lines(src: &str) -> Vec<(usize, &str)> {
-    let bytes = src.as_bytes();
-    let len = bytes.len();
-    let mut test_ranges: Vec<(usize, usize)> = Vec::new();
-
-    // Advance past a Rust comment or string/char literal starting at `i`; returns new index if
-    // consumed, or `None` if `bytes[i]` is normal code.
-    fn skip_non_code(bytes: &[u8], i: usize) -> Option<usize> {
-        let len = bytes.len();
-        // Line comment `//...`
-        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'/' {
-            let mut j = i + 2;
-            while j < len && bytes[j] != b'\n' {
-                j += 1;
-            }
-            return Some(j);
-        }
-        // Nested block comment `/* ... */`
-        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            let mut j = i + 2;
-            let mut depth = 1usize;
-            while j + 1 < len && depth > 0 {
-                if bytes[j] == b'/' && bytes[j + 1] == b'*' {
-                    depth += 1;
-                    j += 2;
-                } else if bytes[j] == b'*' && bytes[j + 1] == b'/' {
-                    depth -= 1;
-                    j += 2;
-                } else {
-                    j += 1;
-                }
-            }
-            return Some(j);
-        }
-        // Raw string `r#"..."#` / `br#"..."#`
-        let raw_start = if bytes[i] == b'r' {
-            Some(i + 1)
-        } else if i + 1 < len && bytes[i] == b'b' && bytes[i + 1] == b'r' {
-            Some(i + 2)
-        } else {
-            None
-        };
-        if let Some(mut j) = raw_start {
-            let mut hashes = 0usize;
-            while j < len && bytes[j] == b'#' {
-                hashes += 1;
-                j += 1;
-            }
-            if j < len && bytes[j] == b'"' {
-                j += 1;
-                while j < len {
-                    if bytes[j] == b'"' {
-                        let mut k = j + 1;
-                        let mut matched = 0usize;
-                        while k < len && matched < hashes && bytes[k] == b'#' {
-                            matched += 1;
-                            k += 1;
-                        }
-                        if matched == hashes {
-                            return Some(k);
-                        }
-                    }
-                    j += 1;
-                }
-                return Some(len);
-            }
-        }
-        // Quoted string `"..."` / `b"..."`
-        let str_start = if bytes[i] == b'"' {
-            Some(i + 1)
-        } else if i + 1 < len && bytes[i] == b'b' && bytes[i + 1] == b'"' {
-            Some(i + 2)
-        } else {
-            None
-        };
-        if let Some(mut j) = str_start {
-            while j < len {
-                if bytes[j] == b'\\' {
-                    j += 2;
-                } else if bytes[j] == b'"' {
-                    return Some(j + 1);
-                } else {
-                    j += 1;
-                }
-            }
-            return Some(len);
-        }
-        // Char/byte literal `'x'` / `'\''` / `b'x'` (distinguish from lifetime `'a`)
-        let char_start = if bytes[i] == b'\'' {
-            Some(i + 1)
-        } else if i + 1 < len && bytes[i] == b'b' && bytes[i + 1] == b'\'' {
-            Some(i + 2)
-        } else {
-            None
-        };
-        if let Some(j) = char_start {
-            if j + 1 < len && bytes[j] == b'\\' {
-                let mut k = j + 2;
-                while k < len && bytes[k] != b'\'' && bytes[k] != b'\n' {
-                    k += 1;
-                }
-                if k < len && bytes[k] == b'\'' {
-                    return Some(k + 1);
-                }
-            } else if j + 1 < len && bytes[j + 1] == b'\'' {
-                return Some(j + 2);
-            }
-        }
-        None
-    }
-
-    fn is_cfg_test_attr(attr_body: &str) -> bool {
-        let compact: String = attr_body.chars().filter(|c| !c.is_whitespace()).collect();
-        compact == "cfg(test)"
-            || (compact.starts_with("cfg(all(")
-                && (compact.contains("(test,")
-                    || compact.contains(",test,")
-                    || compact.contains(",test)")))
-    }
-
-    fn skip_attr(bytes: &[u8], i: usize) -> Option<(usize, usize, usize)> {
-        if i + 1 >= bytes.len() || bytes[i] != b'#' || bytes[i + 1] != b'[' {
-            return None;
-        }
-        let body_start = i + 2;
-        let mut j = body_start;
-        let mut depth = 1usize;
-        while j < bytes.len() && depth > 0 {
-            if let Some(next) = skip_non_code(bytes, j) {
-                j = next;
-                continue;
-            }
-            match bytes[j] {
-                b'[' => depth += 1,
-                b']' => depth -= 1,
-                _ => {}
-            }
-            j += 1;
-        }
-        Some((body_start, j.saturating_sub(1), j))
-    }
-
-    let mut i = 0;
-    while i < len {
-        if let Some(next) = skip_non_code(bytes, i) {
-            i = next;
-            continue;
-        }
-        if let Some((body_start, body_end, attr_end)) = skip_attr(bytes, i) {
-            let body = &src[body_start..body_end];
-            if is_cfg_test_attr(body) {
-                let span_start = i;
-                let mut j = attr_end;
-                // Skip whitespace, comments, and any stacked attributes before the annotated item.
-                loop {
-                    while j < len && bytes[j].is_ascii_whitespace() {
-                        j += 1;
-                    }
-                    if let Some(next) = skip_non_code(bytes, j) {
-                        j = next;
-                        continue;
-                    }
-                    if let Some((_, _, next)) = skip_attr(bytes, j) {
-                        j = next;
-                        continue;
-                    }
-                    break;
-                }
-                // Consume the single annotated item, statement, or struct field.
-                let mut brace = 0usize;
-                let mut paren = 0usize;
-                let mut bracket = 0usize;
-                let mut angle = 0usize;
-                let mut seen_brace = false;
-                while j < len {
-                    if let Some(next) = skip_non_code(bytes, j) {
-                        j = next;
-                        continue;
-                    }
-                    match bytes[j] {
-                        b'{' => {
-                            brace += 1;
-                            seen_brace = true;
-                        }
-                        b'}' => {
-                            brace = brace.saturating_sub(1);
-                            if seen_brace && brace == 0 {
-                                j += 1;
-                                break;
-                            }
-                        }
-                        b'(' => paren += 1,
-                        b')' => paren = paren.saturating_sub(1),
-                        b'[' => bracket += 1,
-                        b']' => bracket = bracket.saturating_sub(1),
-                        b'<' if !seen_brace => angle += 1,
-                        b'>' if !seen_brace => {
-                            let is_arrow = j > 0 && matches!(bytes[j - 1], b'-' | b'=');
-                            if !is_arrow {
-                                angle = angle.saturating_sub(1);
-                            }
-                        }
-                        b';' if !seen_brace && paren == 0 && bracket == 0 => {
-                            j += 1;
-                            break;
-                        }
-                        b',' if !seen_brace && paren == 0 && bracket == 0 && angle == 0 => {
-                            j += 1;
-                            break;
-                        }
-                        _ => {}
-                    }
-                    j += 1;
-                }
-                test_ranges.push((span_start, j));
-                i = j;
-                continue;
-            }
-            i = attr_end;
-            continue;
-        }
-        i += 1;
-    }
-
-    let mut out = Vec::new();
-    let mut offset = 0usize;
-    for (idx, line) in src.split_inclusive('\n').enumerate() {
-        let start = offset;
-        let end = offset + line.len();
-        offset = end;
-        let stripped = line.trim_end_matches(['\r', '\n']);
-        let lead = stripped.len() - stripped.trim_start().len();
-        let content_start = start + lead;
-        let content_end = start + stripped.len();
-        let in_test = content_start < content_end
-            && test_ranges
-                .iter()
-                .any(|&(ts, te)| content_start >= ts && content_end <= te);
-        if !in_test {
-            out.push((idx + 1, stripped));
-        }
-    }
-    out
-}
-
-fn find_raw_command_new_violations(rel: &str, content: &str) -> Vec<String> {
-    let mut violations = Vec::new();
-    for (line_no, line) in extract_production_lines(content) {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("//") {
-            continue;
-        }
-        let git_relative_fallback =
-            rel == "git.rs" && line.contains("crate::proc::resolve_program(");
-        if line.contains("Command::new(") && !git_relative_fallback {
-            violations.push(format!("src/{rel}:{line_no}: {trimmed}"));
-        }
-    }
-    violations
-}
-
-/// Drift guard: every non-test subprocess in `src/` must go through `proc::command` (with
-/// `src/git.rs`'s relative-repo fallback as the sole `proc::resolve_program` exception) so a new
-/// caller cannot re-introduce a raw `Command::new(...)` that resolves from the followed untrusted
-/// cwd.
-#[test]
-fn production_src_never_calls_raw_command_new_outside_proc_and_git_fallback() {
-    // Prove the scanner keeps checking production code AFTER inline `#[cfg(test)]` statements,
-    // struct fields, and helper functions — and rejects `resolve_program` outside `git.rs`.
-    let synthetic = r#"
-struct Foo {
-    #[cfg(test)]
-    hook: Option<Box<dyn FnMut() + Send>>,
-    real: bool,
-}
-impl Foo {
-    fn work(&self) {
-        #[cfg(test)]
-        tests::COUNT.set(1);
-        #[cfg(all(test, unix))]
-        fn helper() { let _ = Command::new("allowed-in-test"); }
-        let _ = Command::new("must-be-caught");
-        let _ = Command::new(crate::proc::resolve_program(OsStr::new("also-caught")));
-    }
-}
-#[cfg(test)]
-mod tests {
-    fn ok() { let _ = Command::new("allowed-in-mod-tests"); }
-}
-"#;
-    let caught = find_raw_command_new_violations("example.rs", synthetic);
-    assert_eq!(
-        caught.len(),
-        2,
-        "drift guard must catch production Command::new after inline #[cfg(test)] items and \
-         reject resolve_program outside git.rs: {caught:?}"
-    );
-    assert!(caught[0].contains("must-be-caught"));
-    assert!(caught[1].contains("also-caught"));
-
-    fn collect_rs(dir: &Path, out: &mut Vec<PathBuf>) {
-        for entry in fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                collect_rs(&path, out);
-            } else if path.extension().is_some_and(|e| e == "rs") {
-                out.push(path);
-            }
-        }
-    }
-
-    let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut files = Vec::new();
-    collect_rs(&src_root, &mut files);
-
-    let mut violations = Vec::new();
-    let mut controller_max_line = 0usize;
-    for file in files {
-        let rel = file
-            .strip_prefix(&src_root)
-            .unwrap()
-            .to_string_lossy()
-            .replace('\\', "/");
-        if rel == "proc.rs" {
-            continue;
-        }
-        let content = fs::read_to_string(&file).unwrap();
-        if rel == "controller/mod.rs" {
-            controller_max_line = extract_production_lines(&content)
-                .last()
-                .map(|&(n, _)| n)
-                .unwrap_or(0);
-        }
-        violations.extend(find_raw_command_new_violations(&rel, &content));
-    }
-
-    assert!(
-        controller_max_line > 4000,
-        "drift guard must scan past inline #[cfg(test)] lines in src/controller/mod.rs \
-         (reached line {controller_max_line})"
-    );
-    assert!(
-        violations.is_empty(),
-        "production code must build subprocesses via `crate::proc::command` instead of raw \
-         `Command::new(...)`:\n{}",
-        violations.join("\n")
     );
 }
