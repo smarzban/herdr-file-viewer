@@ -188,9 +188,10 @@ impl DocumentGateway {
             "{DOCUMENT_AUTHORITY}/{}/{object_id}/{path}",
             super::repo_slug()
         );
-        let result = curl_command_with_program(&self.program, &body, &url, remaining(deadline))
-            .map(|command| document_with_command(command, &body, deadline))
-            .unwrap_or(Source::Unavailable);
+        let result =
+            curl_command_with_program(&self.program, &run_dir, &body, &url, remaining(deadline))
+                .map(|command| document_with_command(command, &body, deadline))
+                .unwrap_or(Source::Unavailable);
         let _ = std::fs::remove_dir_all(&run_dir);
         result
     }
@@ -224,13 +225,15 @@ impl Default for DocumentGateway {
 /// `--write-out` writes the selected response variable to stdout.
 fn curl_command_with_program(
     program: impl AsRef<OsStr>,
+    run_dir: &Path,
     body: &Path,
     url: &str,
     timeout: Duration,
 ) -> Option<Command> {
     let max_time = curl_max_time(timeout)?;
-    let mut command = Command::new(program);
+    let mut command = crate::proc::command(program);
     command
+        .current_dir(run_dir)
         .arg("--disable")
         .arg("--proto")
         .arg("=https")
@@ -317,7 +320,7 @@ fn ls_remote_command(run_dir: &Path) -> Command {
 }
 
 fn ls_remote_command_with_program(program: impl AsRef<OsStr>, run_dir: &Path) -> Command {
-    let mut command = Command::new(program);
+    let mut command = crate::proc::command(program);
     command.args(["ls-remote", repo_url(), "HEAD", "refs/tags/v*"]);
     harden_git(&mut command, run_dir);
     command
@@ -1070,13 +1073,21 @@ mod tests {
 
     #[test]
     fn curl_command_inherits_proxy_and_ca_environment() {
+        let run_dir = Path::new("/some/private/doc-dir");
         let command = curl_command_with_program(
             "curl",
+            run_dir,
             Path::new("body"),
             "https://raw.githubusercontent.com/smarzban/file-viewer/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/CHANGELOG.md",
             Duration::from_secs(5),
         )
         .expect("positive curl timeout builds a command");
+
+        assert_eq!(
+            command.get_current_dir(),
+            Some(run_dir),
+            "curl runs inside its isolated private directory rather than the viewer's live cwd"
+        );
 
         for key in [
             "HTTPS_PROXY",

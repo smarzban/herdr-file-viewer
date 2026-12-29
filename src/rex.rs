@@ -120,10 +120,8 @@ pub struct RealRexRunner {
 
 impl RealRexRunner {
     fn build_command(program: &OsString, args: &[&str]) -> Command {
-        let mut command = Command::new(program);
-        crate::proc::in_launch_dir(&mut command)
-            .arg("--autostart=false")
-            .args(args);
+        let mut command = crate::proc::command(program);
+        command.arg("--autostart=false").args(args);
         command
     }
 
@@ -256,6 +254,9 @@ pub fn resolve_program(
     if let Some(path_var) = path_env {
         let exe_name = if cfg!(windows) { "rex.exe" } else { "rex" };
         for dir in std::env::split_paths(&path_var) {
+            if !crate::proc::is_absolute_program_path(dir.as_os_str(), cfg!(windows)) {
+                continue;
+            }
             let cand = dir.join(exe_name);
             if exists(&cand) {
                 return cand.into_os_string();
@@ -699,11 +700,19 @@ mod tests {
             OsString::from("/custom/rex")
         );
         let exe_name = if cfg!(windows) { "rex.exe" } else { "rex" };
-        let expected_path = Path::new("/fake/bin").join(exe_name);
+        let fake_bin = if cfg!(windows) {
+            r"C:\fake\bin"
+        } else {
+            "/fake/bin"
+        };
+        let expected_path = Path::new(fake_bin).join(exe_name);
+        let relative_and_abs = std::env::join_paths([Path::new("."), Path::new(fake_bin)]).unwrap();
         assert_eq!(
-            resolve_program(None, Some(OsString::from("/fake/bin")), |p| p
-                == expected_path),
-            expected_path.into_os_string()
+            resolve_program(None, Some(relative_and_abs), |p| {
+                p == Path::new(".").join(exe_name) || p == expected_path
+            }),
+            expected_path.into_os_string(),
+            "relative PATH entries (like '.') must be skipped so an untrusted cwd cannot hijack rex"
         );
         assert_eq!(
             resolve_program(None, None, |_| false),

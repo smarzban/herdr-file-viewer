@@ -304,13 +304,28 @@ fn restore_terminal_on_ui_panic(restore: PanicHook) {
 /// Keep the process cwd on the tree root, re-syncing after a worktree switch re-roots the
 /// session. herdr reports each pane's live process cwd in `pane list`, so this is how the
 /// root-aware tab launcher (`launch::launch_decision_tab`) learns which root a running viewer
-/// shows without any extra host API. Children must not inherit this cwd (it may be an untrusted
-/// repository): git runs with explicit `-C <repo>`, and every other external tool goes through
-/// [`crate::proc::in_launch_dir`], which pins it to the directory herdr launched us from.
-/// Best-effort: a failed `chdir` only makes the launcher open a fresh viewer instead of switching.
+/// shows without any extra host API. Children must not inherit this cwd or resolve binaries from
+/// it (it may be an untrusted repository): every external tool is built through
+/// [`crate::proc::command`], which resolves bare names from absolute `PATH` entries only, anchors
+/// relative program paths to the launch directory, and pins the child cwd to the launch directory
+/// (or a stricter private temp directory in `update::gateway`).
+/// Best-effort: a failed `chdir` (or an unavailable launch directory, e.g. deleted before startup)
+/// only makes the launcher open a fresh viewer instead of switching. Skipping `chdir` when no
+/// launch directory was recorded ensures children can never inherit an untrusted viewed repo cwd.
 fn follow_root(root: &Path, last: &mut PathBuf) {
-    if root != last.as_path() {
-        let _ = std::env::set_current_dir(root);
+    follow_root_if_anchored(root, last, crate::proc::has_launch_dir(), |dir| {
+        let _ = std::env::set_current_dir(dir);
+    });
+}
+
+fn follow_root_if_anchored(
+    root: &Path,
+    last: &mut PathBuf,
+    has_launch_dir: bool,
+    chdir: impl FnOnce(&Path),
+) {
+    if has_launch_dir && root != last.as_path() {
+        chdir(root);
         *last = root.to_path_buf();
     }
 }
@@ -1032,7 +1047,7 @@ impl Spawner for ProcessSpawner {
         // A failed `Command::status` (e.g. the binary is not on PATH) is a launch failure —
         // the editor never ran. Map it through `NotLaunched` so the controller words the
         // notice as "could not open editor" rather than as an editor exit.
-        let status = crate::proc::in_launch_dir(&mut Command::new(prog))
+        let status = crate::proc::command(prog)
             .args(args)
             .status()
             .map_err(SpawnError::NotLaunched)?;
@@ -1090,7 +1105,7 @@ fn spawn_opener_command(cmd: &mut Command) -> Result<(), SpawnError> {
 #[cfg(windows)]
 fn opener_raw_command(program: &OsStr, raw_arg: &OsStr) -> Command {
     use std::os::windows::process::CommandExt;
-    let mut cmd = Command::new(program);
+    let mut cmd = crate::proc::command(program);
     cmd.raw_arg(raw_arg);
     cmd
 }
@@ -1101,7 +1116,7 @@ impl Spawner for OpenerSpawner {
         let (prog, args) = argv
             .split_first()
             .ok_or_else(|| SpawnError::NotLaunched(io::Error::other("empty opener command")))?;
-        let mut cmd = Command::new(prog);
+        let mut cmd = crate::proc::command(prog);
         cmd.args(args);
         spawn_opener_command(&mut cmd)
     }
@@ -1331,6 +1346,26 @@ fn default_renderers() -> Renderers {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn follow_root_refuses_to_chdir_without_recorded_launch_dir() {
+        let mut last = PathBuf::new();
+        let mut chdir_targets = Vec::new();
+        follow_root_if_anchored(Path::new("/untrusted/repo"), &mut last, false, |p| {
+            chdir_targets.push(p.to_path_buf());
+        });
+        assert!(
+            chdir_targets.is_empty(),
+            "must not chdir into an untrusted repo when launch_dir is unavailable"
+        );
+        assert!(last.as_os_str().is_empty());
+
+        follow_root_if_anchored(Path::new("/untrusted/repo"), &mut last, true, |p| {
+            chdir_targets.push(p.to_path_buf());
+        });
+        assert_eq!(chdir_targets, vec![PathBuf::from("/untrusted/repo")]);
+        assert_eq!(last, PathBuf::from("/untrusted/repo"));
+    }
 
     const PANIC_FIXTURE_ENV: &str = "HERDR_FV_PANIC_HOOK_FIXTURE";
 

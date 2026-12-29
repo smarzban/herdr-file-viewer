@@ -6,9 +6,21 @@ assume that this content is hostile.
 
 ## Threat model & mitigations
 
-- **Read-only by construction.** The viewer never writes a file or mutates the git repository.
-  Every `git` call uses read-only subcommands; opening a file in an editor is a hand-off to an
-  external process, not an in-app edit.
+- **Read-only by construction.** The viewer never writes to the viewed directory or mutates the
+  git repository. Every `git` call uses read-only subcommands; opening a file in an editor is a
+  hand-off to an external process, not an in-app edit. The only viewer-owned writes are the
+  safe-to-delete cache/advisory files in the viewer's own cache directory (listed under remote
+  notices below) and explicit `file-viewer setup rex` configuration writes when the user invokes
+  that setup subcommand.
+
+- **External subprocesses are isolated from the viewed repository.** A running viewer keeps its
+  process working directory on the viewed root so host tab launchers can identify which root a
+  pane shows, but external tools (`glow`, `delta`, `bat`, `git`, `curl`, `herdr`, `rex`, editors,
+  and openers) never resolve executables from or inherit that directory: bare program names are
+  resolved from absolute `PATH` entries only (plus `%SystemRoot%\System32` / `%SystemRoot%` on
+  Windows, skipping relative entries such as `.` and failing closed when absent), relative
+  configured program paths are anchored to the launch directory before spawning, and child
+  processes run in the launch directory or a fresh private temporary directory.
 
 - **The viewer neutralizes terminal controls in untrusted file content.** External renderers receive
   content on **stdin**, never as a command argument, so a file name cannot inject an argument.
@@ -30,8 +42,8 @@ assume that this content is hostile.
   stdin and passes the terminal-control neutralizer, with no content-triggered actions. The
   complete, atomic, safe-to-delete cache (`update-check.json`), explicit spotlight dismissal
   record (`spotlight-dismissal.json`), and (for standalone installs outside a plugin checkout) the
-  materialized bundled Glow style (`markdown-style.json`) are the only viewer-owned persistent
-  writes. The bounded
+  materialized bundled Glow style (`markdown-style.json`) are the only persistent writes made
+  during viewer sessions (outside explicit `file-viewer setup rex` runs). The bounded
   dismissal record stores the last dismissed accepted title/body separately, so remote refreshes
   cannot overwrite it. None of these files affects the viewed root or Git repository.
 
