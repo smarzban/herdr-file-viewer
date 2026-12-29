@@ -42,8 +42,8 @@ assume that this content is hostile.
   stdin and passes the terminal-control neutralizer, with no content-triggered actions. The
   complete, atomic, safe-to-delete cache (`update-check.json`), explicit spotlight dismissal
   record (`spotlight-dismissal.json`), and (for standalone installs outside a plugin checkout) the
-  materialized bundled Glow style (`markdown-style.json`) are the only viewer-owned persistent
-  writes. The bounded
+  materialized bundled Glow style (`markdown-style.json`) are the only persistent writes made
+  during viewer sessions (outside explicit `file-viewer setup rex` runs). The bounded
   dismissal record stores the last dismissed accepted title/body separately, so remote refreshes
   cannot overwrite it. None of these files affects the viewed root or Git repository.
 

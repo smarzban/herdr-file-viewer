@@ -309,10 +309,23 @@ fn restore_terminal_on_ui_panic(restore: PanicHook) {
 /// [`crate::proc::command`], which resolves bare names from absolute `PATH` entries only, anchors
 /// relative program paths to the launch directory, and pins the child cwd to the launch directory
 /// (or a stricter private temp directory in `update::gateway`).
-/// Best-effort: a failed `chdir` only makes the launcher open a fresh viewer instead of switching.
+/// Best-effort: a failed `chdir` (or an unavailable launch directory, e.g. deleted before startup)
+/// only makes the launcher open a fresh viewer instead of switching. Skipping `chdir` when no
+/// launch directory was recorded ensures children can never inherit an untrusted viewed repo cwd.
 fn follow_root(root: &Path, last: &mut PathBuf) {
-    if root != last.as_path() {
-        let _ = std::env::set_current_dir(root);
+    follow_root_if_anchored(root, last, crate::proc::has_launch_dir(), |dir| {
+        let _ = std::env::set_current_dir(dir);
+    });
+}
+
+fn follow_root_if_anchored(
+    root: &Path,
+    last: &mut PathBuf,
+    has_launch_dir: bool,
+    chdir: impl FnOnce(&Path),
+) {
+    if has_launch_dir && root != last.as_path() {
+        chdir(root);
         *last = root.to_path_buf();
     }
 }
@@ -1333,6 +1346,26 @@ fn default_renderers() -> Renderers {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn follow_root_refuses_to_chdir_without_recorded_launch_dir() {
+        let mut last = PathBuf::new();
+        let mut chdir_targets = Vec::new();
+        follow_root_if_anchored(Path::new("/untrusted/repo"), &mut last, false, |p| {
+            chdir_targets.push(p.to_path_buf());
+        });
+        assert!(
+            chdir_targets.is_empty(),
+            "must not chdir into an untrusted repo when launch_dir is unavailable"
+        );
+        assert!(last.as_os_str().is_empty());
+
+        follow_root_if_anchored(Path::new("/untrusted/repo"), &mut last, true, |p| {
+            chdir_targets.push(p.to_path_buf());
+        });
+        assert_eq!(chdir_targets, vec![PathBuf::from("/untrusted/repo")]);
+        assert_eq!(last, PathBuf::from("/untrusted/repo"));
+    }
 
     const PANIC_FIXTURE_ENV: &str = "HERDR_FV_PANIC_HOOK_FIXTURE";
 

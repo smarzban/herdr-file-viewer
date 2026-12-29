@@ -25,6 +25,16 @@ pub fn remember_launch_dir() {
     }
 }
 
+/// Whether [`remember_launch_dir`] succeeded in capturing a launch directory.
+///
+/// `app::follow_root` checks this before moving the process cwd to the viewed repository: if the
+/// initial working directory could not be read (e.g. it was deleted before startup), refusing to
+/// `chdir` into an untrusted repository prevents relative program paths and child processes from
+/// falling back to that repository.
+pub(crate) fn has_launch_dir() -> bool {
+    LAUNCH_DIR.get().is_some()
+}
+
 /// Run `cmd` from the launch directory rather than the viewer's live cwd.
 ///
 /// The viewer's cwd follows the tree root, which may be an untrusted repository. External tools
@@ -167,7 +177,8 @@ pub(crate) fn is_absolute_program_path(program: &OsStr, windows: bool) -> bool {
             && bytes[1] == b':'
             && matches!(bytes[2], b'\\' | b'/');
         let unc = bytes.len() >= 2
-            && ((bytes[0] == b'\\' && bytes[1] == b'\\') || (bytes[0] == b'/' && bytes[1] == b'/'));
+            && matches!(bytes[0], b'\\' | b'/')
+            && matches!(bytes[1], b'\\' | b'/');
         drive || unc
     } else {
         bytes.starts_with(b"/")
@@ -196,11 +207,13 @@ fn anchor_relative_program(
     windows: bool,
 ) -> OsString {
     if !windows {
-        return launch_dir.join(program).into_os_string();
+        return join_dir_and_name(launch_dir, program, false).into_os_string();
     }
 
     let bytes = program.as_encoded_bytes();
-    // Root-relative (`\foo` or `/foo`, not `\\` / `//` which were classified as absolute above).
+    // Root-relative (`\foo` or `/foo`, not `\\` / `//` / `\/` / `/\` which were classified as
+    // absolute above). Reject a tail containing `:` (e.g. `\D:foo.exe`) or leading separator so
+    // the result can never form a secondary drive prefix or escape `root`.
     if matches!(bytes.first(), Some(b'\\' | b'/')) {
         let Some(root) = windows_volume_root(launch_dir) else {
             return missing_program_path(OsStr::new("relative-program"), system_root, true);
@@ -208,6 +221,13 @@ fn anchor_relative_program(
         let Some(tail) = strip_leading_ascii_bytes(program, 1) else {
             return missing_program_path(OsStr::new("relative-program"), system_root, true);
         };
+        let tail_bytes = tail.as_encoded_bytes();
+        if tail_bytes.is_empty()
+            || matches!(tail_bytes.first(), Some(b'\\' | b'/'))
+            || tail_bytes.contains(&b':')
+        {
+            return missing_program_path(OsStr::new("relative-program"), system_root, true);
+        }
         return join_dir_and_name(Path::new(&root), &tail, true).into_os_string();
     }
 
@@ -219,10 +239,18 @@ fn anchor_relative_program(
         if same_drive
             && let Some(tail) = strip_leading_ascii_bytes(program, 2)
             && !tail.is_empty()
+            && !matches!(tail.as_encoded_bytes().first(), Some(b'\\' | b'/'))
+            && !tail.as_encoded_bytes().contains(&b':')
         {
             return join_dir_and_name(launch_dir, &tail, true).into_os_string();
         }
         return missing_program_path(OsStr::new("drive-relative-program"), system_root, true);
+    }
+
+    // Reject any remaining colon-bearing Windows relative path (e.g. malformed drive prefix or
+    // alternate data stream) rather than passing it through.
+    if bytes.contains(&b':') {
+        return missing_program_path(OsStr::new("relative-program"), system_root, true);
     }
 
     join_dir_and_name(launch_dir, program, true).into_os_string()
@@ -238,7 +266,7 @@ fn windows_drive_letter(path: &OsStr) -> Option<u8> {
         return Some(bytes[0]);
     }
     if bytes.len() >= 7
-        && bytes.starts_with(br"\\?\")
+        && (bytes.starts_with(br"\\?\") || bytes.starts_with(br"\\.\"))
         && bytes[4].is_ascii_alphabetic()
         && bytes[5] == b':'
         && bytes[6] == b'\\'
@@ -250,19 +278,36 @@ fn windows_drive_letter(path: &OsStr) -> Option<u8> {
 
 fn windows_volume_root(dir: &Path) -> Option<OsString> {
     let bytes = dir.as_os_str().as_encoded_bytes();
-    if bytes.len() >= 7
-        && bytes.starts_with(br"\\?\")
-        && bytes[4].is_ascii_alphabetic()
-        && bytes[5] == b':'
-        && bytes[6] == b'\\'
-    {
-        return Some(OsString::from(format!(r"\\?\{}:\", bytes[4] as char)));
+    if bytes.len() >= 4 && (bytes.starts_with(br"\\?\") || bytes.starts_with(br"\\.\")) {
+        let prefix = if bytes[2] == b'?' { r"\\?\" } else { r"\\.\" };
+        if bytes.len() >= 7
+            && bytes[4].is_ascii_alphabetic()
+            && bytes[5] == b':'
+            && bytes[6] == b'\\'
+        {
+            return Some(OsString::from(format!("{prefix}{}:\\", bytes[4] as char)));
+        }
+        // Verbatim/device UNC root (`\\?\UNC\server\share\...` or `\\.\UNC\server\share\...`).
+        if bytes.len() >= 8
+            && bytes[4..7].eq_ignore_ascii_case(b"UNC")
+            && bytes[7] == b'\\'
+            && let Some(text) = dir.to_str()
+        {
+            let mut parts = text[8..].split(['\\', '/']).filter(|s| !s.is_empty());
+            let server = parts.next()?;
+            let share = parts.next()?;
+            return Some(OsString::from(format!("{prefix}UNC\\{server}\\{share}\\")));
+        }
+        // Unrecognized device namespace (e.g. `\\?\Volume{...}\`): fail closed.
+        return None;
     }
     if let Some(drive) = windows_drive_letter(dir.as_os_str()) {
         return Some(OsString::from(format!("{}:\\", drive as char)));
     }
     if let Some(text) = dir.to_str()
-        && (text.starts_with(r"\\") || text.starts_with("//"))
+        && bytes.len() >= 2
+        && matches!(bytes[0], b'\\' | b'/')
+        && matches!(bytes[1], b'\\' | b'/')
     {
         let mut parts = text[2..].split(['\\', '/']).filter(|s| !s.is_empty());
         let server = parts.next()?;
@@ -288,18 +333,25 @@ fn strip_leading_ascii_bytes(s: &OsStr, n: usize) -> Option<OsString> {
     }
 }
 
+/// Append `name` directly under `dir` using separator-aware concatenation rather than `Path::join`.
+///
+/// `Path::join` on Windows silently discards `dir` whenever `name` begins with a separator or
+/// drive prefix, which would break anchoring and make Unix unit tests diverge from real Windows
+/// behavior. Concatenating explicitly guarantees `dir` is always preserved identically on every
+/// host.
 fn join_dir_and_name(dir: &Path, name: &OsStr, windows: bool) -> PathBuf {
-    if windows && !cfg!(windows) {
-        let mut out = dir.as_os_str().to_os_string();
-        let bytes = out.as_encoded_bytes();
-        if !bytes.is_empty() && !matches!(bytes[bytes.len() - 1], b'\\' | b'/') {
-            out.push("\\");
-        }
-        out.push(name);
-        PathBuf::from(out)
+    let mut out = dir.as_os_str().to_os_string();
+    let bytes = out.as_encoded_bytes();
+    let ends_with_sep = if windows {
+        bytes.last().is_some_and(|&b| matches!(b, b'\\' | b'/'))
     } else {
-        dir.join(name)
+        bytes.last() == Some(&b'/')
+    };
+    if !bytes.is_empty() && !ends_with_sep {
+        out.push(if windows { "\\" } else { "/" });
     }
+    out.push(name);
+    PathBuf::from(out)
 }
 
 /// Guaranteed-non-existent absolute path used when a bare program name is absent from every
@@ -586,7 +638,10 @@ mod tests {
             "C:/tools/glow",
             r"\\server\share\glow.exe",
             "//server/share/glow.exe",
+            r"\/server/share/glow.exe",
+            r"/\server\share\glow.exe",
             r"\\?\C:\tools\glow.exe",
+            r"\\?\UNC\server\share\glow.exe",
         ] {
             assert_eq!(
                 resolve_program_in(
@@ -794,6 +849,67 @@ mod tests {
                 |_| false,
             ),
             OsString::from(r"\\server\share\tools\render.exe")
+        );
+        // Verbatim UNC launch_dir preserves `\\?\UNC\server\share\`, and unrecognized device
+        // namespaces (`\\?\Volume{...}\`) fail closed rather than treating `?` as a server name.
+        assert_eq!(
+            resolve_program_in(
+                OsStr::new(r"\tools\render.exe"),
+                Some(Path::new(r"\\?\UNC\server\share\plugin")),
+                &[],
+                Some(Path::new(r"C:\Windows")),
+                true,
+                |_| false,
+            ),
+            OsString::from(r"\\?\UNC\server\share\tools\render.exe")
+        );
+        assert_eq!(
+            resolve_program_in(
+                OsStr::new(r"\tools\render.exe"),
+                Some(Path::new(r"\\?\Volume{1234}\plugin")),
+                &[],
+                Some(Path::new(r"C:\Windows")),
+                true,
+                |_| false,
+            ),
+            OsString::from(r"C:\Windows\System32\.file-viewer-missing-program\relative-program")
+        );
+        // Compound secondary-drive prefixes and colon-bearing relative tails fail closed rather
+        // than escaping anchoring to an unanchored drive-relative path.
+        assert_eq!(
+            resolve_program_in(
+                OsStr::new(r"C:D:tools\render.exe"),
+                Some(Path::new(r"C:\plugin")),
+                &[],
+                Some(Path::new(r"C:\Windows")),
+                true,
+                |_| false,
+            ),
+            OsString::from(
+                r"C:\Windows\System32\.file-viewer-missing-program\drive-relative-program"
+            )
+        );
+        assert_eq!(
+            resolve_program_in(
+                OsStr::new(r"\D:tools\render.exe"),
+                Some(Path::new(r"C:\plugin")),
+                &[],
+                Some(Path::new(r"C:\Windows")),
+                true,
+                |_| false,
+            ),
+            OsString::from(r"C:\Windows\System32\.file-viewer-missing-program\relative-program")
+        );
+        assert_eq!(
+            resolve_program_in(
+                OsStr::new(r"tools:stream.exe"),
+                Some(Path::new(r"C:\plugin")),
+                &[],
+                Some(Path::new(r"C:\Windows")),
+                true,
+                |_| false,
+            ),
+            OsString::from(r"C:\Windows\System32\.file-viewer-missing-program\relative-program")
         );
         // Same-drive drive-relative path anchors to launch_dir; cross-drive fails closed.
         assert_eq!(

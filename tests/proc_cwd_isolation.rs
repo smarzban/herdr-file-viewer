@@ -12,7 +12,7 @@
 //! 3. A relative configured program (`./tools/...`) resolves against `launch_dir`, never against
 //!    the followed untrusted repository, on both Unix and Windows.
 //! 4. `git::status` never executes a planted `git` / `git.exe` decoy in the viewed repository.
-//! 5. No non-test source file outside `src/proc.rs` (and `src/git.rs`'s relative-repo fallback)
+//! 5. No non-test source line outside `src/proc.rs` (and `src/git.rs`'s relative-repo fallback)
 //!    bypasses `proc::command` with a raw `Command::new`.
 
 mod common;
@@ -25,7 +25,6 @@ use std::path::{Path, PathBuf};
 
 const PROBE_OUT_ENV: &str = "FV_CWD_ISOLATION_PROBE_OUT";
 const PROBE_TAG_ENV: &str = "FV_CWD_ISOLATION_PROBE_TAG";
-const PROBE_ARG_MARKER: &str = "fv-cwd-isolation-probe";
 const PROBE_GIT_DECOY_ENV: &str = "FV_CWD_ISOLATION_GIT_DECOY";
 
 /// Restores `PATH` and process CWD on drop so panics never leak state.
@@ -47,35 +46,92 @@ impl Drop for RestoreEnv {
     }
 }
 
-/// On Windows, copies this test binary as a real `.exe` that executes `marker_probe` when run
-/// with `--exact marker_probe` and writes its executable path + working directory to
-/// `FV_CWD_ISOLATION_PROBE_OUT`. On Unix, writes a tiny executable `/bin/sh` script that writes
-/// the same facts without copying a multi-MB binary.
-fn install_marker(path: &Path, tag: &str) {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).expect("create marker parent dir");
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let script = format!(
-            "#!/bin/sh\n\
-             out=\"${{{PROBE_OUT_ENV}:-}}\"\n\
-             [ -z \"$out\" ] && out=\"${{{PROBE_GIT_DECOY_ENV}:-}}\"\n\
-             if [ -n \"$out\" ]; then\n\
-               printf 'TAG={tag}\\nCWD=%s\\n' \"$(pwd -P)\" > \"$out\"\n\
-             fi\n"
-        );
-        fs::write(path, script).expect("write unix marker script");
-        let mut perms = fs::metadata(path).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(path, perms).unwrap();
-    }
+/// On Windows, builds a tiny standalone `.exe` once via `rustc` that ignores all CLI arguments
+/// (so even `git -C <repo> ...` would trigger it if executed) and writes `TAG`, `EXE`, and `CWD`
+/// to `FV_CWD_ISOLATION_PROBE_OUT` (or `FV_CWD_ISOLATION_GIT_DECOY`). On Unix, each marker is a
+/// tiny `/bin/sh` script doing the same.
+struct MarkerTemplate {
     #[cfg(windows)]
-    {
-        let _ = tag;
-        let exe = std::env::current_exe().expect("current test binary path");
-        fs::copy(&exe, path).expect("copy test binary as Windows .exe marker");
+    exe: PathBuf,
+}
+
+impl MarkerTemplate {
+    fn build(dir: &Path) -> Self {
+        #[cfg(windows)]
+        {
+            let src = dir.join("marker_probe.rs");
+            let exe = dir.join("marker_probe.exe");
+            fs::write(
+                &src,
+                format!(
+                    "fn main() {{\n\
+                     let out = std::env::var({out_env:?}).ok()\n\
+                         .or_else(|| std::env::var({git_env:?}).ok());\n\
+                     if let Some(out) = out {{\n\
+                         let exe = std::env::current_exe()\n\
+                             .map(|p| p.canonicalize().unwrap_or(p))\n\
+                             .unwrap_or_default();\n\
+                         let cwd = std::env::current_dir()\n\
+                             .map(|p| p.canonicalize().unwrap_or(p))\n\
+                             .unwrap_or_default();\n\
+                         let tag = std::env::var({tag_env:?}).unwrap_or_default();\n\
+                         let _ = std::fs::write(\n\
+                             out,\n\
+                             format!(\"TAG={{tag}}\\nEXE={{}}\\nCWD={{}}\\n\", exe.display(), cwd.display()),\n\
+                         );\n\
+                     }}\n\
+                     }}\n",
+                    out_env = PROBE_OUT_ENV,
+                    git_env = PROBE_GIT_DECOY_ENV,
+                    tag_env = PROBE_TAG_ENV,
+                ),
+            )
+            .expect("write Windows marker probe source");
+            let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| OsString::from("rustc"));
+            let status = std::process::Command::new(rustc)
+                .arg(&src)
+                .arg("-o")
+                .arg(&exe)
+                .status()
+                .expect("compile tiny Windows marker .exe via rustc");
+            assert!(
+                status.success(),
+                "rustc failed to build Windows marker .exe: {status}"
+            );
+            Self { exe }
+        }
+        #[cfg(unix)]
+        {
+            let _ = dir;
+            Self {}
+        }
+    }
+
+    fn install(&self, path: &Path, tag: &str) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("create marker parent dir");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let script = format!(
+                "#!/bin/sh\n\
+                 out=\"${{{PROBE_OUT_ENV}:-}}\"\n\
+                 [ -z \"$out\" ] && out=\"${{{PROBE_GIT_DECOY_ENV}:-}}\"\n\
+                 if [ -n \"$out\" ]; then\n\
+                   printf 'TAG={tag}\\nCWD=%s\\n' \"$(pwd -P)\" > \"$out\"\n\
+                 fi\n"
+            );
+            fs::write(path, script).expect("write unix marker script");
+            let mut perms = fs::metadata(path).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(path, perms).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            let _ = tag;
+            fs::copy(&self.exe, path).expect("copy compiled Windows .exe marker");
+        }
     }
 }
 
@@ -85,39 +141,6 @@ fn marker_path(dir: &Path, stem: &str) -> PathBuf {
     } else {
         dir.join(stem)
     }
-}
-
-/// Helper entry point executed when a Windows `.exe` marker copy runs. Instant no-op during
-/// normal `cargo test` runs: requires either the explicit `-- fv-cwd-isolation-probe` arg marker
-/// or running as a planted `git.exe` decoy, so parallel test threads can never race on env vars.
-#[test]
-fn marker_probe() {
-    let exe = std::env::current_exe()
-        .map(|p| p.canonicalize().unwrap_or(p))
-        .unwrap_or_default();
-    let is_git_decoy = exe
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.eq_ignore_ascii_case("git.exe") || n == "git");
-    let out_path = if std::env::args().any(|a| a == PROBE_ARG_MARKER) {
-        std::env::var(PROBE_OUT_ENV).ok()
-    } else if is_git_decoy {
-        std::env::var(PROBE_GIT_DECOY_ENV).ok()
-    } else {
-        None
-    };
-    let Some(out_path) = out_path else {
-        return;
-    };
-    let cwd = std::env::current_dir()
-        .map(|p| p.canonicalize().unwrap_or(p))
-        .unwrap_or_default();
-    let tag = std::env::var(PROBE_TAG_ENV).unwrap_or_default();
-    fs::write(
-        out_path,
-        format!("TAG={tag}\nEXE={}\nCWD={}\n", exe.display(), cwd.display()),
-    )
-    .expect("write marker probe output");
 }
 
 #[test]
@@ -135,24 +158,25 @@ fn subprocesses_never_resolve_or_run_in_followed_untrusted_cwd() {
     let probe_dir = TempDir::new();
     init_repo_with_commit(untrusted.path());
 
+    let template = MarkerTemplate::build(probe_dir.path());
     let launch_canon = launch.path().canonicalize().unwrap();
     let trusted_canon = trusted_bin.path().canonicalize().unwrap();
 
     // 1. Plant markers in the untrusted repo: an absent-on-PATH bare name, a shadowed bare name,
     //    a relative sub-path decoy, and a planted `git` decoy.
-    install_marker(&marker_path(untrusted.path(), "fv-planted-only"), "PLANTED");
-    install_marker(&marker_path(untrusted.path(), "fv-shadowed"), "PLANTED");
-    install_marker(
+    template.install(&marker_path(untrusted.path(), "fv-planted-only"), "PLANTED");
+    template.install(&marker_path(untrusted.path(), "fv-shadowed"), "PLANTED");
+    template.install(
         &marker_path(&untrusted.path().join("tools"), "fv-rel"),
         "PLANTED_REL",
     );
-    install_marker(&marker_path(untrusted.path(), "git"), "PLANTED_GIT");
+    template.install(&marker_path(untrusted.path(), "git"), "PLANTED_GIT");
 
     // 2. Install the real/trusted counterparts in `trusted_bin` (on PATH) and `launch/tools/`.
     let trusted_shadowed = marker_path(trusted_bin.path(), "fv-shadowed");
     let launch_rel = marker_path(&launch.path().join("tools"), "fv-rel");
-    install_marker(&trusted_shadowed, "TRUSTED");
-    install_marker(&launch_rel, "LAUNCH_REL");
+    template.install(&trusted_shadowed, "TRUSTED");
+    template.install(&launch_rel, "LAUNCH_REL");
 
     // 3. Record `launch` as LAUNCH_DIR (as `app::run` does), then move process CWD to the
     //    untrusted repository (as `app::follow_root` does) and put `.` FIRST in PATH.
@@ -172,7 +196,6 @@ fn subprocesses_never_resolve_or_run_in_followed_untrusted_cwd() {
     // must report `ErrorKind::NotFound`.
     let out_a = probe_dir.path().join("case_a.txt");
     let err = file_viewer::proc::command("fv-planted-only")
-        .args(["--exact", "marker_probe", "--", PROBE_ARG_MARKER])
         .env(PROBE_OUT_ENV, &out_a)
         .spawn()
         .expect_err("planted-only bare name must not execute from untrusted repo cwd");
@@ -186,7 +209,6 @@ fn subprocesses_never_resolve_or_run_in_followed_untrusted_cwd() {
     // to `launch_dir`, even with `.` first in PATH and a decoy in `untrusted`.
     let out_b = probe_dir.path().join("case_b.txt");
     let status_b = file_viewer::proc::command("fv-shadowed")
-        .args(["--exact", "marker_probe", "--", PROBE_ARG_MARKER])
         .env(PROBE_OUT_ENV, &out_b)
         .env(PROBE_TAG_ENV, "TRUSTED")
         .status()
@@ -222,7 +244,6 @@ fn subprocesses_never_resolve_or_run_in_followed_untrusted_cwd() {
         "./tools/fv-rel"
     };
     let status_c = file_viewer::proc::command(rel_prog)
-        .args(["--exact", "marker_probe", "--", PROBE_ARG_MARKER])
         .env(PROBE_OUT_ENV, &out_c)
         .env(PROBE_TAG_ENV, "LAUNCH_REL")
         .status()
@@ -251,7 +272,7 @@ fn subprocesses_never_resolve_or_run_in_followed_untrusted_cwd() {
     // Case D: `git::status` against `untrusted` must run the real `git` on PATH, never the
     // decoy `git` / `git.exe` planted inside `untrusted` (even with `.` first in PATH).
     let out_d = probe_dir.path().join("case_d.txt");
-    // SAFETY: isolated integration binary; only read by a planted `git`/`git.exe` decoy.
+    // SAFETY: isolated integration binary; removed immediately below.
     unsafe { std::env::set_var(PROBE_GIT_DECOY_ENV, &out_d) };
     let statuses = file_viewer::git::status(untrusted.path());
     unsafe { std::env::remove_var(PROBE_GIT_DECOY_ENV) };
@@ -267,11 +288,312 @@ fn subprocesses_never_resolve_or_run_in_followed_untrusted_cwd() {
     );
 }
 
-/// Drift guard: every non-test subprocess in `src/` must go through `proc::command` (or
-/// `proc::resolve_program` in `src/git.rs`'s relative-repo fallback) so a new caller cannot
-/// re-introduce a raw `Command::new(...)` that resolves from the followed untrusted cwd.
+/// Extract production (non-`#[cfg(test)]`) source lines with their 1-based line numbers.
+///
+/// Unlike splitting at the first `#[cfg(test)]`, this skips only each item, statement, or struct
+/// field actually annotated by `#[cfg(test)]` / `#[cfg(all(test, ...))]` (balancing braces,
+/// parens, brackets, and generics while ignoring strings, chars, and comments), so production
+/// code that follows inline `#[cfg(test)]` helpers or fields is still scanned.
+fn extract_production_lines(src: &str) -> Vec<(usize, &str)> {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut test_ranges: Vec<(usize, usize)> = Vec::new();
+
+    // Advance past a Rust comment or string/char literal starting at `i`; returns new index if
+    // consumed, or `None` if `bytes[i]` is normal code.
+    fn skip_non_code(bytes: &[u8], i: usize) -> Option<usize> {
+        let len = bytes.len();
+        // Line comment `//...`
+        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            let mut j = i + 2;
+            while j < len && bytes[j] != b'\n' {
+                j += 1;
+            }
+            return Some(j);
+        }
+        // Nested block comment `/* ... */`
+        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            let mut j = i + 2;
+            let mut depth = 1usize;
+            while j + 1 < len && depth > 0 {
+                if bytes[j] == b'/' && bytes[j + 1] == b'*' {
+                    depth += 1;
+                    j += 2;
+                } else if bytes[j] == b'*' && bytes[j + 1] == b'/' {
+                    depth -= 1;
+                    j += 2;
+                } else {
+                    j += 1;
+                }
+            }
+            return Some(j);
+        }
+        // Raw string `r#"..."#` / `br#"..."#`
+        let raw_start = if bytes[i] == b'r' {
+            Some(i + 1)
+        } else if i + 1 < len && bytes[i] == b'b' && bytes[i + 1] == b'r' {
+            Some(i + 2)
+        } else {
+            None
+        };
+        if let Some(mut j) = raw_start {
+            let mut hashes = 0usize;
+            while j < len && bytes[j] == b'#' {
+                hashes += 1;
+                j += 1;
+            }
+            if j < len && bytes[j] == b'"' {
+                j += 1;
+                while j < len {
+                    if bytes[j] == b'"' {
+                        let mut k = j + 1;
+                        let mut matched = 0usize;
+                        while k < len && matched < hashes && bytes[k] == b'#' {
+                            matched += 1;
+                            k += 1;
+                        }
+                        if matched == hashes {
+                            return Some(k);
+                        }
+                    }
+                    j += 1;
+                }
+                return Some(len);
+            }
+        }
+        // Quoted string `"..."` / `b"..."`
+        let str_start = if bytes[i] == b'"' {
+            Some(i + 1)
+        } else if i + 1 < len && bytes[i] == b'b' && bytes[i + 1] == b'"' {
+            Some(i + 2)
+        } else {
+            None
+        };
+        if let Some(mut j) = str_start {
+            while j < len {
+                if bytes[j] == b'\\' {
+                    j += 2;
+                } else if bytes[j] == b'"' {
+                    return Some(j + 1);
+                } else {
+                    j += 1;
+                }
+            }
+            return Some(len);
+        }
+        // Char/byte literal `'x'` / `'\''` / `b'x'` (distinguish from lifetime `'a`)
+        let char_start = if bytes[i] == b'\'' {
+            Some(i + 1)
+        } else if i + 1 < len && bytes[i] == b'b' && bytes[i + 1] == b'\'' {
+            Some(i + 2)
+        } else {
+            None
+        };
+        if let Some(j) = char_start {
+            if j + 1 < len && bytes[j] == b'\\' {
+                let mut k = j + 2;
+                while k < len && bytes[k] != b'\'' && bytes[k] != b'\n' {
+                    k += 1;
+                }
+                if k < len && bytes[k] == b'\'' {
+                    return Some(k + 1);
+                }
+            } else if j + 1 < len && bytes[j + 1] == b'\'' {
+                return Some(j + 2);
+            }
+        }
+        None
+    }
+
+    fn is_cfg_test_attr(attr_body: &str) -> bool {
+        let compact: String = attr_body.chars().filter(|c| !c.is_whitespace()).collect();
+        compact == "cfg(test)"
+            || (compact.starts_with("cfg(all(")
+                && (compact.contains("(test,")
+                    || compact.contains(",test,")
+                    || compact.contains(",test)")))
+    }
+
+    fn skip_attr(bytes: &[u8], i: usize) -> Option<(usize, usize, usize)> {
+        if i + 1 >= bytes.len() || bytes[i] != b'#' || bytes[i + 1] != b'[' {
+            return None;
+        }
+        let body_start = i + 2;
+        let mut j = body_start;
+        let mut depth = 1usize;
+        while j < bytes.len() && depth > 0 {
+            if let Some(next) = skip_non_code(bytes, j) {
+                j = next;
+                continue;
+            }
+            match bytes[j] {
+                b'[' => depth += 1,
+                b']' => depth -= 1,
+                _ => {}
+            }
+            j += 1;
+        }
+        Some((body_start, j.saturating_sub(1), j))
+    }
+
+    let mut i = 0;
+    while i < len {
+        if let Some(next) = skip_non_code(bytes, i) {
+            i = next;
+            continue;
+        }
+        if let Some((body_start, body_end, attr_end)) = skip_attr(bytes, i) {
+            let body = &src[body_start..body_end];
+            if is_cfg_test_attr(body) {
+                let span_start = i;
+                let mut j = attr_end;
+                // Skip whitespace, comments, and any stacked attributes before the annotated item.
+                loop {
+                    while j < len && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if let Some(next) = skip_non_code(bytes, j) {
+                        j = next;
+                        continue;
+                    }
+                    if let Some((_, _, next)) = skip_attr(bytes, j) {
+                        j = next;
+                        continue;
+                    }
+                    break;
+                }
+                // Consume the single annotated item, statement, or struct field.
+                let mut brace = 0usize;
+                let mut paren = 0usize;
+                let mut bracket = 0usize;
+                let mut angle = 0usize;
+                let mut seen_brace = false;
+                while j < len {
+                    if let Some(next) = skip_non_code(bytes, j) {
+                        j = next;
+                        continue;
+                    }
+                    match bytes[j] {
+                        b'{' => {
+                            brace += 1;
+                            seen_brace = true;
+                        }
+                        b'}' => {
+                            brace = brace.saturating_sub(1);
+                            if seen_brace && brace == 0 {
+                                j += 1;
+                                break;
+                            }
+                        }
+                        b'(' => paren += 1,
+                        b')' => paren = paren.saturating_sub(1),
+                        b'[' => bracket += 1,
+                        b']' => bracket = bracket.saturating_sub(1),
+                        b'<' if !seen_brace => angle += 1,
+                        b'>' if !seen_brace => {
+                            let is_arrow = j > 0 && matches!(bytes[j - 1], b'-' | b'=');
+                            if !is_arrow {
+                                angle = angle.saturating_sub(1);
+                            }
+                        }
+                        b';' if !seen_brace && paren == 0 && bracket == 0 => {
+                            j += 1;
+                            break;
+                        }
+                        b',' if !seen_brace && paren == 0 && bracket == 0 && angle == 0 => {
+                            j += 1;
+                            break;
+                        }
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                test_ranges.push((span_start, j));
+                i = j;
+                continue;
+            }
+            i = attr_end;
+            continue;
+        }
+        i += 1;
+    }
+
+    let mut out = Vec::new();
+    let mut offset = 0usize;
+    for (idx, line) in src.split_inclusive('\n').enumerate() {
+        let start = offset;
+        let end = offset + line.len();
+        offset = end;
+        let stripped = line.trim_end_matches(['\r', '\n']);
+        let lead = stripped.len() - stripped.trim_start().len();
+        let content_start = start + lead;
+        let content_end = start + stripped.len();
+        let in_test = content_start < content_end
+            && test_ranges
+                .iter()
+                .any(|&(ts, te)| content_start >= ts && content_end <= te);
+        if !in_test {
+            out.push((idx + 1, stripped));
+        }
+    }
+    out
+}
+
+fn find_raw_command_new_violations(rel: &str, content: &str) -> Vec<String> {
+    let mut violations = Vec::new();
+    for (line_no, line) in extract_production_lines(content) {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("//") {
+            continue;
+        }
+        let git_relative_fallback =
+            rel == "git.rs" && line.contains("crate::proc::resolve_program(");
+        if line.contains("Command::new(") && !git_relative_fallback {
+            violations.push(format!("src/{rel}:{line_no}: {trimmed}"));
+        }
+    }
+    violations
+}
+
+/// Drift guard: every non-test subprocess in `src/` must go through `proc::command` (with
+/// `src/git.rs`'s relative-repo fallback as the sole `proc::resolve_program` exception) so a new
+/// caller cannot re-introduce a raw `Command::new(...)` that resolves from the followed untrusted
+/// cwd.
 #[test]
 fn production_src_never_calls_raw_command_new_outside_proc_and_git_fallback() {
+    // Prove the scanner keeps checking production code AFTER inline `#[cfg(test)]` statements,
+    // struct fields, and helper functions — and rejects `resolve_program` outside `git.rs`.
+    let synthetic = r#"
+struct Foo {
+    #[cfg(test)]
+    hook: Option<Box<dyn FnMut() + Send>>,
+    real: bool,
+}
+impl Foo {
+    fn work(&self) {
+        #[cfg(test)]
+        tests::COUNT.set(1);
+        #[cfg(all(test, unix))]
+        fn helper() { let _ = Command::new("allowed-in-test"); }
+        let _ = Command::new("must-be-caught");
+        let _ = Command::new(crate::proc::resolve_program(OsStr::new("also-caught")));
+    }
+}
+#[cfg(test)]
+mod tests {
+    fn ok() { let _ = Command::new("allowed-in-mod-tests"); }
+}
+"#;
+    let caught = find_raw_command_new_violations("example.rs", synthetic);
+    assert_eq!(
+        caught.len(),
+        2,
+        "drift guard must catch production Command::new after inline #[cfg(test)] items and \
+         reject resolve_program outside git.rs: {caught:?}"
+    );
+    assert!(caught[0].contains("must-be-caught"));
+    assert!(caught[1].contains("also-caught"));
+
     fn collect_rs(dir: &Path, out: &mut Vec<PathBuf>) {
         for entry in fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
@@ -288,6 +610,7 @@ fn production_src_never_calls_raw_command_new_outside_proc_and_git_fallback() {
     collect_rs(&src_root, &mut files);
 
     let mut violations = Vec::new();
+    let mut controller_max_line = 0usize;
     for file in files {
         let rel = file
             .strip_prefix(&src_root)
@@ -298,19 +621,20 @@ fn production_src_never_calls_raw_command_new_outside_proc_and_git_fallback() {
             continue;
         }
         let content = fs::read_to_string(&file).unwrap();
-        // Only inspect production code before `#[cfg(test)]`.
-        let prod = content.split("#[cfg(test)]").next().unwrap_or(&content);
-        for (idx, line) in prod.lines().enumerate() {
-            let trimmed = line.trim_start();
-            if trimmed.starts_with("//") {
-                continue;
-            }
-            if line.contains("Command::new(") && !line.contains("crate::proc::resolve_program(") {
-                violations.push(format!("src/{rel}:{}: {}", idx + 1, trimmed));
-            }
+        if rel == "controller/mod.rs" {
+            controller_max_line = extract_production_lines(&content)
+                .last()
+                .map(|&(n, _)| n)
+                .unwrap_or(0);
         }
+        violations.extend(find_raw_command_new_violations(&rel, &content));
     }
 
+    assert!(
+        controller_max_line > 4000,
+        "drift guard must scan past inline #[cfg(test)] lines in src/controller/mod.rs \
+         (reached line {controller_max_line})"
+    );
     assert!(
         violations.is_empty(),
         "production code must build subprocesses via `crate::proc::command` instead of raw \
