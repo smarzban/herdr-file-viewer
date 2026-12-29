@@ -15,7 +15,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const SPLIT_ACTION: &str = "file_viewer_split";
@@ -674,13 +674,12 @@ fn live_rex_call_with(
     args: &[&str],
     timeout: Duration,
 ) -> io::Result<RexOutput> {
-    let mut cmd = Command::new(program);
+    let mut cmd = crate::proc::command(program);
     cmd.arg("--autostart=false")
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    crate::proc::in_launch_dir(&mut cmd);
     let mut child = cmd.spawn().map_err(|e| {
         err(format!(
             "could not start `rex` ({}): {e}. Install Rex and ensure `rex` is on PATH (or set REX_BIN)",

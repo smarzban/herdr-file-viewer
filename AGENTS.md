@@ -266,8 +266,10 @@ passed with `--env`, never `--cwd`): the root picker (`--pick-root`, the
 `open-file-viewer-at[-tab]` actions) and agents use it to name
 a root on purpose. A running viewer keeps its process cwd on its root; the tab launcher's
 root-aware switch depends on that, so do not add code that relies on the process cwd, and start
-any new external tool through `proc::in_launch_dir` (or an explicit dir) so it never runs inside
-the viewed repository.
+any new external tool through `proc::command` (which resolves the program away from the live cwd
+and applies `proc::in_launch_dir`; callers needing a stricter directory may override
+`.current_dir(...)` afterwards) so it never resolves binaries from or runs inside the viewed
+repository.
 
 **A new config key.** `src/config.rs` owns it: add the field to `Config`, resolve it in `resolve`
 into `EffectiveSettings`, and apply it at wiring time. **Docs (same PR):** document it in

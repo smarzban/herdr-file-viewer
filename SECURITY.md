@@ -6,9 +6,21 @@ assume that this content is hostile.
 
 ## Threat model & mitigations
 
-- **Read-only by construction.** The viewer never writes a file or mutates the git repository.
-  Every `git` call uses read-only subcommands; opening a file in an editor is a hand-off to an
-  external process, not an in-app edit.
+- **Read-only by construction.** The viewer never writes to the viewed directory or mutates the
+  git repository. Every `git` call uses read-only subcommands; opening a file in an editor is a
+  hand-off to an external process, not an in-app edit. The only viewer-owned writes are the
+  safe-to-delete cache/advisory files in the viewer's own cache directory (listed under remote
+  notices below) and explicit `file-viewer setup rex` configuration writes when the user invokes
+  that setup subcommand.
+
+- **External subprocesses are isolated from the viewed repository.** A running viewer keeps its
+  process working directory on the viewed root so host tab launchers can identify which root a
+  pane shows, but external tools (`glow`, `delta`, `bat`, `git`, `curl`, `herdr`, `rex`, editors,
+  and openers) never resolve executables from or inherit that directory: bare program names are
+  resolved from absolute `PATH` entries only (plus `%SystemRoot%\System32` / `%SystemRoot%` on
+  Windows, skipping relative entries such as `.` and failing closed when absent), relative
+  configured program paths are anchored to the launch directory before spawning, and child
+  processes run in the launch directory or a fresh private temporary directory.
 
 - **The viewer neutralizes terminal controls in untrusted file content.** External renderers receive
   content on **stdin**, never as a command argument, so a file name cannot inject an argument.

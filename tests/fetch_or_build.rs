@@ -142,7 +142,7 @@ mod unix_sh {
             &stub.join("curl"),
             &format!(
                 "#!/bin/sh\ndest=\"\"; url=\"\"\n\
-             while [ $# -gt 0 ]; do case \"$1\" in -o) dest=\"$2\"; shift 2 ;; -*) shift ;; *) url=\"$1\"; shift ;; esac; done\n\
+             while [ $# -gt 0 ]; do case \"$1\" in -o) dest=\"$2\"; shift 2 ;; --proto|--proto-redir) shift 2 ;; -*) shift ;; *) url=\"$1\"; shift ;; esac; done\n\
              echo \"$url\" >> \"{log}\"\n\
              case \"$url\" in\n  */COMMIT) cp \"{srv}/COMMIT\" \"$dest\" ;;\n  */SHA256SUMS) cp \"{srv}/SHA256SUMS\" \"$dest\" ;;\n  *) {bin_rule} ;;\nesac\n",
                 log = urllog.display(),
@@ -461,7 +461,7 @@ mod unix_sh {
             &stub.join("curl"),
             &format!(
                 "#!/bin/sh\ndest=\"\"; url=\"\"\n\
-                 while [ $# -gt 0 ]; do case \"$1\" in -o) dest=\"$2\"; shift 2 ;; -*) shift ;; *) url=\"$1\"; shift ;; esac; done\n\
+                 while [ $# -gt 0 ]; do case \"$1\" in -o) dest=\"$2\"; shift 2 ;; --proto|--proto-redir) shift 2 ;; -*) shift ;; *) url=\"$1\"; shift ;; esac; done\n\
                  echo \"$url\" >> \"{log}\"\n\
                  case \"$url\" in\n  */SHA256SUMS) cp \"{srv}/SHA256SUMS\" \"$dest\" ;;\n  */file-viewer-aarch64-apple-darwin) cp \"{srv}/bin\" \"$dest\" ;;\n  *) exit 22 ;;\nesac\n",
                 log = urllog.display(),
@@ -530,7 +530,7 @@ mod unix_sh {
             &stub.join("curl"),
             &format!(
                 "#!/bin/sh\ndest=\"\"; url=\"\"\n\
-                 while [ $# -gt 0 ]; do case \"$1\" in -o) dest=\"$2\"; shift 2 ;; -*) shift ;; *) url=\"$1\"; shift ;; esac; done\n\
+                 while [ $# -gt 0 ]; do case \"$1\" in -o) dest=\"$2\"; shift 2 ;; --proto|--proto-redir) shift 2 ;; -*) shift ;; *) url=\"$1\"; shift ;; esac; done\n\
                  echo \"$url\" >> \"{log}\"\n\
                  case \"$url\" in\n  */SHA256SUMS) cp \"{srv}/SHA256SUMS\" \"$dest\" ;;\n  */herdr-file-viewer-x86_64-unknown-linux-musl) cp \"{srv}/bin\" \"$dest\" ;;\n  *) exit 22 ;;\nesac\n",
                 log = urllog.display(),
@@ -559,6 +559,92 @@ mod unix_sh {
         let installed = fs::read(root.join("target/release/file-viewer"))
             .expect("legacy prebuilt must still install to target/release/file-viewer");
         assert_eq!(installed, bin_blob);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn curl_pins_https_and_rejects_non_https_urls() {
+        let root = tmp("https-pin");
+        let stub = root.join("bin");
+        let server = root.join("server");
+        let arglog = root.join("curl-args.log");
+        fs::create_dir_all(&stub).unwrap();
+        fs::create_dir_all(&server).unwrap();
+
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"file-viewer\"\nversion = \"2.0.0\"\n",
+        )
+        .unwrap();
+        let bin_blob: &[u8] = b"#!/bin/sh\necho prebuilt-https\n";
+        fs::write(server.join("bin"), bin_blob).unwrap();
+        let hash = sha256_of(&server.join("bin"));
+        fs::write(
+            server.join("SHA256SUMS"),
+            format!("{hash}  file-viewer-x86_64-unknown-linux-musl\n"),
+        )
+        .unwrap();
+
+        write_exec(
+            &stub.join("uname"),
+            "#!/bin/sh\ncase \"$1\" in -s) echo Linux ;; -m) echo x86_64 ;; *) echo Linux ;; esac\n",
+        );
+        write_exec(
+            &stub.join("curl"),
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{log}\"\n\
+                 dest=\"\"; url=\"\"\n\
+                 while [ $# -gt 0 ]; do case \"$1\" in -o) dest=\"$2\"; shift 2 ;; --proto|--proto-redir) shift 2 ;; -*) shift ;; *) url=\"$1\"; shift ;; esac; done\n\
+                 case \"$url\" in\n  */SHA256SUMS) cp \"{srv}/SHA256SUMS\" \"$dest\" ;;\n  */file-viewer-x86_64-unknown-linux-musl) cp \"{srv}/bin\" \"$dest\" ;;\n  *) exit 22 ;;\nesac\n",
+                log = arglog.display(),
+                srv = server.display(),
+            ),
+        );
+        write_exec(&stub.join("cargo"), "#!/bin/sh\necho FAKE_CARGO_BUILD\n");
+
+        let path = format!("{}:{}", stub.display(), std::env::var("PATH").unwrap());
+
+        // 1. HTTPS base URL passes `--proto =https --proto-redir =https --tlsv1.2` to curl.
+        let ok_out = Command::new("sh")
+            .arg(script_path())
+            .env("PATH", &path)
+            .env("HOME", &root)
+            .env("FV_REPO_ROOT", &root)
+            .env("FV_OUT", root.join("target/release/file-viewer"))
+            .env("FV_BASE_URL", "https://example.invalid/releases/download")
+            .output()
+            .expect("run fetch-or-build.sh with https");
+        assert!(ok_out.status.success());
+        let logged = fs::read_to_string(&arglog).unwrap();
+        assert!(!logged.is_empty());
+        for line in logged.lines() {
+            assert!(
+                line.contains("--proto =https")
+                    && line.contains("--proto-redir =https")
+                    && line.contains("--tlsv1.2"),
+                "every curl call must pin HTTPS + TLS 1.2, got: {line}"
+            );
+        }
+
+        // 2. Non-HTTPS base URL is rejected before curl is invoked, falling back to source.
+        fs::remove_file(&arglog).unwrap();
+        let http_out = Command::new("sh")
+            .arg(script_path())
+            .env("PATH", &path)
+            .env("HOME", &root)
+            .env("FV_REPO_ROOT", &root)
+            .env("FV_OUT", root.join("target/release/file-viewer-http"))
+            .env("FV_BASE_URL", "http://example.invalid/releases/download")
+            .output()
+            .expect("run fetch-or-build.sh with http");
+        assert!(
+            String::from_utf8_lossy(&http_out.stdout).contains("FAKE_CARGO_BUILD"),
+            "non-HTTPS URL must fall back to cargo build"
+        );
+        assert!(
+            !arglog.exists(),
+            "non-HTTPS URL must be rejected before invoking curl"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 } // mod unix_sh

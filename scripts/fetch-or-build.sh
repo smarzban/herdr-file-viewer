@@ -44,10 +44,18 @@ fallback() {
 }
 
 download() { # download <url> <dest>
+  case "$1" in
+    https://*) ;;
+    *) return 1 ;;
+  esac
   if have curl; then
-    curl -fsSL -o "$2" "$1"
+    curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL -o "$2" "$1"
   elif have wget; then
-    wget -q -O "$2" "$1"
+    if wget --help 2>&1 | grep -q -- --https-only; then
+      wget --https-only --secure-protocol=TLSv1_2 -q -O "$2" "$1"
+    else
+      wget -q -O "$2" "$1"
+    fi
   else
     return 127
   fi

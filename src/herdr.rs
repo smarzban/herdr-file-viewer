@@ -13,7 +13,7 @@
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::Output;
 use std::time::{Duration, Instant};
 
 use crate::proc::CaptureError;
@@ -57,8 +57,8 @@ pub struct RealRunner {
 impl CommandRunner for RealRunner {
     fn run(&self, program: &OsStr, args: &[&str]) -> io::Result<Output> {
         let started = Instant::now();
-        let mut command = Command::new(program);
-        crate::proc::in_launch_dir(&mut command).args(args);
+        let mut command = crate::proc::command(program);
+        command.args(args);
         let captured = crate::proc::capture(&mut command, u64::MAX, &|| {
             self.timeout
                 .is_some_and(|timeout| started.elapsed() >= timeout)

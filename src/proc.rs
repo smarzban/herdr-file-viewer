@@ -6,8 +6,9 @@
 //! collects a child's output while staying ready to give up on it, for git (`git.rs`) and the herdr
 //! CLI (`herdr.rs`).
 
+use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
 use std::time::{Duration, Instant};
@@ -37,6 +38,312 @@ pub fn in_launch_dir(cmd: &mut Command) -> &mut Command {
         cmd.current_dir(dir);
     }
     cmd
+}
+
+/// Build a [`Command`] for an external program that is isolated from the viewer's live cwd.
+///
+/// Setting `cmd.current_dir(launch_dir)` alone does not fully isolate program lookup after
+/// `app::follow_root` moves the process cwd to an untrusted repository:
+/// - On Windows (and platform-dependently on Unix), a relative configured program such as
+///   `./tools/render` is resolved against the **parent** process's cwd before `CreateProcessW`
+///   applies the child's `lpCurrentDirectory`.
+/// - A bare program name (`glow`, `delta`, `bat`, `git`, `curl`, `herdr`, `rex`, …) resolved
+///   through `PATH` would resolve any relative `PATH` entry (such as `.`) against the live cwd,
+///   and letting a missing bare name fall back to Rust's default Windows `search_paths` would
+///   still consult parent `PATH` and `current_exe()`'s directory.
+///
+/// This builder resolves `program` up front via [`resolve_program`] and pins the child's working
+/// directory to the launch directory via [`in_launch_dir`]. Callers that need a stricter working
+/// directory (such as a fresh empty private temp directory) can override `.current_dir(...)`
+/// afterwards.
+pub fn command(program: impl AsRef<OsStr>) -> Command {
+    let mut cmd = Command::new(resolve_program(program.as_ref()));
+    in_launch_dir(&mut cmd);
+    cmd
+}
+
+/// Resolve `program` so spawning it can never execute a binary planted in the viewer's live cwd.
+///
+/// - Absolute paths are returned unchanged.
+/// - Relative paths with a directory or drive component (`./tools/render`, `bin/bat`, `\foo`,
+///   `C:foo`) are anchored to the recorded launch directory when known (failing closed on Windows
+///   cross-drive relative paths that cannot be anchored to the launch drive).
+/// - Bare names are resolved against **absolute** `PATH` entries only (plus
+///   `%SystemRoot%\System32` and `%SystemRoot%` on Windows). Relative or empty `PATH` entries
+///   (such as `.`) are skipped. If no executable exists in any trusted directory, returns a
+///   non-existent absolute path so `Command::spawn` fails with `ErrorKind::NotFound` without
+///   re-entering OS/stdlib search.
+pub fn resolve_program(program: &OsStr) -> OsString {
+    let path_dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    let system_root = system_root_dir();
+    resolve_program_in(
+        program,
+        LAUNCH_DIR.get().map(PathBuf::as_path),
+        &path_dirs,
+        system_root.as_deref(),
+        cfg!(windows),
+        is_executable_file,
+    )
+}
+
+fn system_root_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("SystemRoot")
+            .filter(|r| !r.is_empty())
+            .map(PathBuf::from)
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Pure core of [`resolve_program`], parameterized over target OS semantics and filesystem checks
+/// so Windows and Unix resolution rules are unit-testable on any host.
+fn resolve_program_in(
+    program: &OsStr,
+    launch_dir: Option<&Path>,
+    path_dirs: &[PathBuf],
+    system_root: Option<&Path>,
+    windows: bool,
+    is_executable: impl Fn(&Path) -> bool,
+) -> OsString {
+    if program.is_empty() || is_absolute_program_path(program, windows) {
+        return program.to_os_string();
+    }
+
+    if !is_bare_program_name(program, windows) {
+        return match launch_dir {
+            Some(dir) => anchor_relative_program(program, dir, system_root, windows),
+            None => program.to_os_string(),
+        };
+    }
+
+    let candidate_name: OsString = if windows && !program.as_encoded_bytes().contains(&b'.') {
+        let mut with_exe = program.to_os_string();
+        with_exe.push(".exe");
+        with_exe
+    } else {
+        program.to_os_string()
+    };
+
+    for dir in path_dirs {
+        if !is_absolute_program_path(dir.as_os_str(), windows) {
+            continue;
+        }
+        let candidate = join_dir_and_name(dir, &candidate_name, windows);
+        if is_executable(&candidate) {
+            return candidate.into_os_string();
+        }
+    }
+
+    if windows
+        && let Some(sr) = system_root
+        && is_absolute_program_path(sr.as_os_str(), true)
+    {
+        for dir in [
+            join_dir_and_name(sr, OsStr::new("System32"), true),
+            sr.to_path_buf(),
+        ] {
+            let candidate = join_dir_and_name(&dir, &candidate_name, true);
+            if is_executable(&candidate) {
+                return candidate.into_os_string();
+            }
+        }
+    }
+
+    missing_program_path(&candidate_name, system_root, windows)
+}
+
+/// Whether `program` is an absolute path under `windows` or Unix path rules.
+pub(crate) fn is_absolute_program_path(program: &OsStr, windows: bool) -> bool {
+    let bytes = program.as_encoded_bytes();
+    if windows {
+        let drive = bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && matches!(bytes[2], b'\\' | b'/');
+        let unc = bytes.len() >= 2
+            && ((bytes[0] == b'\\' && bytes[1] == b'\\') || (bytes[0] == b'/' && bytes[1] == b'/'));
+        drive || unc
+    } else {
+        bytes.starts_with(b"/")
+    }
+}
+
+/// Whether `program` is a bare executable name (no path separators, no Windows drive prefix,
+/// not `.` or `..`).
+fn is_bare_program_name(program: &OsStr, windows: bool) -> bool {
+    let bytes = program.as_encoded_bytes();
+    if bytes.is_empty() || bytes == b"." || bytes == b".." {
+        return false;
+    }
+    if windows {
+        !bytes.iter().any(|&b| matches!(b, b'/' | b'\\' | b':'))
+    } else {
+        !bytes.contains(&b'/')
+    }
+}
+
+/// Anchor a non-absolute, non-bare program path against `launch_dir`.
+fn anchor_relative_program(
+    program: &OsStr,
+    launch_dir: &Path,
+    system_root: Option<&Path>,
+    windows: bool,
+) -> OsString {
+    if !windows {
+        return launch_dir.join(program).into_os_string();
+    }
+
+    let bytes = program.as_encoded_bytes();
+    // Root-relative (`\foo` or `/foo`, not `\\` / `//` which were classified as absolute above).
+    if matches!(bytes.first(), Some(b'\\' | b'/')) {
+        let Some(root) = windows_volume_root(launch_dir) else {
+            return missing_program_path(OsStr::new("relative-program"), system_root, true);
+        };
+        let Some(tail) = strip_leading_ascii_bytes(program, 1) else {
+            return missing_program_path(OsStr::new("relative-program"), system_root, true);
+        };
+        return join_dir_and_name(Path::new(&root), &tail, true).into_os_string();
+    }
+
+    // Drive-relative (`C:foo` without `\` or `/` after `:`).
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let prog_drive = bytes[0];
+        let same_drive = windows_drive_letter(launch_dir.as_os_str())
+            .is_some_and(|d| d.eq_ignore_ascii_case(&prog_drive));
+        if same_drive
+            && let Some(tail) = strip_leading_ascii_bytes(program, 2)
+            && !tail.is_empty()
+        {
+            return join_dir_and_name(launch_dir, &tail, true).into_os_string();
+        }
+        return missing_program_path(OsStr::new("drive-relative-program"), system_root, true);
+    }
+
+    join_dir_and_name(launch_dir, program, true).into_os_string()
+}
+
+fn windows_drive_letter(path: &OsStr) -> Option<u8> {
+    let bytes = path.as_encoded_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+    {
+        return Some(bytes[0]);
+    }
+    if bytes.len() >= 7
+        && bytes.starts_with(br"\\?\")
+        && bytes[4].is_ascii_alphabetic()
+        && bytes[5] == b':'
+        && bytes[6] == b'\\'
+    {
+        return Some(bytes[4]);
+    }
+    None
+}
+
+fn windows_volume_root(dir: &Path) -> Option<OsString> {
+    let bytes = dir.as_os_str().as_encoded_bytes();
+    if bytes.len() >= 7
+        && bytes.starts_with(br"\\?\")
+        && bytes[4].is_ascii_alphabetic()
+        && bytes[5] == b':'
+        && bytes[6] == b'\\'
+    {
+        return Some(OsString::from(format!(r"\\?\{}:\", bytes[4] as char)));
+    }
+    if let Some(drive) = windows_drive_letter(dir.as_os_str()) {
+        return Some(OsString::from(format!("{}:\\", drive as char)));
+    }
+    if let Some(text) = dir.to_str()
+        && (text.starts_with(r"\\") || text.starts_with("//"))
+    {
+        let mut parts = text[2..].split(['\\', '/']).filter(|s| !s.is_empty());
+        let server = parts.next()?;
+        let share = parts.next()?;
+        return Some(OsString::from(format!(r"\\{server}\{share}\")));
+    }
+    None
+}
+
+fn strip_leading_ascii_bytes(s: &OsStr, n: usize) -> Option<OsString> {
+    if let Some(text) = s.to_str() {
+        return text.get(n..).map(OsString::from);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        let wide: Vec<u16> = s.encode_wide().collect();
+        return wide.get(n..).map(OsString::from_wide);
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+fn join_dir_and_name(dir: &Path, name: &OsStr, windows: bool) -> PathBuf {
+    if windows && !cfg!(windows) {
+        let mut out = dir.as_os_str().to_os_string();
+        let bytes = out.as_encoded_bytes();
+        if !bytes.is_empty() && !matches!(bytes[bytes.len() - 1], b'\\' | b'/') {
+            out.push("\\");
+        }
+        out.push(name);
+        PathBuf::from(out)
+    } else {
+        dir.join(name)
+    }
+}
+
+/// Guaranteed-non-existent absolute path used when a bare program name is absent from every
+/// trusted directory. Returning an absolute path prevents `Command::spawn` from falling back to
+/// OS/stdlib search (which could consult relative `PATH` entries or `current_exe()`'s directory)
+/// while still failing with `io::ErrorKind::NotFound`.
+fn missing_program_path(name: &OsStr, system_root: Option<&Path>, windows: bool) -> OsString {
+    const MISSING_SENTINEL: &str = ".file-viewer-missing-program";
+    if windows {
+        let base = match system_root {
+            Some(sr) if is_absolute_program_path(sr.as_os_str(), true) => {
+                join_dir_and_name(sr, OsStr::new("System32"), true)
+            }
+            _ => PathBuf::from(r"C:\"),
+        };
+        let sentinel_dir = join_dir_and_name(&base, OsStr::new(MISSING_SENTINEL), true);
+        join_dir_and_name(&sentinel_dir, name, true).into_os_string()
+    } else {
+        Path::new("/")
+            .join(MISSING_SENTINEL)
+            .join(name)
+            .into_os_string()
+    }
+}
+
+#[cfg(unix)]
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .is_ok_and(|meta| meta.is_file() && (meta.permissions().mode() & 0o111 != 0))
+}
+
+#[cfg(windows)]
+fn is_executable_file(path: &Path) -> bool {
+    match std::fs::metadata(path) {
+        Ok(meta) => meta.is_file(),
+        // Windows App Execution Aliases (e.g. %LOCALAPPDATA%\Microsoft\WindowsApps\*.exe) are
+        // IO_REPARSE_TAG_APPEXECLINK reparse points whose target metadata lookup fails with
+        // ERROR_CANT_ACCESS_FILE (1920), while symlink_metadata sees the non-directory alias.
+        Err(err) if err.raw_os_error() == Some(1920) => {
+            std::fs::symlink_metadata(path).is_ok_and(|meta| !meta.is_dir())
+        }
+        Err(_) => false,
+    }
 }
 
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
@@ -260,6 +567,279 @@ mod tests {
     const STALL_FIXTURE_ENV: &str = "HERDR_FV_PROC_STALL_FIXTURE";
     const STALL_FIXTURE_NAME: &str = "proc::tests::wait_until_stalled_child_fixture";
     const STALL_FIXTURE_MARKER: &str = "herdr-fv-proc-stall";
+
+    #[test]
+    fn resolve_program_keeps_absolute_paths_unchanged() {
+        assert_eq!(
+            resolve_program_in(
+                OsStr::new("/usr/local/bin/glow"),
+                Some(Path::new("/plugin")),
+                &[],
+                None,
+                false,
+                |_| false,
+            ),
+            OsString::from("/usr/local/bin/glow")
+        );
+        for win_abs in [
+            r"C:\tools\glow.exe",
+            "C:/tools/glow",
+            r"\\server\share\glow.exe",
+            "//server/share/glow.exe",
+            r"\\?\C:\tools\glow.exe",
+        ] {
+            assert_eq!(
+                resolve_program_in(
+                    OsStr::new(win_abs),
+                    Some(Path::new(r"C:\plugin")),
+                    &[],
+                    Some(Path::new(r"C:\Windows")),
+                    true,
+                    |_| false,
+                ),
+                OsString::from(win_abs),
+                "absolute Windows path must pass through unchanged: {win_abs}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_program_bare_name_skips_relative_path_entries_on_unix_and_windows() {
+        let unix_dirs = vec![
+            PathBuf::from("."),
+            PathBuf::from(""),
+            PathBuf::from("bin"),
+            PathBuf::from("/usr/bin"),
+        ];
+        assert_eq!(
+            resolve_program_in(
+                OsStr::new("glow"),
+                Some(Path::new("/plugin")),
+                &unix_dirs,
+                None,
+                false,
+                |p| p == Path::new("./glow")
+                    || p == Path::new("bin/glow")
+                    || p == Path::new("/usr/bin/glow"),
+            ),
+            OsString::from("/usr/bin/glow")
+        );
+
+        let win_dirs = vec![
+            PathBuf::from("."),
+            PathBuf::from(""),
+            PathBuf::from("bin"),
+            PathBuf::from(r".\tools"),
+            PathBuf::from(r"\root-rel"),
+            PathBuf::from("C:drive-rel"),
+            PathBuf::from(r"C:\Tools"),
+        ];
+        assert_eq!(
+            resolve_program_in(
+                OsStr::new("glow"),
+                Some(Path::new(r"C:\plugin")),
+                &win_dirs,
+                Some(Path::new(r"C:\Windows")),
+                true,
+                |p| p == Path::new(r".\glow.exe")
+                    || p == Path::new(r"bin\glow.exe")
+                    || p == Path::new(r"C:\Tools\glow.exe"),
+            ),
+            OsString::from(r"C:\Tools\glow.exe")
+        );
+
+        // Explicit extension (e.g. `.cmd` or `.exe`) is preserved without double-appending `.exe`.
+        assert_eq!(
+            resolve_program_in(
+                OsStr::new("code.cmd"),
+                Some(Path::new(r"C:\plugin")),
+                &win_dirs,
+                Some(Path::new(r"C:\Windows")),
+                true,
+                |p| p == Path::new(r"C:\Tools\code.cmd"),
+            ),
+            OsString::from(r"C:\Tools\code.cmd")
+        );
+    }
+
+    #[test]
+    fn resolve_program_windows_falls_back_to_system_root() {
+        assert_eq!(
+            resolve_program_in(
+                OsStr::new("curl"),
+                Some(Path::new(r"C:\plugin")),
+                &[],
+                Some(Path::new(r"C:\Windows")),
+                true,
+                |p| p == Path::new(r"C:\Windows\System32\curl.exe"),
+            ),
+            OsString::from(r"C:\Windows\System32\curl.exe")
+        );
+        assert_eq!(
+            resolve_program_in(
+                OsStr::new("explorer"),
+                Some(Path::new(r"C:\plugin")),
+                &[],
+                Some(Path::new(r"C:\Windows")),
+                true,
+                |p| p == Path::new(r"C:\Windows\explorer.exe"),
+            ),
+            OsString::from(r"C:\Windows\explorer.exe")
+        );
+    }
+
+    #[test]
+    fn resolve_program_missing_bare_name_fails_closed_to_absolute_sentinel() {
+        let unix_missing = resolve_program_in(
+            OsStr::new("glow"),
+            Some(Path::new("/plugin")),
+            &[PathBuf::from("."), PathBuf::from("/usr/bin")],
+            None,
+            false,
+            |_| false,
+        );
+        assert!(
+            is_absolute_program_path(&unix_missing, false),
+            "missing Unix bare name must become an absolute sentinel: {unix_missing:?}"
+        );
+
+        let win_missing = resolve_program_in(
+            OsStr::new("glow"),
+            Some(Path::new(r"C:\plugin")),
+            &[PathBuf::from("."), PathBuf::from(r"C:\Tools")],
+            Some(Path::new(r"C:\Windows")),
+            true,
+            |_| false,
+        );
+        assert_eq!(
+            win_missing,
+            OsString::from(r"C:\Windows\System32\.file-viewer-missing-program\glow.exe")
+        );
+
+        let win_missing_no_sysroot = resolve_program_in(
+            OsStr::new("glow"),
+            Some(Path::new(r"C:\plugin")),
+            &[],
+            None,
+            true,
+            |_| false,
+        );
+        assert_eq!(
+            win_missing_no_sysroot,
+            OsString::from(r"C:\.file-viewer-missing-program\glow.exe")
+        );
+
+        // Live spawn of an absent bare program fails with ErrorKind::NotFound so callers like
+        // `render.rs` still classify missing renderers accurately.
+        let err = command("file-viewer-definitely-absent-program-xyz")
+            .spawn()
+            .expect_err("absent bare program must fail to spawn");
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn resolve_program_anchors_relative_paths_to_launch_dir() {
+        assert_eq!(
+            resolve_program_in(
+                OsStr::new("./tools/render"),
+                Some(Path::new("/plugin")),
+                &[],
+                None,
+                false,
+                |_| false,
+            ),
+            OsString::from("/plugin/./tools/render")
+        );
+        assert_eq!(
+            resolve_program_in(
+                OsStr::new(".."),
+                Some(Path::new("/plugin")),
+                &[],
+                None,
+                false,
+                |_| false,
+            ),
+            OsString::from("/plugin/..")
+        );
+        assert_eq!(
+            resolve_program_in(
+                OsStr::new(r".\tools\render.exe"),
+                Some(Path::new(r"C:\plugin")),
+                &[],
+                Some(Path::new(r"C:\Windows")),
+                true,
+                |_| false,
+            ),
+            OsString::from(r"C:\plugin\.\tools\render.exe")
+        );
+        // Root-relative path resolves against the launch directory's drive or UNC share root.
+        assert_eq!(
+            resolve_program_in(
+                OsStr::new(r"\tools\render.exe"),
+                Some(Path::new(r"C:\plugin")),
+                &[],
+                Some(Path::new(r"C:\Windows")),
+                true,
+                |_| false,
+            ),
+            OsString::from(r"C:\tools\render.exe")
+        );
+        assert_eq!(
+            resolve_program_in(
+                OsStr::new(r"\tools\render.exe"),
+                Some(Path::new(r"\\server\share\plugin")),
+                &[],
+                Some(Path::new(r"C:\Windows")),
+                true,
+                |_| false,
+            ),
+            OsString::from(r"\\server\share\tools\render.exe")
+        );
+        // Same-drive drive-relative path anchors to launch_dir; cross-drive fails closed.
+        assert_eq!(
+            resolve_program_in(
+                OsStr::new(r"c:tools\render.exe"),
+                Some(Path::new(r"C:\plugin")),
+                &[],
+                Some(Path::new(r"C:\Windows")),
+                true,
+                |_| false,
+            ),
+            OsString::from(r"C:\plugin\tools\render.exe")
+        );
+        assert_eq!(
+            resolve_program_in(
+                OsStr::new(r"C:tools\render.exe"),
+                Some(Path::new(r"\\?\C:\plugin")),
+                &[],
+                Some(Path::new(r"C:\Windows")),
+                true,
+                |_| false,
+            ),
+            OsString::from(r"\\?\C:\plugin\tools\render.exe")
+        );
+        let cross_drive = resolve_program_in(
+            OsStr::new(r"D:tools\render.exe"),
+            Some(Path::new(r"C:\plugin")),
+            &[],
+            Some(Path::new(r"C:\Windows")),
+            true,
+            |_| false,
+        );
+        assert_eq!(
+            cross_drive,
+            OsString::from(
+                r"C:\Windows\System32\.file-viewer-missing-program\drive-relative-program"
+            )
+        );
+        // Without a recorded launch dir (tests/CLI helpers), relative paths stay as given.
+        assert_eq!(
+            resolve_program_in(OsStr::new("./tools/render"), None, &[], None, false, |_| {
+                false
+            },),
+            OsString::from("./tools/render")
+        );
+    }
 
     fn fixture_command(stall: bool) -> Command {
         let mut command = Command::new(std::env::current_exe().expect("test binary path"));

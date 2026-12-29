@@ -7,6 +7,9 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+- External subprocesses (`glow`, `delta`, `bat`, `git`, `curl`, `herdr`, `rex`, editors, and openers) now resolve bare names from absolute `PATH` entries only, anchor relative configured paths to the launch directory, and run outside the viewed repository's cwd; `scripts/fetch-or-build.sh` also pins HTTPS + TLS 1.2 for prebuilt downloads. → [security](SECURITY.md)
+
 ## [2.0.0] - 2026-12-27
 
 ### Added

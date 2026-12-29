@@ -530,9 +530,8 @@ fn capability(mode: ViewMode) -> &'static str {
 /// highlighting). Harmless to delta/bat, which force color via their own flags.
 fn renderer_command(command: &[String]) -> Result<Command, String> {
     let (prog, args) = command.split_first().ok_or("empty renderer command")?;
-    let mut cmd = Command::new(prog);
-    crate::proc::in_launch_dir(&mut cmd)
-        .args(args)
+    let mut cmd = crate::proc::command(prog);
+    cmd.args(args)
         .env("CLICOLOR_FORCE", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

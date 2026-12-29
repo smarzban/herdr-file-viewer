@@ -483,7 +483,7 @@ fn attr_source_supported() -> bool {
 /// Probe: `git --attr-source=<empty-tree> --version`. Success means the flag is known; any
 /// failure (unknown option, git missing) means omit it. `--version` needs no repository.
 fn probe_attr_source() -> bool {
-    Command::new("git")
+    crate::proc::command("git")
         .arg(format!("--attr-source={EMPTY_TREE}"))
         .arg("--version")
         .stdout(Stdio::null())
@@ -643,7 +643,11 @@ fn filter_overrides_from_config(output: &[u8]) -> Option<Vec<OsString>> {
 /// reads configuration but does not read attributes/index content or invoke filter drivers.
 fn base_git_command(repo_root: &Path) -> Command {
     COMMANDS_BUILT.set(COMMANDS_BUILT.get() + 1);
-    let mut cmd = Command::new("git");
+    let mut cmd = if repo_root.is_absolute() {
+        crate::proc::command("git")
+    } else {
+        Command::new(crate::proc::resolve_program(std::ffi::OsStr::new("git")))
+    };
     cmd.env("GIT_OPTIONAL_LOCKS", "0")
         // Refuse promisor lazy fetches and every transport protocol: a hostile partial clone with
         // missing objects must not spawn `uploadpack`, `ssh`, `ext::`, or any remote helper, and
